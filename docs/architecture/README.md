@@ -6,4 +6,4 @@ If you're an agent or a new reader, start here: this page maps every area to its
 
 | Area | Reference | Decisions behind it |
 |---|---|---|
-| IR (proposed, no code yet) | [ir](ir.md) | [0001](decisions/0001-separate-synthesizer-with-its-own-two-level-ir.md) |
+| IR (word level built, gate level proposed) | [ir](ir.md) | [0001](decisions/0001-separate-synthesizer-with-its-own-two-level-ir.md) |

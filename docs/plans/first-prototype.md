@@ -15,7 +15,7 @@ Take small arithmetic-heavy SystemVerilog modules to a mapped ASAP7 netlist in w
 
 - Research is done. The notes are in `docs/research/`, except ABC and mockturtle, whose notes file wasn't saved.
 - WS1 is done. Blood 0.0.25 matched Rust on the graph benchmark.
-- WS2 has a draft specification waiting for review.
+- WS2 is done.
 - WS3 to WS6 haven't started. No synthesizer code exists.
 
 ## Workstreams
@@ -43,7 +43,7 @@ The build time includes generating random operands. The source and commands are 
 
 ### WS2 — IR and text format
 
-**Status:** In flight. The [draft specification](../spec/ir-text-format.md) is waiting for review.
+**Status:** Done on 2026-12-28. The [specification](../spec/ir-text-format.md) is approved, and `src/ir/` implements it. Checking a 300,000-node graph takes 0.16 s and 250 MB on an M4 Pro.
 
 Write the language-neutral spec, reader, writer and checker for the subset the prototype needs: values, arithmetic, sum of products, selects, clocks, resets, registers and provenance.
 

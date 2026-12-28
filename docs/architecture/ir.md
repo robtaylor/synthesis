@@ -2,13 +2,23 @@
 
 *Reference: the current design as it stands in the code. The why lives in the decision records linked from each section; the not-yet-built work is under [Implementation status](#implementation-status). Present tense means "true today". If a claim here is stale, the code moved and this doc didn't.*
 
-The IR is the data model every synthesis pass will read and write. No code exists yet, so everything below is proposed design. Rationale: [Decision 0001](decisions/0001-separate-synthesizer-with-its-own-two-level-ir.md).
+The IR is the data model every synthesis pass will read and write. Rationale: [Decision 0001](decisions/0001-separate-synthesizer-with-its-own-two-level-ir.md).
 
 ## Implementation status
 
-**Implemented:** nothing.
+**Implemented:** the word level in the [specification](../spec/ir-text-format.md). The code is in `src/ir/`:
 
-**Deferred:** the whole design. A [draft specification](../spec/ir-text-format.md) covers the word level for the prototype. Work is tracked in the [first prototype plan](../plans/first-prototype.md).
+| File | Role |
+|---|---|
+| `model.blood` | Data types |
+| `names.blood` | How each operation is written, and how many operands it takes |
+| `lex.blood`, `read.blood` | Text to graph |
+| `order.blood` | Evaluation order and loop detection |
+| `check.blood` | Type inference and validity rules, including graphs a pass has edited |
+| `timing.blood` | Clock domains, crossings and reset release |
+| `write.blood` | Graph to canonical text |
+
+**Deferred:** memories, module instances, the rewrite log and the gate level. The sections below are the wider proposal, so parts of them go beyond the code. Work is tracked in the [first prototype plan](../plans/first-prototype.md).
 
 ### Proposed word level
 

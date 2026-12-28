@@ -1,0 +1,67 @@
+/// Evaluation order for the logic between registers.
+namespace synth.ir
+
+pub struct Order {
+    /// Node indices with operands first. Registers don't wait for their operands.
+    pub nodes: Vec<u64>
+    /// Levels of logic from an input, constant or register, by node index.
+    pub depth: Vec<u64>
+}
+
+/// Nodes that depend on each other without a register in between.
+pub struct Loop { pub nodes: Vec<u64> }
+
+pub fn Module.order(m: Module) -> Order fails { Loop } {
+    let n = m.nodes.len()
+    let pending = Vec.filled<u64>(n, 0)
+    // Users of each node, as one array of lists: a million small vectors would be slow.
+    let start = Vec.filled<u64>(n + 1, 0)
+    for i in 0..n {
+        if !m.nodes[i].op.is_reg() {
+            pending[i] = m.nodes[i].args.len()
+            for a in m.nodes[i].args { start[a + 1] += 1 }
+        }
+    }
+    for i in 0..n { start[i + 1] += start[i] }
+    let fill = start.clone()
+    let users = Vec.filled<u64>(start[n], 0)
+    for i in 0..n {
+        if !m.nodes[i].op.is_reg() {
+            for a in m.nodes[i].args {
+                users[fill[a]] = i
+                fill[a] += 1
+            }
+        }
+    }
+    let nodes: Vec<u64> = [i for i in 0..n if pending[i] == 0]
+    let depth = Vec.filled<u64>(n, 0)
+    let at: u64 = 0
+    while at < nodes.len() {
+        let i = nodes[at]
+        at += 1
+        for k in start[i]..start[i + 1] {
+            let user = users[k]
+            depth[user] = std.num.max(depth[user], depth[i] + 1)
+            pending[user] -= 1
+            if pending[user] == 0 { nodes.push(user) }
+        }
+    }
+    if nodes.len() < n { fail Loop { nodes: find_loop(m, pending) } }
+    Order { nodes, depth }
+}
+
+/// Every node still pending has an operand that's pending, so walking back must repeat.
+priv fn find_loop(m: Module, pending: Vec<u64>) -> Vec<u64> {
+    let step = Vec.filled<u64>(pending.len(), 0)
+    let path: Vec<u64> = []
+    let at: u64 = 0
+    while pending[at] == 0 { at += 1 }
+    while step[at] == 0 {
+        path.push(at)
+        step[at] = path.len()
+        let next = at
+        for a in m.nodes[at].args { if pending[a] > 0 { next = a } }
+        at = next
+    }
+    [path[k] for k in (step[at] - 1)..path.len()]
+}

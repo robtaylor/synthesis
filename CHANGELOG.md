@@ -10,3 +10,5 @@ for how a release is cut.
 ### Added
 
 - Design documents, research notes and a plan for the first prototype.
+- A specification for the word-level IR and its text format.
+- `synth check` and `synth format`, which validate and normalize IR files.

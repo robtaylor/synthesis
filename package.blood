@@ -1,0 +1,6 @@
+/// Process-aware RTL synthesis.
+Package {
+    name: "synth"
+    src: "src"
+    entry: "synth.main"
+}

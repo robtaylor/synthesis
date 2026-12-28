@@ -1,0 +1,505 @@
+/// Infers types and rejects graphs that break the rules in docs/spec/ir-text-format.md.
+namespace synth.ir
+
+@derive(Copy, Eq)
+pub enum Severity {
+    /// The graph isn't valid IR.
+    Error
+    /// The graph is valid, but the design needs a look.
+    Warning
+}
+
+pub struct Finding {
+    pub severity: Severity
+    /// `file:line.column` in the RTL.
+    pub place: str
+    pub message: str
+}
+
+pub fn Finding.text(f: Finding) -> str {
+    let kind = if f.severity is .Error { "error" } else { "warning" }
+    "${f.place}: $kind: ${f.message}"
+}
+
+priv fn error(place: str, message: str) -> Finding {
+    Finding { severity: .Error, place: place.clone(), message: message.clone() }
+}
+
+/// A warning about node `i`.
+pub fn Module.warning(m: Module, i: u64, places: Vec<str>, message: str) -> Finding {
+    Finding { severity: .Warning, place: places[m.nodes[i].from.primary].clone(), message: message.clone() }
+}
+
+/// The smallest and largest value something can have.
+priv struct Range {
+    low: std.bigint.BigInt
+    high: std.bigint.BigInt
+}
+
+priv fn Range.point(x: std.bigint.BigInt) -> Range { Range { low: x.clone(), high: x.clone() } }
+
+priv fn hull(xs: Vec<std.bigint.BigInt>) -> Range {
+    let r = Range.point(xs[0])
+    for x in xs {
+        if x < r.low { r.low = x.clone() }
+        if x > r.high { r.high = x.clone() }
+    }
+    r
+}
+
+priv fn Type.range(t: Type) -> Range {
+    let one = std.bigint.BigInt.one()
+    match t {
+        .Data { signed: true, width } => {
+            let half = one.shl(width - 1)
+            Range { low: half.neg(), high: half.sub(one) }
+        }
+        _ => Range { low: std.bigint.BigInt.zero(), high: one.shl(t.width()).sub(one) }
+    }
+}
+
+priv fn Type.holds(t: Type, r: Range) -> bool {
+    let own = t.range()
+    own.low <= r.low && r.high <= own.high
+}
+
+/// A constant's range is its value. Everything else can be anything its type allows.
+priv fn Module.range(m: Module, i: u64) -> Range {
+    if m.nodes[i].op is .Const(value) { return Range.point(value) }
+    m.nodes[i].ty.range()
+}
+
+priv fn Module.factor_range(m: Module, node: u64, f: Factor) -> Range {
+    match f {
+        .Arg(k) => m.range(m.nodes[node].args[k])
+        .Lit(value) => Range.point(value)
+    }
+}
+
+priv fn Range.times(a: Range, b: Range) -> Range {
+    hull([a.low.mul(b.low), a.low.mul(b.high), a.high.mul(b.low), a.high.mul(b.high)])
+}
+
+priv fn Module.sum_range(m: Module, node: u64, terms: Vec<Term>) -> Range {
+    let total = Range { low: std.bigint.BigInt.zero(), high: std.bigint.BigInt.zero() }
+    for t in terms {
+        let r = m.factor_range(node, t.left)
+        if t.right is .Some(right) { r = r.times(m.factor_range(node, right)) }
+        if t.negative {
+            total = Range { low: total.low.sub(r.high), high: total.high.sub(r.low) }
+        } else {
+            total = Range { low: total.low.add(r.low), high: total.high.add(r.high) }
+        }
+    }
+    total
+}
+
+/// `.None` if the shifted value would be wider than any type.
+priv fn shift_range(x: Range, by: Range, left: bool) -> Option<Range> {
+    // Shifting right by more than the widest value changes nothing further.
+    let far = std.bigint.BigInt.from_u64(MAX_WIDTH + 1)
+    if left && by.high >= far { return .None }
+    let least = std.num.min(by.low.clone(), far.clone()).to_u64_wrapping()
+    let most = std.num.min(by.high.clone(), far.clone()).to_u64_wrapping()
+    .Some(if left {
+        hull([x.low.shl(least), x.low.shl(most), x.high.shl(least), x.high.shl(most)])
+    } else {
+        hull([x.low.shr(least), x.low.shr(most), x.high.shr(least), x.high.shr(most)])
+    })
+}
+
+priv fn is_bit(t: Type) -> bool { t == Type.bit() }
+priv fn is_data(t: Type) -> bool { t.is_data() }
+priv fn is_unsigned(t: Type) -> bool { t is .Data { signed: false, .. } }
+priv fn is_clock(t: Type) -> bool { t is .Clock }
+priv fn is_reset(t: Type) -> bool { t is .Reset { .. } }
+
+/// Problems with the node being checked.
+priv struct Problems { found: Vec<str> }
+
+priv fn Problems.unless(mut p: Problems, ok: bool, message: str) {
+    if !ok { p.found.push(message.clone()) }
+}
+
+/// Requires `ok` of operands `from..to`. An unknown type already has an error of its own.
+priv fn Problems.operands(mut p: Problems, types: Vec<Type>, from: u64, to: u64, wanted: str, ok: fn(Type) -> bool) {
+    for k in from..to {
+        if !(types[k] is .Unknown) && !ok(types[k]) {
+            p.found.push("operand ${k + 1} is ${types[k].text()}, but this needs $wanted")
+        }
+    }
+}
+
+/// Requires a `u1` at every other operand from 0 to `to`.
+priv fn Problems.conditions(mut p: Problems, types: Vec<Type>, to: u64) {
+    for k in 0..to { if k % 2 == 0 { p.operands(types, k, k + 1, "a u1 condition", is_bit) } }
+}
+
+/// The type shared by the operands at `from`, `from + step` and so on.
+priv fn Problems.shared(mut p: Problems, types: Vec<Type>, from: u64, step: u64) -> Type {
+    let shared = types[from]
+    let k = from
+    while k < types.len() {
+        if !(types[k] is .Unknown) && !types[k].is_data() {
+            p.found.push("a choice is ${types[k].text()}, which isn't data")
+        }
+        if types[k] != shared && !(types[k] is .Unknown) && !(shared is .Unknown) {
+            p.found.push("the choices have different types, ${shared.text()} and ${types[k].text()}")
+            return .Unknown
+        }
+        k += step
+    }
+    shared
+}
+
+priv fn Problems.fits(mut p: Problems, ty: Type, r: Range) {
+    if !ty.holds(r) {
+        p.found.push("the result can be anything from ${r.low.to_str()} to ${r.high.to_str()}, which ${ty.text()} can't hold")
+    }
+}
+
+priv fn Problems.constant(mut p: Problems, ty: Type, value: std.bigint.BigInt, what: str) {
+    if !ty.holds(Range.point(value)) {
+        p.found.push("the $what ${value.to_str()} doesn't fit in ${ty.text()}")
+    }
+}
+
+priv fn Problems.register(mut p: Problems, r: Register, ty: Type, types: Vec<Type>) {
+    p.operands(types, 0, 1, "a clock", is_clock)
+    if types[1] != ty && !(types[1] is .Unknown) {
+        p.found.push("the next value is ${types[1].text()}, but the register is ${ty.text()}")
+    }
+    if r.has_enable { p.operands(types, 2, 3, "a u1 enable", is_bit) }
+    if r.reset is .Some(reset) {
+        p.operands(types, types.len() - 1, types.len(), "a reset", is_reset)
+        p.constant(ty, reset.value, "reset value")
+    }
+    if r.init is .Some(value) { p.constant(ty, value, "initial value") }
+}
+
+priv fn sorted(xs: Vec<u64>) -> Vec<u64> {
+    let out = xs.clone()
+    out.sort()
+    out
+}
+
+/// Checks one node whose operands already have types, and returns its type.
+priv fn Module.check_node(m: Module, i: u64, mut p: Problems) -> Type {
+    let node = m.nodes[i]
+    let types: Vec<Type> = [m.nodes[a].ty for a in node.args]
+    let n = types.len()
+    match node.op {
+        .Input(_) => node.ty
+        .Const(value) => {
+            p.constant(node.ty, value, "constant")
+            node.ty
+        }
+        .Sum(terms) => {
+            p.operands(types, 0, n, "data", is_data)
+            if types.all({ t => t.is_data() }) { p.fits(node.ty, m.sum_range(i, terms)) }
+            node.ty
+        }
+        .Slice(low) => {
+            p.operands(types, 0, 1, "data", is_data)
+            if types[0].is_data() && (low >= types[0].width() || node.ty.width() > types[0].width() - low) {
+                p.found.push("the slice reaches past the end of a ${types[0].text()}")
+            }
+            node.ty
+        }
+        .Onehot(fact) => {
+            let conditions: Vec<u64> = [node.args[k] for k in 0..n if k % 2 == 0]
+            p.conditions(types, n)
+            let f = m.facts[fact]
+            if !(f.claim is .Onehot) || sorted(f.args) != sorted(conditions) {
+                p.found.push("the fact it names doesn't say that exactly one of these conditions is true")
+            }
+            p.shared(types, 1, 2)
+        }
+        .Reg(reg) => {
+            p.register(reg, node.ty, types)
+            node.ty
+        }
+        .Plain(op) => m.check_plain(i, op, types, mut p)
+    }
+}
+
+priv fn Module.check_plain(m: Module, i: u64, op: Plain, types: Vec<Type>, mut p: Problems) -> Type {
+    let node = m.nodes[i]
+    let n = types.len()
+    match op {
+        .Any => node.ty
+        .Wrap => {
+            p.operands(types, 0, n, "data", is_data)
+            node.ty
+        }
+        .Eq | .Ne | .Lt | .Le => {
+            p.operands(types, 0, n, "data", is_data)
+            Type.bit()
+        }
+        .Shl | .Shr => {
+            p.operands(types, 0, 1, "data", is_data)
+            p.operands(types, 1, 2, "an unsigned amount", is_unsigned)
+            if types[0].is_data() && is_unsigned(types[1]) {
+                match shift_range(m.range(node.args[0]), m.range(node.args[1]), op is .Shl) {
+                    .Some(r) => p.fits(node.ty, r)
+                    .None => p.found.push("the shift can produce a value wider than $MAX_WIDTH bits")
+                }
+            }
+            node.ty
+        }
+        .And | .Or | .Xor | .Not => {
+            p.operands(types, 0, n, "unsigned data", is_unsigned)
+            p.shared(types, 0, 1)
+        }
+        .Concat => {
+            p.operands(types, 0, n, "data", is_data)
+            if !types.all({ t => t.is_data() }) { return .Unknown }
+            let width: u64 = 0
+            for t in types { width += t.width() }
+            if width > MAX_WIDTH {
+                p.found.push("the result is wider than $MAX_WIDTH bits")
+                return .Unknown
+            }
+            .Data { signed: false, width }
+        }
+        .Mux => {
+            p.operands(types, 0, 1, "a u1 condition", is_bit)
+            p.shared(types, 1, 1)
+        }
+        .Index => {
+            p.operands(types, 0, 1, "an unsigned position", is_unsigned)
+            p.shared(types, 1, 1)
+        }
+        .Priority => {
+            p.conditions(types, n - 1)
+            // The values are at odd positions, and the default is last.
+            let values: Vec<Type> = [types[k] for k in 0..n if k % 2 == 1 || k == n - 1]
+            p.shared(values, 0, 1)
+        }
+        .Gate => {
+            p.operands(types, 0, 1, "a clock", is_clock)
+            p.operands(types, 1, 2, "a u1 enable", is_bit)
+            .Clock
+        }
+        .ClockMux => {
+            p.operands(types, 0, 1, "a u1 select", is_bit)
+            p.operands(types, 1, 3, "a clock", is_clock)
+            .Clock
+        }
+        .AsClock => {
+            p.operands(types, 0, 1, "a u1", is_bit)
+            .Clock
+        }
+        .ClockLevel => {
+            p.operands(types, 0, 1, "a clock", is_clock)
+            Type.bit()
+        }
+        .AsReset => {
+            p.operands(types, 0, 1, "a u1", is_bit)
+            node.ty
+        }
+        .ResetLevel => {
+            p.operands(types, 0, 1, "a reset", is_reset)
+            Type.bit()
+        }
+        .ResetAny => {
+            p.operands(types, 0, n, "a reset", is_reset)
+            .Reset { active_low: false }
+        }
+    }
+}
+
+priv fn Module.check_fact(m: Module, f: Fact, mut p: Problems) {
+    let types: Vec<Type> = [m.nodes[a].ty for a in f.args]
+    let n = types.len()
+    match f.claim {
+        .Exclusive | .Onehot => p.operands(types, 0, n, "a u1", is_bit)
+        .Range { low, high } => {
+            p.operands(types, 0, 1, "data", is_data)
+            p.unless(low <= high, "the range is empty")
+            if types[0].is_data() {
+                p.unless(types[0].holds(Range { low: low.clone(), high: high.clone() }), "the range goes beyond ${types[0].text()}")
+            }
+        }
+        .Clocks(_) => {
+            p.operands(types, 0, n, "a clock", is_clock)
+            p.unless(n >= 2, "a relation needs at least two clocks")
+        }
+        .Release => {
+            p.operands(types, 0, 1, "a reset", is_reset)
+            p.operands(types, 1, 2, "a clock", is_clock)
+        }
+    }
+}
+
+/// Port names are unique, and so are register names. Reports rely on both.
+priv fn Module.check_names(m: Module, places: Vec<str>, mut out: Vec<Finding>) {
+    let ports: Set<str> = Set.new()
+    let registers: Set<str> = Set.new()
+    for node in m.nodes {
+        let fresh = match node.op {
+            .Input(name) => ports.insert(name.clone())
+            .Reg(reg) => registers.insert(reg.name.clone())
+            _ => true
+        }
+        if !fresh { out.push(error(places[node.from.primary], "this name is already used")) }
+    }
+    for o in m.outputs {
+        if !ports.insert(o.name.clone()) { out.push(error(places[o.from.primary], "port ${o.name} is already used")) }
+    }
+}
+
+/// A name for messages: the RTL name if there is one, and the operation if not.
+pub fn Module.name_of(m: Module, i: u64) -> str {
+    match m.nodes[i].op {
+        .Input(name) => name.clone()
+        .Reg(reg) => reg.name.clone()
+        .Const(_) => "const"
+        .Sum(_) => "sum"
+        .Slice(_) => "slice"
+        .Onehot(_) => "onehot"
+        .Plain(op) => op.text()
+    }
+}
+
+/// Whether a node has the operands and the kind of type that its operation needs. The rest of
+/// the checker indexes operands without looking, so this comes first.
+priv fn Node.is_well_formed(node: Node, facts: u64) -> bool {
+    let n = node.args.len()
+    let has_data = node.ty is .Data { width, .. } && width >= 1 && width <= MAX_WIDTH
+    match node.op {
+        .Input(_) => n == 0 && (has_data || node.ty is .Clock | .Reset { .. })
+        .Const(_) => n == 0 && has_data
+        .Sum(terms) => {
+            for t in terms {
+                if t.left is .Arg(k) && k >= n { return false }
+                if t.right is .Some(right) && right is .Arg(k) && k >= n { return false }
+            }
+            terms.len() > 0 && has_data
+        }
+        .Slice(_) => n == 1 && has_data
+        .Onehot(fact) => n >= 2 && n % 2 == 0 && fact < facts
+        .Reg(reg) => {
+            let wanted: u64 = 2
+            if reg.has_enable { wanted += 1 }
+            if reg.reset is .Some(_) { wanted += 1 }
+            n == wanted && has_data
+        }
+        .Plain(op) => {
+            let form = op.form()
+            form.takes(n) && match form.declares {
+                .Nothing => true
+                .DataType => has_data
+                .ResetLevel => node.ty is .Reset { .. }
+            }
+        }
+    }
+}
+
+priv fn Provenance.is_valid(from: Provenance, sources: u64) -> bool {
+    from.primary < sources && from.others.all({ o => o < sources })
+}
+
+/// Finds broken references and operand lists. The reader can't produce these, but a pass that
+/// edits the graph can.
+priv fn Module.check_shape(m: Module, sources: u64) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    let nodes = m.nodes.len()
+    for i in 0..nodes {
+        let node = m.nodes[i]
+        if !node.from.is_valid(sources) {
+            out.push(error(m.name, "node $i, ${m.name_of(i)}, has a broken source location"))
+        }
+        if !node.args.all({ a => a < nodes }) || !node.is_well_formed(m.facts.len()) {
+            out.push(error(m.name, "node $i, ${m.name_of(i)}, has the wrong operands or type"))
+        }
+    }
+    for k in 0..m.facts.len() {
+        let f = m.facts[k]
+        let n = f.args.len()
+        let right_size = match f.claim {
+            .Range { .. } => n == 1
+            .Release => n == 2
+            _ => n >= 1
+        }
+        if !right_size || !f.args.all({ a => a < nodes }) || !f.from.is_valid(sources) {
+            out.push(error(m.name, "fact $k has the wrong operands or a broken source location"))
+        }
+    }
+    for o in m.outputs {
+        if o.value >= nodes || !o.from.is_valid(sources) {
+            out.push(error(m.name, "output ${o.name} has a broken value or source location"))
+        }
+    }
+    out
+}
+
+priv fn check_module(mut m: Module, places: Vec<str>, mut out: Vec<Finding>) {
+    let before = out.len()
+    out.append_move(m.check_shape(places.len()))
+    if out.len() > before { return }
+    m.check_names(places, mut out)
+    let order = m.order() catch {
+        Loop { nodes } => {
+            let steps: Vec<str> = ["${m.name_of(i)} at ${places[m.nodes[i].from.primary]}" for i in nodes]
+            out.push(error(places[m.nodes[nodes[0]].from.primary], "combinational loop: ${std.text.join(steps, ", ")}"))
+            return
+        }
+    }
+    for i in order.nodes {
+        // A register's operands may not have types yet, so registers are checked below.
+        if !m.nodes[i].op.is_reg() {
+            let p = Problems { found: [] }
+            let ty = m.check_node(i, mut p)
+            m.nodes[i].ty = ty
+            m.report(i, p, places, mut out)
+        }
+    }
+    for i in 0..m.nodes.len() {
+        if m.nodes[i].op.is_reg() {
+            let p = Problems { found: [] }
+            let _ = m.check_node(i, mut p)
+            m.report(i, p, places, mut out)
+        }
+    }
+    for f in m.facts {
+        let p = Problems { found: [] }
+        m.check_fact(f, mut p)
+        for message in p.found { out.push(error(places[f.from.primary], "fact: $message")) }
+    }
+    if out.len() > before { return }
+    for i in 0..m.nodes.len() {
+        if m.nodes[i].op is .Onehot(fact) && m.facts[fact].needs_permission() {
+            out.push(m.warning(i, places, "this select relies on a designer's claim that exactly one condition is true"))
+        }
+        if m.nodes[i].op is .Plain(op) && op is .ClockLevel {
+            out.push(m.warning(i, places, "clock ${m.name_of(m.nodes[i].args[0])} is used as data"))
+        }
+    }
+    Timing.new(m, order).warn(m, places, mut out)
+}
+
+priv fn Module.report(m: Module, i: u64, p: Problems, places: Vec<str>, mut out: Vec<Finding>) {
+    for message in p.found {
+        out.push(error(places[m.nodes[i].from.primary], "${m.name_of(i)}: $message"))
+    }
+}
+
+/// Infers every type and returns what's wrong with the design. If there are no errors, the
+/// findings also cover clocks, resets and designer claims.
+pub fn check(mut d: Design) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    let places: Vec<str> = []
+    for s in d.sources {
+        if s.file >= d.files.len() { return [error("sources", "a source range names a file that doesn't exist")] }
+        places.push("${d.files[s.file]}:${s.line}.${s.column}")
+    }
+    let names: Set<str> = Set.new()
+    for m in d.modules {
+        if !names.insert(m.name.clone()) { out.push(error(m.name, "this module is defined twice")) }
+    }
+    for k in 0..d.modules.len() { check_module(mut d.modules[k], places, mut out) }
+    out
+}
+
+pub fn has_errors(findings: Vec<Finding>) -> bool { findings.any({ f => f.severity is .Error }) }
