@@ -11,6 +11,7 @@ a checkout of https://github.com/The-OpenROAD-Project/OpenROAD-flow-scripts.
 import re
 import sys
 import tempfile
+from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 
@@ -29,8 +30,8 @@ def fix_sv2v(verilog: str) -> str:
     return body.sub(lambda m: re.sub(r"\bdecr = 1'b0;", "", m[0]), verilog)
 
 
-def main() -> int:
-    importer, synth, ibex, mock_alu, *only = sys.argv[1:]
+def designs(ibex: str, mock_alu: str, only: list[str], examine: Callable[[list[str], Path], str]) -> int:
+    """Run `examine` on each design, with the arguments that import it and the design as plain Verilog."""
     rtl, prim = Path(ibex, "rtl"), Path(ibex, "vendor/lowrisc_ip/ip")
     libraries = [prim / "prim/rtl", prim / "prim_generic/rtl"]
     options = [f"-I{prim / 'prim/rtl'}", f"-I{Path(ibex, 'vendor/lowrisc_ip/dv/sv/dv_utils')}", "-DSYNTHESIS"]
@@ -42,7 +43,7 @@ def main() -> int:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory, top + ".v")
             path.write_text(plain)
-            return check([importer, *arguments, "--top", top], synth, path)
+            return examine([*arguments, "--top", top], path)
 
     def check_ibex(top: str) -> str:
         plain = run("sv2v", *options, *(f"--libdir={d}" for d in libraries), f"--top={top}", *map(str, ibex_files))
@@ -57,6 +58,11 @@ def main() -> int:
     unknown = set(only) - set(jobs)
     assert not unknown, f"no such module: {unknown}"
     return report({name: job for name, job in jobs.items() if not only or name in only})
+
+
+def main() -> int:
+    importer, synth, ibex, mock_alu, *only = sys.argv[1:]
+    return designs(ibex, mock_alu, only, lambda arguments, rtl: check([importer, *arguments], synth, rtl))
 
 
 if __name__ == "__main__":

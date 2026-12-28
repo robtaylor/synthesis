@@ -1,0 +1,240 @@
+/// The mapped netlist.
+namespace synth.gate
+
+@derive(Copy, Eq)
+pub enum Part { Gate, Flop, ClockGate }
+
+/// Cells that can replace each other, smallest first.
+pub struct Family {
+    pub part: Part
+    /// The pins are in the same order for every choice: the inputs of the function, or the clock, the
+    /// data and the reset of a flop, or the clock and the enable of a clock gate.
+    pub choices: Vec<synth.tech.Match>
+    /// For each choice, pins that are held at a level.
+    pub ties: Vec<Vec<(u64, bool)>>
+}
+
+pub struct Instance {
+    pub family: u64
+    pub size: u64
+    /// The net on each pin.
+    pub inputs: Vec<u64>
+    pub output: u64
+    /// The word-level nodes it came from, with the main one first.
+    pub from: Vec<u64>
+    /// Empty for gates, which get a number.
+    pub name: str
+    /// For a flop, whether it holds the inverse of the register bit.
+    pub is_inverted: bool
+}
+
+/// An instance of anything but a flop.
+pub fn Instance.unnamed(family: u64, size: u64, move inputs: Vec<u64>, output: u64, move from: Vec<u64>) -> Instance {
+    Instance { family, size, inputs, output, from, name: "", is_inverted: false }
+}
+
+pub struct NetPort {
+    pub name: str
+    pub is_input: bool
+    /// The word-level node behind it.
+    pub node: u64
+    pub nets: Vec<u64>
+}
+
+/// The nets that are always 0 and always 1.
+pub const ZERO: u64 = 0
+pub const ONE: u64 = 1
+
+pub struct Netlist {
+    pub name: str
+    pub families: Vec<Family>
+    pub instances: Vec<Instance>
+    /// How many nets there are.
+    pub nets: u64
+    pub ports: Vec<NetPort>
+}
+
+pub fn Netlist.add_net(mut n: Netlist) -> u64 {
+    n.nets += 1
+    n.nets - 1
+}
+
+pub fn Netlist.chosen(n: Netlist, i: u64) -> view synth.tech.Match {
+    let x = n.instances[i]
+    n.families[x.family].choices[x.size]
+}
+
+/// Whether an instance is plain logic, and not a flop or a clock gate.
+pub fn Netlist.is_gate(n: Netlist, i: u64) -> bool { n.families[n.instances[i].family].part is .Gate }
+
+pub fn Netlist.area(n: Netlist, m: synth.tech.Model) -> f64 {
+    let total: f64 = 0.0
+    for i in 0..n.instances.len() { total += m.library.cells[n.chosen(i).cell].area }
+    total
+}
+
+/// The net of a literal in the mapped graph.
+priv fn net_for(net_of: Map<u64, u64>, lit: u64) -> u64 fails { MapError } {
+    net_of.lookup(lit) ?? (fail MapError { node: .None, message: "ABC's netlist uses a signal that nothing drives" })
+}
+
+/// The net of a clock.
+priv fn clock_for(clocks: Map<u64, u64>, node: u64) -> u64 fails { MapError } {
+    clocks.lookup(node) ?? (fail MapError { node: .Some(node), message: "nothing drives this clock" })
+}
+
+/// Builds the netlist from the mapped logic and the registers around it.
+pub fn assemble(module: synth.ir.Module, low: Lowered, gates: Gates, mapped: Mapped, model: synth.tech.Model) -> Netlist fails { MapError } {
+    let out = Netlist { name: module.name.clone(), families: [f.clone() for f in gates.families], instances: [], nets: 2, ports: [] }
+    // The net of each literal, and of each clock.
+    let net_of: Map<u64, u64> = Map.new()
+    net_of.insert(FALSE, ZERO)
+    net_of.insert(TRUE, ONE)
+    let clocks: Map<u64, u64> = Map.new()
+    let bits: Map<u64, Vec<u64>> = Map.new()
+    for i in 0..module.nodes.len() {
+        let .Input(name) = module.nodes[i].op else { continue }
+        let nets: Vec<u64> = []
+        for _ in 0..std.num.max(module.nodes[i].ty.width(), 1) { nets.push(out.add_net()) }
+        if module.nodes[i].ty is .Clock { clocks.insert(i, nets[0]) }
+        out.ports.push(NetPort { name: name.clone(), is_input: true, node: i, nets: nets.clone() })
+        bits.insert(i, nets)
+    }
+    let flop_output = Vec.filled(low.registers.len(), 0u64)
+    let late: Vec<(u64, u64)> = []
+    for k in 0..low.inputs.len() {
+        let lit = (k + 1) * 2
+        match low.inputs[k] {
+            .Port { node, bit } => { net_of.insert(lit, (bits.get_cloned(node) ?? [])[bit]) }
+            .Register { index } => {
+                flop_output[index] = out.add_net()
+                net_of.insert(lit, flop_output[index])
+            }
+            .Clock { node } => late.push((lit, node))
+        }
+    }
+    for x in mapped.instances {
+        let gate = mapped.gates[x.gate]
+        // The constant nets cover gates that are constant.
+        net_of.insert(x.root, if gate == ZERO_GATE { ZERO } else if gate == ONE_GATE { ONE } else { out.add_net() })
+    }
+    // Clocks that are made here. Each one can depend on another.
+    let gated = Vec.filled(low.gates.len(), 0u64)
+    for k in 0..low.gates.len() {
+        gated[k] = out.add_net()
+        clocks.insert(low.gates[k].node, gated[k])
+    }
+    // A clock made from data can be read as data again, so each round finds what the last one allowed.
+    for _ in 0..low.made_clocks.len() + 1 {
+        for x in late { if clocks.lookup(x.1) is .Some(net) { net_of.insert(x.0, net) } }
+        for node in low.made_clocks.keys() {
+            let .Some(o) = low.made_clocks.lookup(node) else { continue }
+            if net_of.lookup(mapped.outputs[o]) is .Some(net) { clocks.insert(node, net) }
+        }
+    }
+    let marks = Vec.filled(mapped.left.len(), std.u64.MAX)
+    for k in 0..mapped.instances.len() {
+        let x = mapped.instances[k]
+        if mapped.gates[x.gate] == ZERO_GATE || mapped.gates[x.gate] == ONE_GATE { continue }
+        let family = gates.by_name.lookup(mapped.gates[x.gate]) ?? (fail MapError { node: .None, message: "ABC used an unknown gate '${mapped.gates[x.gate]}'" })
+        let inputs: Vec<u64> = []
+        for l in x.inputs { inputs.push(net_for(net_of, l)?) }
+        let output = net_for(net_of, x.root)?
+        out.instances.push(Instance.unnamed(family, 0, move inputs, output, mapped.sources(x, mut marks, k)))
+    }
+    // The few gates that are still without an origin only exist for the gates that they feed.
+    let reader = Vec.filled(out.nets, NOBODY)
+    for i in 0..out.instances.len() { for x in out.instances[i].inputs { if !out.instances[i].from.is_empty() { reader[x] = i } } }
+    loop {
+        let changed = false
+        for i in 0..out.instances.len() {
+            let k = reader[out.instances[i].output]
+            if !out.instances[i].from.is_empty() || k == NOBODY { continue }
+            out.instances[i].from = out.instances[k].from.clone()
+            for x in out.instances[i].inputs.clone() { reader[x] = i }
+            changed = true
+        }
+        if !changed { break }
+    }
+    // Clocks for flops that work on the other edge.
+    let inverted: Map<u64, u64> = Map.new()
+    for r in low.registers {
+        if !low.kinds[r.kind].is_clock_inverted || inverted.contains(r.clock) { continue }
+        let output = out.add_net()
+        inverted.insert(r.clock, output)
+        out.instances.push(Instance.unnamed(gates.inverter, 0, [clock_for(clocks, r.clock)?], output, [r.node]))
+    }
+    let first_flop = out.families.len()
+    for kind in low.kinds { out.families.push(Family { part: .Flop, choices: [c.clone() for c in kind.choices], ties: kind.ties.clone() }) }
+    for k in 0..low.registers.len() {
+        let r = low.registers[k]
+        let .Reg(reg) = module.nodes[r.node].op else { continue }
+        let clock = clock_for(if low.kinds[r.kind].is_clock_inverted { inverted } else { clocks }, r.clock)?
+        let inputs: Vec<u64> = [clock, net_for(net_of, mapped.outputs[r.data])?]
+        if r.reset is .Some(o) { inputs.push(net_for(net_of, mapped.outputs[o])?) }
+        let name = bit_name(reg.name, r.bit, module.nodes[r.node].ty.width())
+        out.instances.push(Instance {
+            family: first_flop + r.kind
+            size: 0
+            inputs
+            output: flop_output[k]
+            from: [r.node]
+            name
+            is_inverted: low.kinds[r.kind].is_inverted
+        })
+    }
+    for k in 0..low.gates.len() {
+        let g = low.gates[k]
+        let family = clock_gates(model, g.is_negedge) ?? (fail MapError { node: .Some(g.node), message: "the library has no clock gate for this" })
+        let inputs: Vec<u64> = [clock_for(clocks, g.clock)?, net_for(net_of, mapped.outputs[g.enable])?]
+        out.instances.push(Instance.unnamed(out.families.len(), 0, move inputs, gated[k], [g.node]))
+        out.families.push(move family)
+    }
+    for p in low.ports {
+        let nets: Vec<u64> = []
+        if p.is_clock { nets.push(clock_for(clocks, p.node)?) } else {
+            for b in 0..p.width { nets.push(net_for(net_of, mapped.outputs[p.start + b])?) }
+        }
+        out.ports.push(NetPort { name: p.name.clone(), is_input: false, node: p.node, nets })
+    }
+    out
+}
+
+/// The origins of every AND that a gate covers, starting with its output.
+priv fn Mapped.sources(m: Mapped, x: MappedGate, mut marks: Vec<u64>, mark: u64) -> Vec<u64> {
+    let root = x.root >> 1
+    for l in x.inputs { marks[l >> 1] = mark }
+    let out: Vec<u64> = []
+    // An inverter covers no AND, so it takes the origins of what it inverts.
+    if marks[root] == mark { return m.origins[root].clone() }
+    let waiting: Vec<u64> = [root]
+    let at: u64 = 0
+    while at < waiting.len() {
+        let v = waiting[at]
+        at += 1
+        if v <= m.inputs || marks[v] == mark { continue }
+        marks[v] = mark
+        for o in m.origins[v] { if !out.contains(o) { out.push(o) } }
+        waiting.push(m.left[v] >> 1)
+        waiting.push(m.right[v] >> 1)
+    }
+    out
+}
+
+/// Clock gates for registers on one edge, smallest first.
+priv fn clock_gates(m: synth.tech.Model, is_negedge: bool) -> Option<Family> {
+    let ranked: Vec<(f64, u64)> = []
+    for i in 0..m.library.cells.len() {
+        let c = m.library.cells[i]
+        if c.role is .ClockGate(g) && g.is_negedge == is_negedge && !c.dont_use { ranked.push((c.area, i)) }
+    }
+    if ranked.is_empty() { return .None }
+    ranked.sort()
+    let out = Family { part: .ClockGate, choices: [], ties: [] }
+    for r in ranked {
+        let .ClockGate(g) = m.library.cells[r.1].role else { continue }
+        out.choices.push(synth.tech.Match { cell: r.1, output: g.output, pins: [g.clock, g.enable] })
+        out.ties.push(if g.test_enable is .Some(t) { [(t, false)] } else { [] })
+    }
+    .Some(out)
+}

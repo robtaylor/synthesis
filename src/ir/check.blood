@@ -485,6 +485,12 @@ priv fn Module.report(m: Module, i: u64, p: Problems, places: Vec<str>, mut out:
     }
 }
 
+/// A source range's start, for messages.
+pub fn Design.place(d: Design, s: Source) -> str { "${d.files[s.file]}:${s.line}.${s.column}" }
+
+/// Where a node comes from, for messages.
+pub fn Design.place_of(d: Design, m: Module, i: u64) -> str { d.place(d.sources[m.nodes[i].from.primary]) }
+
 /// Infers every type and returns what's wrong with the design. If there are no errors, the
 /// findings also cover clocks, resets and designer claims.
 pub fn check(mut d: Design) -> Vec<Finding> {
@@ -492,7 +498,7 @@ pub fn check(mut d: Design) -> Vec<Finding> {
     let places: Vec<str> = []
     for s in d.sources {
         if s.file >= d.files.len() { return [error("sources", "a source range names a file that doesn't exist")] }
-        places.push("${d.files[s.file]}:${s.line}.${s.column}")
+        places.push(d.place(s))
     }
     let names: Set<str> = Set.new()
     for m in d.modules {

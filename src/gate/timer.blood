@@ -1,0 +1,324 @@
+/// Static timing for a netlist: when each net switches, and how late it could.
+///
+/// Clocks are ideal: every flop launches and captures at time 0, whatever edge it uses. Wires have no load.
+/// Times are in ps and loads in fF.
+namespace synth.gate
+
+/// When each edge of a signal arrives, and its slew.
+@derive(Copy)
+pub struct Wave {
+    pub rise: f64
+    pub fall: f64
+    pub rise_slew: f64
+    pub fall_slew: f64
+}
+
+const NEVER: f64 = -1.0e30
+const ALWAYS: f64 = 1.0e30
+pub const NOBODY: u64 = 0xffff_ffff_ffff_ffff
+
+/// What surrounds the design.
+pub struct Surroundings {
+    /// The cell that drives each input. Its delay without a load isn't counted.
+    pub driver: synth.tech.Match
+    /// The load on each output.
+    pub load: f64
+    /// When outputs and flop inputs have to be ready.
+    pub period: f64
+}
+
+/// What timing needs to know about one choice in a family.
+priv struct Drive {
+    cell: u64
+    /// The capacitance of each input.
+    loads: Vec<f64>
+    paths: Vec<synth.tech.Path>
+    /// Where the paths of each input start in `paths`, and where the last ones end.
+    starts: Vec<u64>
+    /// The setup arcs at the data or enable pin.
+    setups: Vec<u64>
+    data: u64
+    pub area: f64
+}
+
+pub struct Timer {
+    pub around: Surroundings
+    drives: Vec<Vec<Drive>>
+    port_driver: Drive
+    pub waves: Vec<Wave>
+    /// The latest that each edge of each net may arrive.
+    pub rise_limit: Vec<f64>
+    pub fall_limit: Vec<f64>
+    pub loads: Vec<f64>
+    /// The instance that drives each net, or `NOBODY`.
+    pub driver: Vec<u64>
+    /// The instance and pin of each sink, by net.
+    pub sinks: Vec<Vec<(u64, u64)>>
+    /// How many output ports each net feeds.
+    pub ports: Vec<u64>
+    is_clock: Vec<bool>
+    is_input: Vec<bool>
+    /// Instances with drivers first. Flops come before everything they drive.
+    order: Vec<u64>
+    /// The slack of the worst path.
+    pub worst: f64
+}
+
+priv fn Drive.new(m: synth.tech.Model, part: Part, x: synth.tech.Match) -> Drive {
+    let c = m.library.cells[x.cell]
+    let data = if part is .Gate { 0 } else { x.pins[1] }
+    let setups: Vec<u64> = if part is .Gate { [] } else { [k for k in 0..c.pins[data].arcs.len() if c.pins[data].arcs[k].kind is .Setup(_)] }
+    let paths = c.paths(x.output, x.pins)
+    let starts = [paths.find_index { p => p.input >= k } ?? paths.len() for k in 0..x.pins.len() + 1]
+    Drive { cell: x.cell, loads: [c.pins[p].capacitance for p in x.pins], paths: move paths, starts, setups, data, area: c.area }
+}
+
+/// The output of a cell, for its inputs and a load.
+priv fn Drive.wave(d: Drive, inputs: Vec<Wave>, load: f64) -> Wave {
+    let out = Wave { rise: NEVER, fall: NEVER, rise_slew: 0.0, fall_slew: 0.0 }
+    for p in d.paths {
+        let w = inputs[p.input]
+        let (start, slew) = if p.cause is .Rise { (w.rise, w.rise_slew) } else { (w.fall, w.fall_slew) }
+        if start <= NEVER { continue }
+        let (delay, out_slew) = p.at(slew, load)
+        if p.effect is .Rise {
+            out.rise = std.num.max(out.rise, start + delay)
+            out.rise_slew = std.num.max(out.rise_slew, out_slew)
+        } else {
+            out.fall = std.num.max(out.fall, start + delay)
+            out.fall_slew = std.num.max(out.fall_slew, out_slew)
+        }
+    }
+    out
+}
+
+/// The latest each edge of input `k` may arrive, given when the output has to be ready.
+priv fn Drive.limits(d: Drive, k: u64, input: Wave, load: f64, rise_limit: f64, fall_limit: f64) -> (f64, f64) {
+    let (rise, fall) = (ALWAYS, ALWAYS)
+    for j in d.starts[k]..d.starts[k + 1] {
+        let p = d.paths[j]
+        let limit = if p.effect is .Rise { rise_limit } else { fall_limit }
+        if limit >= ALWAYS { continue }
+        if p.cause is .Rise {
+            rise = std.num.min(rise, limit - p.delay_at(input.rise_slew, load))
+        } else {
+            fall = std.num.min(fall, limit - p.delay_at(input.fall_slew, load))
+        }
+    }
+    (rise, fall)
+}
+
+/// The time that data must be ready before the clock.
+priv fn Drive.setup(d: Drive, m: synth.tech.Model, input: Wave) -> (f64, f64) {
+    let pin = m.library.cells[d.cell].pins[d.data]
+    let (rise, fall) = (0.0f64, 0.0f64)
+    for k in 0..d.setups.len() {
+        let a = pin.arcs[d.setups[k]]
+        if a.check(.Rise, 0.0, input.rise_slew) is .Some(t) { rise = if k == 0 { t } else { std.num.max(rise, t) } }
+        if a.check(.Fall, 0.0, input.fall_slew) is .Some(t) { fall = if k == 0 { t } else { std.num.max(fall, t) } }
+    }
+    (rise, fall)
+}
+
+/// A timer for a netlist. It has no times until `update`.
+pub fn Timer.new(n: Netlist, m: synth.tech.Model, move around: Surroundings) -> Timer {
+    let drives: Vec<Vec<Drive>> = []
+    for f in n.families { drives.push([Drive.new(m, f.part, x) for x in f.choices]) }
+    let port_driver = Drive.new(m, .Gate, around.driver)
+    let t = Timer {
+        around: move around
+        drives
+        port_driver
+        waves: []
+        rise_limit: []
+        fall_limit: []
+        loads: []
+        driver: []
+        sinks: []
+        ports: []
+        is_clock: []
+        is_input: []
+        order: []
+        worst: 0.0
+    }
+    t.connect(n)
+    t
+}
+
+/// Everything that `update` computes.
+pub struct Times {
+    waves: Vec<Wave>
+    rise_limit: Vec<f64>
+    fall_limit: Vec<f64>
+    loads: Vec<f64>
+    worst: f64
+}
+
+pub fn Timer.save(t: Timer) -> Times {
+    Times { waves: t.waves.clone(), rise_limit: t.rise_limit.clone(), fall_limit: t.fall_limit.clone(), loads: t.loads.clone(), worst: t.worst }
+}
+
+/// Goes back to saved times, which is quicker than `update`. The sizes have to be the ones from then.
+pub fn Timer.restore(mut t: Timer, x: Times) {
+    t.waves = x.waves.clone()
+    t.rise_limit = x.rise_limit.clone()
+    t.fall_limit = x.fall_limit.clone()
+    t.loads = x.loads.clone()
+    t.worst = x.worst
+}
+
+/// Catches up with new nets or instances.
+pub fn Timer.rebuild(mut t: Timer, n: Netlist, m: synth.tech.Model) {
+    t.connect(n)
+    t.update(n, m)
+}
+
+/// Works out what drives what. Needed after nets or instances change, but not after sizing.
+pub fn Timer.connect(mut t: Timer, n: Netlist) {
+    t.driver = Vec.filled(n.nets, NOBODY)
+    t.sinks = [[] for _ in 0..n.nets]
+    t.ports = Vec.filled(n.nets, 0u64)
+    t.is_clock = Vec.filled(n.nets, false)
+    t.is_input = Vec.filled(n.nets, false)
+    for p in n.ports {
+        for x in p.nets { if p.is_input { t.is_input[x] = true } else { t.ports[x] += 1 } }
+    }
+    let waiting = Vec.filled(n.instances.len(), 0u64)
+    for i in 0..n.instances.len() {
+        let x = n.instances[i]
+        t.driver[x.output] = i
+        for k in 0..x.inputs.len() { t.sinks[x.inputs[k]].push((i, k)) }
+        if !n.is_gate(i) { t.is_clock[x.inputs[0]] = true }
+    }
+    for i in 0..n.instances.len() {
+        if !n.is_gate(i) { continue }
+        for x in n.instances[i].inputs { if t.driver[x] != NOBODY { waiting[i] += 1 } }
+    }
+    t.order = [i for i in 0..n.instances.len() if waiting[i] == 0]
+    let at: u64 = 0
+    while at < t.order.len() {
+        for s in t.sinks[n.instances[t.order[at]].output] {
+            if !n.is_gate(s.0) { continue }
+            waiting[s.0] -= 1
+            if waiting[s.0] == 0 { t.order.push(s.0) }
+        }
+        at += 1
+    }
+    assert t.order.len() == n.instances.len()
+}
+
+priv fn Timer.drive(t: Timer, n: Netlist, i: u64) -> view Drive {
+    let x = n.instances[i]
+    t.drives[x.family][x.size]
+}
+
+/// The wave on a net whose driver sees a load.
+priv fn Timer.wave_at(t: Timer, n: Netlist, m: synth.tech.Model, net: u64, load: f64) -> Wave {
+    let ideal = Wave { rise: 0.0, fall: 0.0, rise_slew: 0.0, fall_slew: 0.0 }
+    if t.is_clock[net] { return ideal }
+    if t.driver[net] == NOBODY {
+        // A constant never switches.
+        if !t.is_input[net] { return Wave { rise: NEVER, fall: NEVER, rise_slew: 0.0, fall_slew: 0.0 } }
+        let loaded = t.port_driver.wave([ideal], load)
+        let empty = t.port_driver.wave([ideal], 0.0)
+        return Wave { rise: loaded.rise - empty.rise, fall: loaded.fall - empty.fall, rise_slew: loaded.rise_slew, fall_slew: loaded.fall_slew }
+    }
+    let i = t.driver[net]
+    t.drive(n, i).wave([t.waves[x] for x in n.instances[i].inputs], load)
+}
+
+/// Recomputes everything for the current sizes.
+pub fn Timer.update(mut t: Timer, n: Netlist, m: synth.tech.Model) {
+    t.loads = [t.ports[x].to_f64() * t.around.load for x in 0..n.nets]
+    for i in 0..n.instances.len() {
+        let x = n.instances[i]
+        for k in 0..x.inputs.len() { t.loads[x.inputs[k]] += t.drives[x.family][x.size].loads[k] }
+    }
+    t.waves = [if t.driver[x] == NOBODY { t.wave_at(n, m, x, t.loads[x]) } else { Wave { rise: 0.0, fall: 0.0, rise_slew: 0.0, fall_slew: 0.0 } } for x in 0..n.nets]
+    for i in t.order {
+        let net = n.instances[i].output
+        t.waves[net] = t.wave_at(n, m, net, t.loads[net])
+    }
+    t.rise_limit = [if t.ports[x] > 0 && !t.is_clock[x] { t.around.period } else { ALWAYS } for x in 0..n.nets]
+    t.fall_limit = t.rise_limit.clone()
+    for i in 0..n.instances.len() {
+        let x = n.instances[i]
+        if n.is_gate(i) { continue }
+        let (rise, fall) = t.drive(n, i).setup(m, t.waves[x.inputs[1]])
+        t.lower_limit(x.inputs[1], t.around.period - rise, t.around.period - fall)
+    }
+    for k in 0..t.order.len() {
+        let i = t.order[t.order.len() - 1 - k]
+        let x = n.instances[i]
+        if !n.is_gate(i) || t.is_clock[x.output] { continue }
+        for p in 0..x.inputs.len() {
+            let (rise, fall) = t.drive(n, i).limits(p, t.waves[x.inputs[p]], t.loads[x.output], t.rise_limit[x.output], t.fall_limit[x.output])
+            t.lower_limit(x.inputs[p], rise, fall)
+        }
+    }
+    t.worst = ALWAYS
+    for x in 0..n.nets { t.worst = std.num.min(t.worst, t.slack(x)) }
+}
+
+priv fn Timer.lower_limit(mut t: Timer, net: u64, rise: f64, fall: f64) {
+    t.rise_limit[net] = std.num.min(t.rise_limit[net], rise)
+    t.fall_limit[net] = std.num.min(t.fall_limit[net], fall)
+}
+
+priv fn slack_of(w: Wave, rise_limit: f64, fall_limit: f64) -> f64 {
+    let rise = if w.rise <= NEVER || rise_limit >= ALWAYS { ALWAYS } else { rise_limit - w.rise }
+    let fall = if w.fall <= NEVER || fall_limit >= ALWAYS { ALWAYS } else { fall_limit - w.fall }
+    std.num.min(rise, fall)
+}
+
+/// How much later the net could switch.
+pub fn Timer.slack(t: Timer, net: u64) -> f64 { slack_of(t.waves[net], t.rise_limit[net], t.fall_limit[net]) }
+
+/// The slack of one sink, if its net had wave `w`.
+pub fn Timer.sink_slack(t: Timer, n: Netlist, m: synth.tech.Model, sink: (u64, u64), w: Wave) -> f64 {
+    let x = n.instances[sink.0]
+    let d = t.drive(n, sink.0)
+    if n.is_gate(sink.0) {
+        if t.is_clock[x.output] { return ALWAYS }
+        let (rise, fall) = d.limits(sink.1, w, t.loads[x.output], t.rise_limit[x.output], t.fall_limit[x.output])
+        return slack_of(w, rise, fall)
+    }
+    if sink.1 != 1 { return ALWAYS }
+    let (rise, fall) = d.setup(m, w)
+    slack_of(w, t.around.period - rise, t.around.period - fall)
+}
+
+/// The worst slack near instance `i` if it had another size: at its own sinks, and at the others that share its inputs.
+///
+/// Once it's clear that the answer is `enough` or less, it returns whatever it has so far.
+pub fn Timer.slack_with(t: Timer, n: Netlist, m: synth.tech.Model, i: u64, size: u64, enough: f64) -> f64 {
+    let x = n.instances[i]
+    let now = t.drives[x.family][x.size]
+    let then = t.drives[x.family][size]
+    let worst = ALWAYS
+    let inputs: Vec<Wave> = []
+    for k in 0..x.inputs.len() {
+        if worst <= enough { return worst }
+        let net = x.inputs[k]
+        let w = t.wave_at(n, m, net, t.loads[net] + then.loads[k] - now.loads[k])
+        inputs.push(w)
+        if t.is_clock[net] { continue }
+        if t.ports[net] > 0 { worst = std.num.min(worst, slack_of(w, t.around.period, t.around.period)) }
+        // With many sinks, one more or less hardly changes the slew, so the limit from before will do.
+        if t.sinks[net].len() > 12 {
+            worst = std.num.min(worst, t.slack(net) + std.num.min(t.waves[net].rise - w.rise, t.waves[net].fall - w.fall))
+            continue
+        }
+        for s in t.sinks[net] { if s.0 != i { worst = std.num.min(worst, t.sink_slack(n, m, s, w)) } }
+    }
+    if !n.is_gate(i) {
+        let (rise, fall) = then.setup(m, inputs[1])
+        worst = std.num.min(worst, slack_of(inputs[1], t.around.period - rise, t.around.period - fall))
+    }
+    if t.is_clock[x.output] || worst <= enough { return worst }
+    let out = then.wave(inputs, t.loads[x.output])
+    if t.ports[x.output] > 0 { worst = std.num.min(worst, slack_of(out, t.around.period, t.around.period)) }
+    if t.sinks[x.output].len() > 12 { return std.num.min(worst, slack_of(out, t.rise_limit[x.output], t.fall_limit[x.output])) }
+    for s in t.sinks[x.output] { worst = std.num.min(worst, t.sink_slack(n, m, s, out)) }
+    worst
+}

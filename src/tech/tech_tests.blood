@@ -232,3 +232,38 @@ test "files that measure slews differently can't be mixed" {
     } catch { LibertyError { .. } => true }
     assert refused
 }
+
+test "compact paths give the worst delay over all conditions" {
+    let arc = r#"timing () { related_pin : "A"; timing_sense : SENSE; WHEN
+      cell_rise (delay) { values (ROWS); } rise_transition (delay) { values ("0.001, 0.002", "0.003, 0.004"); }
+      cell_fall (delay) { values (ROWS); } fall_transition (delay) { values ("0.004, 0.003", "0.002, 0.001"); } }"#
+    let low = arc.replace("SENSE", "positive_unate").replace("WHEN", "when : \"B\";").replace("ROWS", "\"0.010, 0.030\", \"0.014, 0.038\"")
+    let high = arc.replace("SENSE", "non_unate").replace("WHEN", "when : \"!B\";").replace("ROWS", "\"0.012, 0.020\", \"0.013, 0.039\"")
+    let pins = "pin (A) { direction : input; } pin (B) { direction : input; }"
+    let c = library("cell (x) { area : 1; $pins pin (Y) { direction : output; capacitance : 0.0005; function : \"A ^ B\"; $low $high } }")?.cells[0].clone()
+    let paths = c.paths(2, [1, 0])
+    for cause in [Edge.Rise, Edge.Fall] {
+        for effect in [Edge.Rise, Edge.Fall] {
+            for slew in [5.0f64, 10.0, 13.0, 25.0] {
+                for load in [0.1f64, 1.5, 4.0] {
+                    let wanted = -1.0e30f64
+                    for k in 0..c.pins[2].arcs.len() {
+                        if c.pins[2].arcs[k].can_cause(cause, effect) && c.timing(2, k, effect, slew, load) is .Some(t) { wanted = std.num.max(wanted, t.delay) }
+                    }
+                    let got = -1.0e30f64
+                    for p in paths {
+                        assert p.input == 1
+                        if p.cause == cause && p.effect == effect { got = std.num.max(got, p.at(slew, load).0) }
+                    }
+                    assert std.f64.abs(got - wanted) < 1.0e-6
+                }
+            }
+        }
+    }
+}
+
+test "cells are avoided by name, with wildcards" {
+    let l = library(std.text.join([gate(n, 1, "A", "!A") for n in ["INVx1", "INVxp5", "SDFx1", "x1INV"]], "\n"))?
+    l.avoid(["*xp*", "SDF*", "x1"])
+    assert [c.name.clone() for c in l.cells if c.dont_use] == ["INVxp5", "SDFx1"]
+}

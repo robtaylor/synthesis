@@ -1,0 +1,104 @@
+# Mapping
+
+*Reference: the current design as it stands in the code. The why lives in the decision records linked from each section; the not-yet-built work is under [Implementation status](#implementation-status). Present tense means "true today". If a claim here is stale, the code moved and this doc didn't.*
+
+Mapping turns a checked module into a sized netlist of library cells in Verilog, where every cell names its RTL lines. The command is `synth map`, and the code is in `src/gate/`. ABC does the logic restructuring and matching as a separate process. Rationale: [Decision 0001](decisions/0001-separate-synthesizer-with-its-own-two-level-ir.md) and [Decision 0002](decisions/0002-do-our-own-buffering-and-sizing-and-recover-origins-by-simulation.md).
+
+## Implementation status
+
+**Implemented:**
+
+| Part | Where |
+|---|---|
+| And-inverter graph with origins | `aig.blood` |
+| Adders, multipliers and sums of products | `arith.blood` |
+| Word level to graph | `lower.blood`, `flops.blood`, `settle.blood` |
+| Files exchanged with ABC, and running it | `xaiger.blood`, `abc.blood` |
+| Origin recovery | `recover.blood` |
+| Netlist and Verilog | `netlist.blood`, `verilog.blood` |
+| Timing, buffering and sizing | `timer.blood`, `size.blood` |
+| Trying several candidates | `flow.blood` |
+
+**Not done:**
+
+- Wire load and clock skew. Clocks are ideal and nets have only pin capacitance.
+- Half-cycle paths. A path between flops on opposite edges is timed as a full cycle.
+- One arithmetic style per sum. Every sum in a module gets the same one.
+- Tie cells. Constants are written as `1'b0` and `1'b1`.
+- Full-adder cells, scan flops and latches. The mapper never uses them.
+- Hold fixing, power, and more than one corner.
+- Protecting clock-domain crossings. The [specification](../spec/ir-text-format.md) says logic that feeds a crossing can't be restructured, but all logic goes to ABC together. An inverter can also end up between two synchronizer flops. `synth check` lists the crossings.
+- Keeping the logic on asynchronous resets free of glitches, for the same reason.
+- Choosing between clocks, which stops with an error at the RTL line.
+- Modules other than the first in the file.
+
+## Lowering
+
+`lower` builds an and-inverter graph. Each AND remembers up to 8 word-level nodes that asked for it.
+
+A sum absorbs other sums that feed only it, so `a * b + c + d` becomes one heap of bits with one final adder. This also works through a cut to fewer bits, if the outer sum needs no more than those. Only the bits that something reads are built.
+
+Products use plain partial products or radix-4 Booth recoding. Columns are reduced three bits at a time, always taking the earliest to arrive. The final adder is a prefix adder planned for the arrival time of each bit. Its `slack` setting allows extra depth in exchange for fewer cells. A comparison is a subtraction that keeps only the sign.
+
+A register that needs a flop the library lacks can store its inverse, use the other clock edge through an inverter, or tie off controls it doesn't need. Enabled clocks become clock-gate cells. The edge of the registers behind a gate decides which kind, and a gate used on both edges is an error.
+
+## Registers that do nothing
+
+Two kinds of register bits are left out, and each is reported with its line:
+
+- Bits that can never leave their reset value. They become constants, which assumes the reset is applied before the register is used.
+- Bits that nothing reads, apart from other such bits.
+
+The search repeats until it finds no more, because leaving a bit out can show that others aren't needed. Synchronizers are always kept. A power-up value can't be kept in a flop, so it gives a warning.
+
+## Candidates
+
+`flow.blood` builds up to 12 netlists for a module, in parallel. It first tries five arithmetic styles with one ABC recipe, if the module has arithmetic. It then tries seven more recipes with the best style. The recipes differ in how much they restructure and how much delay they trade for area.
+
+Each candidate is buffered and sized before they're compared. The smallest that meets `--period` wins. If none does, or no period was given, the winner is the smallest within 2% of the fastest. The report lists them all.
+
+ABC gets a generated library with one gate per function, with names of its own. Its delays come from the technology model.
+
+## Origins
+
+Restructuring in ABC blurs or drops origins, so `recover.blood` works them out again. It simulates the graph before and after ABC with the same 10,240 random input patterns. A signal that has the same function as one of our gates, or its inverse, gets that gate's origins. Any other signal gets the origins of what it feeds. Rare signals, which change in fewer than 8 patterns, must also depend on the same inputs to match.
+
+A buffer takes the origin of its driver. Every cell in the Verilog has a `src` attribute with up to 24 places. Flops also have a `register` attribute with the RTL name and bit, and `is_inverted` says whether the flop stores the inverse.
+
+## Timing and sizing
+
+`Timer` computes arrival times, slews and slacks for rising and falling edges, using worst-case tables from `Cell.paths`. Inputs are driven by the library's smallest buffer, and each output drives four of them.
+
+`Netlist.optimize` works in this order:
+
+1. Choose first sizes and add buffer trees, aiming to keep the delay from each load within one fanout-of-4 delay.
+2. Resize cells near the worst path until it stops helping.
+3. Put the relaxed sinks of critical nets behind a buffer, and resize again.
+4. Shrink cells that have time to spare.
+
+## Command
+
+```sh
+synth map [--abc PROGRAM] [--period PS] [--dont-use NAMES] [--work DIR] [--recipe TEXT] FILE OUTPUT LIBERTY...
+```
+
+`--dont-use` takes a list with `*` wildcards. `--work` keeps the files exchanged with ABC.
+
+## Tests
+
+`src/gate/gate_tests.blood` checks adders and sums of products against integer arithmetic, graph files, clock-gate edges, and origin recovery on a small example. The scripts in `tests/gate/` need Liberty files, the importer, ABC and Yosys:
+
+- `check_netlists.py` simulates each netlist next to its RTL, and has Yosys prove it equivalent to the IR. Its cell models come from Yosys's own reading of the library. A proof that takes over 40 seconds counts as simulated only.
+- `check_origins.py` takes the right answers from the graph that `synth map` gives to ABC, so it tests recovery but not the lowering before it. It measures how many gates name the right line, and fails if a gate names none, if fewer than 98% of the gates with a known function are right, or if fewer than 95% of the new ones are near.
+- `compare_yosys.py` compares delay and area with Yosys and ABC, timed by OpenSTA. It also fails if our timer and OpenSTA differ by 1% or more.
+
+Results on 2026-12-28:
+
+- **Equivalence.** Ten small designs passed on ASAP7, SKY130, Nangate45 and gf180. `mock-alu` and 20 Ibex modules passed on ASAP7. All were simulated. Eight designs have no finished proof: `mac`, `sums`, `widths`, `mock-alu`, `ibex_core`, `ibex_ex_block`, `ibex_multdiv_fast` and `ibex_cs_registers`. Most contain multipliers. Five of them were also tried for 15 minutes on ASAP7: `mac`, `sums`, `widths`, `mock-alu` and `ibex_cs_registers`.
+- **Origins.** On 12 modules on ASAP7 and 8 on SKY130, at least 98.5% of gates with a known function named the right line in every module. At least 97.9% of new gates named nearby logic.
+- **Timing.** Our timer and OpenSTA agreed within 1% on every netlist compared.
+
+## Decisions behind this
+
+- [Decision 0001 — Separate synthesizer with its own two-level IR](decisions/0001-separate-synthesizer-with-its-own-two-level-ir.md)
+- [Decision 0002 — Do our own buffering and sizing, and recover origins by simulation](decisions/0002-do-our-own-buffering-and-sizing-and-recover-origins-by-simulation.md)

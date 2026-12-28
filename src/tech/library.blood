@@ -119,18 +119,19 @@ pub struct Timing {
 }
 
 /// The segment of `axis` to interpolate in. Values outside the axis use the nearest segment.
-priv fn segment(axis: Vec<f64>, x: f64) -> u64 {
+/// Also returns how far along it `x` is. An axis with one value has nothing to interpolate.
+pub fn place(axis: Vec<f64>, x: f64) -> (u64, f64) {
+    if axis.len() < 2 { return (0, 0.0) }
     let i: u64 = 0
     while i + 2 < axis.len() && x >= axis[i + 1] { i += 1 }
-    i
+    (i, (x - axis[i]) / (axis[i + 1] - axis[i]))
 }
 
 /// Interpolates along one row of the table.
 priv fn Grid.across(g: Grid, row: u64, column: f64) -> f64 {
     let width = g.columns.len()
     if width == 1 { return g.values[row] }
-    let c = segment(g.columns, column)
-    let share = (column - g.columns[c]) / (g.columns[c + 1] - g.columns[c])
+    let (c, share) = place(g.columns, column)
     let a = g.values[row * width + c]
     a + (g.values[row * width + c + 1] - a) * share
 }
@@ -146,8 +147,7 @@ pub fn Arc.can_cause(a: Arc, cause: Edge, effect: Edge) -> bool {
 /// Bilinear interpolation, continued in a straight line outside the table.
 pub fn Grid.at(g: Grid, row: f64, column: f64) -> f64 {
     if g.rows.len() == 1 { return g.across(0, column) }
-    let r = segment(g.rows, row)
-    let share = (row - g.rows[r]) / (g.rows[r + 1] - g.rows[r])
+    let (r, share) = place(g.rows, row)
     let a = g.across(r, column)
     a + (g.across(r + 1, column) - a) * share
 }
@@ -186,16 +186,19 @@ pub fn Cell.timing(c: Cell, output: u64, arc: u64, effect: Edge, slew: f64, load
     pin.arcs[arc].timing(effect, slew, load + pin.capacitance)
 }
 
+/// The slope along the whole first row, or 0 if there's one column.
+priv fn Grid.slope(g: Grid) -> f64 {
+    let last = g.columns.len() - 1
+    if last == 0 { 0.0 } else { (g.values[last] - g.values[0]) / (g.columns[last] - g.columns[0]) }
+}
+
 /// How much an output's delay grows with load, in ps per fF. It's the worst input's slope over the library's table.
 pub fn Cell.resistance(c: Cell, output: u64) -> f64 {
     let worst: f64 = 0.0
     for a in c.pins[output].arcs {
-        for g in [a.rise.clone(), a.fall.clone()] {
-            let .Some(g) = g else { continue }
-            let last = g.columns.len() - 1
-            if last == 0 || a.kind.is_check() { continue }
-            worst = std.num.max(worst, (g.values[last] - g.values[0]) / (g.columns[last] - g.columns[0]))
-        }
+        if a.kind.is_check() { continue }
+        if a.rise is .Some(g) { worst = std.num.max(worst, g.slope()) }
+        if a.fall is .Some(g) { worst = std.num.max(worst, g.slope()) }
     }
     worst
 }
@@ -574,5 +577,25 @@ pub fn Library.add(mut l: Library, text: str) fails { LibertyError } {
             fail LibertyError { line: x.line, message: "there are two cells named '$name'" }
         }
         l.cells.push(c.cell_or_reason(x, name))
+    }
+}
+
+/// Whether `name` matches a pattern in which `*` stands for any text.
+priv fn matches_pattern(name: str, pattern: str) -> bool {
+    let parts = pattern.split("*")
+    if parts.len() == 1 { return name == pattern }
+    if !name.starts_with(parts[0]) || !name.ends_with(parts[parts.len() - 1]) { return false }
+    let at = parts[0].len()
+    for k in 1..parts.len() - 1 {
+        let rest = name[at..name.len()]
+        at += (rest.find(parts[k]) ?? (return false)) + parts[k].len()
+    }
+    at + parts[parts.len() - 1].len() <= name.len()
+}
+
+/// Marks cells as `dont_use`, by name. A `*` stands for any text.
+pub fn Library.avoid(mut l: Library, patterns: Vec<str>) {
+    for c in mut l.cells {
+        if patterns.any({ p => matches_pattern(c.name, p) }) { c.dont_use = true }
     }
 }

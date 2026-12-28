@@ -2,7 +2,7 @@
 
 An experimental RTL synthesis tool for ASICs, meant for open-source flows that give RTL engineers feedback.
 
-**There's no synthesizer here yet.** So far there's a design, the research behind it, a SystemVerilog importer, a technology model, and a reader, writer and checker for the intermediate representation.
+**This is an early prototype.** It takes one SystemVerilog module without memories to a sized netlist of standard cells, using ABC for part of the work. Hierarchy is flattened, and timing ignores wires. Nothing has been through place and route yet.
 
 The plan rests on three ideas:
 
@@ -17,6 +17,7 @@ The plan rests on three ideas:
 - [IR design](docs/architecture/ir.md) shows what's built and what's still proposed.
 - [Importer](docs/architecture/importer.md) covers how SystemVerilog becomes IR.
 - [Technology model](docs/architecture/technology-model.md) covers what's known about cells, and how it's checked.
+- [Mapping](docs/architecture/mapping.md) covers how IR becomes a netlist, and how it's checked.
 - [First prototype](docs/plans/first-prototype.md) is the current plan.
 - [Research notes](docs/research/README.md) cover Yosys, CIRCT, OpenROAD, prjunnamed, the literature and process data.
 
@@ -59,6 +60,19 @@ Its comparison with [OpenSTA](https://github.com/parallaxsw/OpenSTA) needs the `
 ```sh
 uv run tests/tech/compare_opensta.py build/synth "$(which sta)" my_library.lib
 uv run tests/tech/compare_scrambled.py build/synth my_library.lib
+```
+
+Mapping needs [ABC](https://github.com/berkeley-abc/abc). It writes a Verilog netlist in which each cell has a `src` attribute, and prints the delay and area:
+
+```sh
+build/synth map --abc abc my_module.ir my_module.v my_library.lib
+```
+
+Its checks need the importer, ABC, Yosys and Icarus Verilog:
+
+```sh
+python3 tests/gate/check_netlists.py build/importer/synth-import build/synth abc my_library.lib
+python3 tests/gate/check_origins.py build/synth abc my_library.lib --ir my_module.ir
 ```
 
 ## Licence

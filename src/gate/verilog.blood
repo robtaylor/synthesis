@@ -1,0 +1,85 @@
+/// Writes a netlist as structural Verilog.
+namespace synth.gate
+
+/// An escaped name works whatever is in it.
+priv fn escaped(name: str) -> str { "\\$name " }
+
+/// Names for the nets, and the `assign`s for ports that share one.
+priv fn Netlist.net_names(n: Netlist, mut assigns: Vec<str>) -> Vec<str> {
+    let names = Vec.filled(n.nets, "")
+    let taken: Set<str> = Set.new()
+    for p in n.ports { taken.insert(p.name.clone()) }
+    names[ZERO] = "1'b0"
+    names[ONE] = "1'b1"
+    for p in n.ports {
+        for b in 0..p.nets.len() {
+            let bit = if p.nets.len() == 1 { escaped(p.name) } else { "${escaped(p.name)}[$b]" }
+            if names[p.nets[b]] == "" { names[p.nets[b]] = bit } else { assigns.push("  assign $bit = ${names[p.nets[b]]};\n") }
+        }
+    }
+    for x in n.instances {
+        if x.name == "" || names[x.output] != "" { continue }
+        let name = if x.is_inverted { "${x.name}_n" } else { x.name.clone() }
+        if taken.insert(name.clone()) { names[x.output] = escaped(name) }
+    }
+    let next: u64 = 0
+    for i in 0..n.nets {
+        if names[i] != "" { continue }
+        while !taken.insert("n$next") { next += 1 }
+        names[i] = escaped("n$next")
+    }
+    names
+}
+
+/// The most places to name for one cell. Some tools can't read very long strings.
+const MOST_PLACES: u64 = 24
+
+/// Text for a `src` attribute: `file:line.column-line.column`, several joined with `|`, as Yosys writes it.
+priv fn attribute(d: synth.ir.Design, module: synth.ir.Module, from: Vec<u64>) -> str {
+    let seen: Vec<u64> = []
+    for node in from {
+        let p = module.nodes[node].from
+        if !seen.contains(p.primary) { seen.push(p.primary) }
+    }
+    for node in from {
+        for s in module.nodes[node].from.others { if !seen.contains(s) { seen.push(s) } }
+    }
+    let out: Vec<str> = []
+    seen.truncate(MOST_PLACES)
+    for s in seen {
+        let r = d.sources[s]
+        out.push("${d.place(r)}-${r.end_line}.${r.end_column}")
+    }
+    std.text.join(out, "|")
+}
+
+pub fn Netlist.verilog(n: Netlist, d: synth.ir.Design, module: synth.ir.Module, m: synth.tech.Model) -> str {
+    let assigns: Vec<str> = []
+    let names = n.net_names(mut assigns)
+    let out: Vec<str> = []
+    out.push("module ${escaped(n.name)}(${std.text.join([escaped(p.name) for p in n.ports], ", ")});\n")
+    let is_port = Vec.filled(n.nets, false)
+    for p in n.ports {
+        let range = if p.nets.len() == 1 { "" } else { "[${p.nets.len() - 1}:0] " }
+        out.push("  ${if p.is_input { "input" } else { "output" }} $range${escaped(p.name)};\n")
+        for x in p.nets { is_port[x] = true }
+    }
+    for i in 2..n.nets { if !is_port[i] { out.push("  wire ${names[i]};\n") } }
+    for a in assigns { out.push(a.clone()) }
+    let used: Set<str> = Set.new()
+    for i in 0..n.instances.len() {
+        let x = n.instances[i]
+        let f = n.families[x.family]
+        let chosen = f.choices[x.size]
+        let c = m.library.cells[chosen.cell]
+        let connections: Vec<str> = [".${escaped(c.pins[chosen.pins[k]].name)}(${names[x.inputs[k]]})" for k in 0..x.inputs.len()]
+        for t in f.ties[x.size] { connections.push(".${escaped(c.pins[t.0].name)}(${if t.1 { "1'b1" } else { "1'b0" }})") }
+        connections.push(".${escaped(c.pins[chosen.output].name)}(${names[x.output]})")
+        let wanted = if x.name == "" { "u$i" } else { "${x.name}_reg" }
+        while !used.insert(wanted.clone()) { wanted = "${wanted}_" }
+        let hint = if x.name == "" { "" } else { ", register = \"${x.name}\", is_inverted = ${if x.is_inverted { "1" } else { "0" }}" }
+        out.push("  (* src = \"${attribute(d, module, x.from)}\"$hint *)\n  ${c.name} ${escaped(wanted)}(${std.text.join(connections, ", ")});\n")
+    }
+    out.push("endmodule\n")
+    std.text.join(out, "")
+}

@@ -67,6 +67,15 @@ def check(importer: list[str], synth: str, rtl: Path) -> str:
         return simulate(rtl, top, text, directory) or prove(rtl, top, text, directory)
 
 
+def equivalence(top: str, gold: str, gate: str, status: str = "equiv_status -assert") -> subprocess.CompletedProcess:
+    """Have Yosys prove two designs equivalent. `gold` and `gate` are the commands that read each one."""
+    return run("yosys", "-q", "-p", (
+        f"{gold}; rename {top} gold; design -stash gold; {gate}; rename {top} gate; design -stash gate; "
+        "design -copy-from gold -as gold gold; design -copy-from gate -as gate gate; "
+        "equiv_make gold gate equiv; hierarchy -top equiv; opt -share_all; equiv_simple -seq 2; "
+        f"equiv_induct -seq 4; {status}"), seconds=PROOF_SECONDS)
+
+
 def prove(rtl: Path, top: str, ir: str, directory: Path) -> str:
     """Prove that both do the same with every undefined value 0, and again with it 1.
 
@@ -85,12 +94,7 @@ def prove(rtl: Path, top: str, ir: str, directory: Path) -> str:
 
     def one(fill: str) -> str:
         prepare = PREPARE.format(top=top) + f"; setundef -{fill}"
-        proof = run("yosys", "-q", "-p", (
-            f"read_verilog -sv {flat} ; {prepare}; rename {top} gold; design -stash gold; "
-            f"read_verilog -sv {gate} ; {prepare}; rename {top} gate; design -stash gate; "
-            "design -copy-from gold -as gold gold; design -copy-from gate -as gate gate; "
-            "equiv_make gold gate equiv; hierarchy -top equiv; opt -share_all; equiv_simple -seq 2; "
-            "equiv_induct -seq 4; equiv_status -assert"), seconds=PROOF_SECONDS)
+        proof = equivalence(top, f"read_verilog -sv {flat} ; {prepare}", f"read_verilog -sv {gate} ; {prepare}")
         if proof.returncode == TIMED_OUT:
             return ONLY_SIMULATED
         return (proof.stdout + proof.stderr)[-3000:] if proof.returncode else ""
@@ -126,17 +130,19 @@ def whole_arrays(ir: str, descending: bool) -> str:
     return out
 
 
-def simulate(rtl: Path, top: str, ir: str, directory: Path, steps: int = 20000) -> str:
+def simulate(rtl: Path, top: str, ir: str, directory: Path, steps: int = 20000, netlist: str = "") -> str:
     """Change one input at a time, clocks and resets included, and compare the outputs.
 
     Only bits that are known on both sides count, because RTL turns an X into a known value when it
     tests one, and the IR doesn't. The proof covers undefined values. Each output bit has to be
     compared at least once.
+
+    With `netlist`, that is what's compared with the RTL. It has the ports of the IR and is called `gate`.
     """
     gate = convert(ir, "gate")
     kinds = dict(re.findall(r'^\s*%\d+ = input "(\w+)" (clock|reset \w+)', ir, re.M))
     ports = re.findall(r"(input|output)(?: reg)? \[(\d+):0\] \\(\w+) ", gate.splitlines()[0])
-    declare, change, compare, finish = [], [], [], []
+    declare, change, compare, finish, pulse = [], [], [], [], []
     for direction, high, name in ports:
         if direction == "output":
             declare.append(f"wire [{high}:0] {name}, {name}_ir;")
@@ -155,6 +161,9 @@ def simulate(rtl: Path, top: str, ir: str, directory: Path, steps: int = 20000) 
         if kind == "clock":
             value = f"~{name}"
         elif kind:
+            # RTL only resets on an edge, and a cell resets on the level. A netlist needs an edge at the start.
+            released = int(not kind.endswith("high"))
+            pulse += [f"{name} = {released};", "#1;", f"{name} = {1 - released};", "#1;"]
             value = f"($urandom % 8 == 0) == {int(kind.endswith('high'))}"
         change += [f"{name} = {value};"] * (4 if kind == "clock" else 1)
     names = [(direction, name) for direction, _, name in ports]
@@ -166,6 +175,7 @@ integer bench_step, bench_bit;
 gate ir({", ".join(f".{n}({n}{'_ir' if d == 'output' else ''})" for d, n in names)});
 initial begin
   #1;
+{newline.join(pulse if netlist else [])}
   for (bench_step = 0; bench_step < {steps}; bench_step = bench_step + 1) begin
     case ($urandom % {len(change)})
 {newline.join(f"{k}: {c}" for k, c in enumerate(change))}
@@ -178,7 +188,7 @@ initial begin
 end
 endmodule
 """
-    for name, text in (("bench.sv", bench), ("ir.v", gate)):
+    for name, text in (("bench.sv", bench), ("ir.v", netlist or gate)):
         (directory / name).write_text(text)
     built = run("iverilog", "-g2012", "-s", "bench", "-o", str(directory / "sim"),
                 str(directory / "bench.sv"), str(directory / "ir.v"), str(rtl))
