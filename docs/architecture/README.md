@@ -1,0 +1,9 @@
+# Architecture
+
+The current design of the synthesizer, by area. Each area is a **reference** doc: what the code does today, present tense, no rationale and no dead history. The *why* behind each choice lives in the [decision records](decisions/README.md), linked from the section it explains. The *not-yet-built* work lives in each doc's Implementation status section and in [plans](../plans/).
+
+If you're an agent or a new reader, start here: this page maps every area to its current-state doc and the decisions behind it.
+
+| Area | Reference | Decisions behind it |
+|---|---|---|
+| IR (proposed, no code yet) | [ir](ir.md) | [0001](decisions/0001-separate-synthesizer-with-its-own-two-level-ir.md) |

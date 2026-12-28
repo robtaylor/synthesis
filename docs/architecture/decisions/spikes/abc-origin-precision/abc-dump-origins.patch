@@ -1,0 +1,28 @@
+diff --git a/src/base/abci/abc.c b/src/base/abci/abc.c
+index a996515..8680295 100644
+--- a/src/base/abci/abc.c
++++ b/src/base/abci/abc.c
+@@ -36264,6 +36264,23 @@ int Abc_CommandAbc9Origins( Abc_Frame_t * pAbc, int argc, char ** argv )
+         Abc_Print( 1, "No origin tracking data.\n" );
+         return 0;
+     }
++    if ( getenv("ORIG_DUMP") )
++    {
++        FILE * f = fopen( getenv("ORIG_DUMP"), "a" ); Gia_Obj_t * pO; int i, k;
++        fprintf( f, "G %d\n", Gia_ManObjNum(pGia) );
++        Gia_ManForEachObj( pGia, pO, i )
++        {
++            if ( Gia_ObjIsCi(pO) ) fprintf( f, "I %d", i );
++            else if ( Gia_ObjIsCo(pO) ) fprintf( f, "O %d %d", i, Gia_ObjFaninLit0(pO, i) );
++            else if ( Gia_ObjIsAnd(pO) ) fprintf( f, "A %d %d %d", i, Gia_ObjFaninLit0(pO, i), Gia_ObjFaninLit1(pO, i) );
++            else continue;
++            fprintf( f, " %d", Gia_ObjIsAnd(pO) && Gia_ManHasCellMapping(pGia) ? (Gia_ObjIsCell(pGia, Abc_Var2Lit(i,0)) || Gia_ObjIsCell(pGia, Abc_Var2Lit(i,1))) : 1 );
++            fprintf( f, " |" );
++            for ( k = 0; k < Gia_ObjOriginsNum(pGia, i); k++ ) fprintf( f, " %d", Gia_ObjOriginsGet(pGia, i, k) );
++            fprintf( f, "\n" );
++        }
++        fclose( f );
++    }
+     {
+         int i, nObjs = Gia_ManObjNum(pGia);
+         int nEntries = 0, nOrigins = 0, nMaxOrigins = 0;

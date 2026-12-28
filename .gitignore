@@ -1,0 +1,14 @@
+.tldr/
+__pycache__/
+abc.history
+build/
+*.log
+
+# Process design kits and anything derived from them stay out of the repo.
+*.lib
+*.lib.gz
+*.lef
+*.tlef
+*.db
+*.gds
+*.spef
