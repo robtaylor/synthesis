@@ -13,6 +13,7 @@ import re
 import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from functools import partial
 from pathlib import Path
 
@@ -32,7 +33,10 @@ ADDERS = {
 
 
 def time_netlist(options: argparse.Namespace, netlist: Path, top: str, clocks: list[str], report: dict) -> float:
-    """The worst path between registers and ports."""
+    """The worst path between registers and ports.
+
+    Reset pins aren't checked. Yosys leaves resets without buffers, which place and route would add.
+    """
     script = netlist.with_suffix(".tcl")
     cell, start, end = report["input_driver"]
     ports = " ".join(clocks)
@@ -42,6 +46,7 @@ def time_netlist(options: argparse.Namespace, netlist: Path, top: str, clocks: l
                 *(f"read_liberty {f}" for f in options.liberty),
                 f"read_verilog {netlist}",
                 f"link_design {top}",
+                "set sta_recovery_removal_checks_enabled 0",
                 "set_cmd_units -time ps -capacitance fF",
                 f"create_clock -name c -period {PERIOD} " + (f"[get_ports {{{ports}}}]" if clocks else ""),
                 "set_input_delay 0 -clock c [all_inputs -no_clocks]",
@@ -116,7 +121,7 @@ def compare(options: argparse.Namespace, arguments: list[str], rtl: Path) -> str
     ir = imported.stdout
     top = re.search(r'^module "(.*)"', ir, re.MULTILINE).group(1)
     clocks = re.findall(r'input "(\S+)" clock', ir)
-    with tempfile.TemporaryDirectory(dir=options.keep) as name:
+    with nullcontext(tempfile.mkdtemp(dir=options.keep)) if options.keep else tempfile.TemporaryDirectory() as name:
         directory = Path(name)
         (directory / "in.ir").write_text(ir)
         delay, area, report = map_ours(options, directory, top, clocks, 0)

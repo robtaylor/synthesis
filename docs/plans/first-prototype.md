@@ -118,9 +118,10 @@ First results on ASAP7 RVT at the typical corner, on 2026-12-28. Both tools used
 | `ibex_id_stage` | 0.97 | 1.10 | 1.07 |
 | `ibex_multdiv_slow` | 0.89 | 0.99 | 0.87 |
 | `ibex_pmp` | 0.77 | 0.87 | 0.65 |
-| `ibex_cs_registers` | 0.24 | 1.04 | 0.87 |
+| `ibex_cs_registers` | 0.84 | 1.04 | 0.92 |
+| Geometric mean | 0.83 | 1.02 | 0.79 |
 
-These are single runs, so small gaps may be noise. Yosys's flow doesn't resize flops, which may explain the very slow `ibex_cs_registers`. We haven't checked that.
+These are single runs, so small gaps may be noise. Reset pins aren't timed, because Yosys leaves resets without buffers and place and route would add them. Our area includes our own reset buffers.
 
 **Exit criteria:**
 
