@@ -8,7 +8,7 @@ The IR is the data model every synthesis pass will read and write. No code exist
 
 **Implemented:** nothing.
 
-**Deferred:** the whole design, tracked in the [first prototype plan](../plans/first-prototype.md).
+**Deferred:** the whole design. A [draft specification](../spec/ir-text-format.md) covers the word level for the prototype. Work is tracked in the [first prototype plan](../plans/first-prototype.md).
 
 ### Proposed word level
 
@@ -21,12 +21,13 @@ The word level will be a dataflow graph between explicit registers and memories.
 | Sum of products | Any number of terms in one node, and a carry-save value type |
 | Select | Indexed, priority and one-hot as separate kinds |
 | Register | Clock, enable, reset, initial value, and whether it may move |
+| Clock and reset | Their own types, with domains, crossings and release clocks |
 | Memory | Ports, masks and read/write collision rules |
 | Don't-care | Its own node with a scope, separate from an unknown value |
 
 ### Proposed facts
 
-A fact is a statement such as a value range or "these signals are one-hot". Each fact will record where it came from: proven, asserted by the designer, or implied by the language. Passes can use proven facts freely. Any result that relies on an asserted fact will say so in its report and in its equivalence check.
+A fact is a statement such as a value range or "these signals are one-hot". Each fact will record where it came from: proven, asserted by the designer, or implied by the language. Passes can use proven facts freely. Designer claims about data, such as `unique case`, are ignored unless enabled. Any result that relies on an asserted fact will say so in its report and in its equivalence check.
 
 Facts will be recovered during import, while the RTL structure is still visible. The order is: enable and reset, memories, signedness and false truncation, select kind, enums and state machines, value ranges, then mutual exclusion.
 
