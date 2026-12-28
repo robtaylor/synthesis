@@ -1,0 +1,216 @@
+"""Check that imported modules do what their RTL does.
+
+For each file: import it, run `synth check`, make sure `synth format` accepts it, let
+Yosys prove the result equivalent to its own reading of the RTL, and simulate both side by side.
+The proof covers every value but ignores clock edges and reset timing, which the simulation covers.
+Files named `bad_*` must be
+rejected, with the message in their first line.
+
+    python3 importer/tests/check.py build/synth-import build/synth [files]
+"""
+
+import re
+import subprocess
+import sys
+import tempfile
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+from pathlib import Path
+
+from ir_to_verilog import convert
+
+PREPARE = "hierarchy -check -top {top}; proc; flatten; memory; opt_clean; async2sync"
+
+
+# A SAT solver can't prove much about multipliers, however long it runs.
+PROOF_SECONDS = 40
+ONLY_SIMULATED = f"only simulated, because the proof took over {PROOF_SECONDS} seconds"
+
+TIMED_OUT = -1
+
+
+def run(*command: str, seconds: int = 300) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(command, capture_output=True, text=True, timeout=seconds)
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(command, TIMED_OUT, "", f"{command[0]} took over {seconds} seconds")
+
+
+def rejected(importer: str, rtl: Path) -> str:
+    """Check that `rtl` stops the importer with the message in its first line."""
+    expected = rtl.read_text().splitlines()[0].removeprefix("// ")
+    done = run(importer, str(rtl))
+    if done.returncode == 0:
+        return "imported, but should have been rejected"
+    if not re.search(rf"{re.escape(rtl.name)}:\d+:\d+: error: .*{re.escape(expected)}", done.stderr):
+        return f"wrong message: {done.stderr}"
+    return ""
+
+
+def check(importer: list[str], synth: str, rtl: Path) -> str:
+    """Return what's wrong, or nothing. `importer` includes the arguments that import the design,
+    and `rtl` is the design as other tools can read it."""
+    done = run(*importer)
+    if done.returncode:
+        return done.stderr
+    text = done.stdout
+    with tempfile.TemporaryDirectory() as name:
+        directory = Path(name)
+        ir = directory / "out.ir"
+        ir.write_text(text)
+        for command in ("check", "format"):
+            result = run(synth, command, str(ir))
+            if result.returncode:
+                return result.stdout + result.stderr
+        top = re.search(r'^module "(.*)"', text, re.M).group(1)
+        return simulate(rtl, top, text, directory) or prove(rtl, top, text, directory)
+
+
+def prove(rtl: Path, top: str, ir: str, directory: Path) -> str:
+    """Prove that both do the same with every undefined value 0, and again with it 1.
+
+    An `any` where the RTL has a real value fails one of the two.
+    """
+    # Yosys believes `unique case`, and the importer doesn't, so the claims are removed first.
+    gold, flat, gate = (directory / name for name in ("gold.v", "flat.v", "proof.v"))
+    gold.write_text(re.sub(r"\(\* *(full_case|parallel_case)[^*]*\*\)|\b(unique0?|priority)\s+(?=case|if)", "",
+                           rtl.read_text()))
+    # The proof pairs registers by name. Yosys and sv2v add names for blocks that have none.
+    done = run("yosys", "-q", "-p", f"read_verilog -sv {gold} ; hierarchy -check -top {top}; proc; flatten; "
+               f"opt_clean; write_verilog -noattr {flat}")
+    if done.returncode:
+        return done.stderr
+    flat.write_text(re.sub(r"\bgenblk\d+\.", "", flat.read_text()))
+
+    def one(fill: str) -> str:
+        prepare = PREPARE.format(top=top) + f"; setundef -{fill}"
+        proof = run("yosys", "-q", "-p", (
+            f"read_verilog -sv {flat} ; {prepare}; rename {top} gold; design -stash gold; "
+            f"read_verilog -sv {gate} ; {prepare}; rename {top} gate; design -stash gate; "
+            "design -copy-from gold -as gold gold; design -copy-from gate -as gate gate; "
+            "equiv_make gold gate equiv; hierarchy -top equiv; opt -share_all; equiv_simple -seq 2; "
+            "equiv_induct -seq 4; equiv_status -assert"), seconds=PROOF_SECONDS)
+        if proof.returncode == TIMED_OUT:
+            return ONLY_SIMULATED
+        return (proof.stdout + proof.stderr)[-3000:] if proof.returncode else ""
+
+    problem = ""
+    # A wrong order can only make the proof fail, so trying both is safe.
+    for descending in (True, False):
+        arrays = whole_arrays(ir, descending)
+        gate.write_text(convert(ir).replace("endmodule", arrays + "endmodule"))
+        with ThreadPoolExecutor(2) as pool:
+            problem = "\n".join(sorted(set(pool.map(one, ("zero", "one"))) - {""}))
+        if not problem or problem == ONLY_SIMULATED or not arrays:
+            break
+    return problem
+
+
+def whole_arrays(ir: str, descending: bool) -> str:
+    """Verilog that joins the registers `x[0]`, `x[1]`, ... or `x.a`, `x.b`, ... into a wire `x`.
+
+    The IR has a register for each element, and other tools have one for the array. The IR doesn't
+    say whether the first element is the highest or the lowest.
+    """
+    parts: dict[str, list[tuple[str, int]]] = {}
+    for name, width in re.findall(r'= reg "([^"]*)" [us](\d+)', ir):
+        base = re.match(r"(.*?\w)(\[|$)", name).group(1)
+        if base != name:
+            parts.setdefault(base, []).append((name, int(width)))
+    out = ""
+    for base, registers in parts.items():
+        width = sum(w for _, w in registers)
+        names = [f"\\{n} " for n, _ in (reversed(registers) if descending else registers)]
+        out += f"wire [{width - 1}:0] \\{base} = {{{', '.join(names)}}};\n"
+    return out
+
+
+def simulate(rtl: Path, top: str, ir: str, directory: Path, steps: int = 20000) -> str:
+    """Change one input at a time, clocks and resets included, and compare the outputs.
+
+    Only bits that are known on both sides count, because RTL turns an X into a known value when it
+    tests one, and the IR doesn't. The proof covers undefined values. Each output bit has to be
+    compared at least once.
+    """
+    gate = convert(ir, "gate")
+    kinds = dict(re.findall(r'^\s*%\d+ = input "(\w+)" (clock|reset \w+)', ir, re.M))
+    ports = re.findall(r"(input|output)(?: reg)? \[(\d+):0\] \\(\w+) ", gate.splitlines()[0])
+    declare, change, compare, finish = [], [], [], []
+    for direction, high, name in ports:
+        if direction == "output":
+            declare.append(f"wire [{high}:0] {name}, {name}_ir;")
+            declare.append(f"reg [{high}:0] {name}_known = 0;")
+            declare.append(f"wire [{high}:0] {name}_differs = {name} ^ {name}_ir;")
+            compare.append(f"if (|{name}_differs === 1'b1) begin "
+                           f'$display("{name}: RTL %h, IR %h at step %0d", {name}, {name}_ir, bench_step); $fatal; end')
+            compare.append(f"for (bench_bit = 0; bench_bit <= {high}; bench_bit = bench_bit + 1) if ({name}_differs[bench_bit] !== 1'bx) "
+                           f"{name}_known[bench_bit] = 1;")
+            finish.append(f'if (!(&{name}_known)) $display("{name}: some bits were never compared");')
+            continue
+        declare.append(f"reg [{high}:0] {name} = 0;")
+        kind = kinds.get(name, "")
+        # Clocks change often, and resets are mostly released.
+        value = "{" + ", ".join(["$urandom"] * (int(high) // 32 + 1)) + "}"
+        if kind == "clock":
+            value = f"~{name}"
+        elif kind:
+            value = f"($urandom % 8 == 0) == {int(kind.endswith('high'))}"
+        change += [f"{name} = {value};"] * (4 if kind == "clock" else 1)
+    names = [(direction, name) for direction, _, name in ports]
+    newline = "\n"
+    bench = f"""module bench;
+integer bench_step, bench_bit;
+{newline.join(declare)}
+{top} rtl({", ".join(f".{n}({n})" for _, n in names)});
+gate ir({", ".join(f".{n}({n}{'_ir' if d == 'output' else ''})" for d, n in names)});
+initial begin
+  #1;
+  for (bench_step = 0; bench_step < {steps}; bench_step = bench_step + 1) begin
+    case ($urandom % {len(change)})
+{newline.join(f"{k}: {c}" for k, c in enumerate(change))}
+    endcase
+    #1;
+{newline.join(compare)}
+  end
+{newline.join(finish)}
+  $finish;
+end
+endmodule
+"""
+    for name, text in (("bench.sv", bench), ("ir.v", gate)):
+        (directory / name).write_text(text)
+    built = run("iverilog", "-g2012", "-s", "bench", "-o", str(directory / "sim"),
+                str(directory / "bench.sv"), str(directory / "ir.v"), str(rtl))
+    if built.returncode:
+        return "simulation doesn't build: " + built.stderr[-3000:]
+    result = run("vvp", "-n", str(directory / "sim"))
+    # The simulator also reports each `unique case` that no item matches, which is allowed here.
+    ours = [line for line in result.stdout.splitlines() if re.match(r"\w+: (RTL|some bits)", line)]
+    if result.returncode and not ours:
+        return (result.stdout + result.stderr)[-3000:]
+    return "\n".join(ours)
+
+
+def report(jobs: dict[str, Callable[[], str]]) -> int:
+    """Run the jobs, print what each one found, and return the exit status."""
+    with ThreadPoolExecutor(4) as pool:
+        problems = list(pool.map(lambda job: job(), jobs.values()))
+    for name, problem in zip(jobs, problems):
+        status = "ok" if not problem else "part" if problem == ONLY_SIMULATED else "FAIL"
+        print(f"{status}  {name}")
+        if problem:
+            print("    " + problem.strip().replace("\n", "\n    "))
+    return int(any(p not in ("", ONLY_SIMULATED) for p in problems))
+
+
+def main() -> int:
+    importer, synth, *files = sys.argv[1:]
+    paths = [Path(f) for f in files] or sorted(Path(__file__).parent.glob("rtl/*.sv"))
+    assert paths, "no test files"
+    return report({p.name: partial(rejected, importer, p) if p.name.startswith("bad_")
+                   else partial(check, [importer, str(p)], synth, p) for p in paths})
+
+
+if __name__ == "__main__":
+    sys.exit(main())

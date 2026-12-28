@@ -1,0 +1,65 @@
+diff --git a/src/statements.h b/src/statements.h
+index d85dac6..d0b5d76 100644
+--- a/src/statements.h
++++ b/src/statements.h
+@@ -61,11 +61,15 @@ struct SwitchHelper
+ 	// processed branches
+ 	ir::Net masked_enabled;
+ 
++	// What the logic built here comes from: the condition, or else the statement
++	slang::SourceRange source;
++
+ 	SwitchHelper(ProceduralContext &context, ir::Value signal,
+-			[[maybe_unused]] const ast::Statement *statement = nullptr,
+-			[[maybe_unused]] slang::SourceRange signal_range = {})
++			const ast::Statement *statement = nullptr, slang::SourceRange signal_range = {})
+ 		: context(context), vstate(context.vstate), dispatch(signal),
+-		  original_enabled(context.enabled), masked_enabled(context.enabled)
++		  original_enabled(context.enabled), masked_enabled(context.enabled),
++		  source(signal_range.start().valid() || !statement ? signal_range
++															: statement->sourceRange)
+ 	{}
+ 
+ 	~SwitchHelper()
+@@ -79,7 +83,8 @@ struct SwitchHelper
+ 	SwitchHelper(SwitchHelper &&other)
+ 		: context(other.context), vstate(other.vstate), dispatch(std::move(other.dispatch)),
+ 		  current_case_info(std::move(other.current_case_info)), finished(other.finished),
+-		  original_enabled(other.original_enabled), masked_enabled(other.masked_enabled)
++		  original_enabled(other.original_enabled), masked_enabled(other.masked_enabled),
++		  source(other.source)
+ 	{
+ 		branch_updates.swap(other.branch_updates);
+ 		std::swap(save_snap, other.save_snap);
+@@ -100,9 +105,11 @@ struct SwitchHelper
+ 
+ 	void enter_branch(std::vector<ValuePattern> compare,
+ 			[[maybe_unused]] const ast::Statement *case_statement = nullptr,
+-			[[maybe_unused]] slang::SourceRange compare_range = {})
++			slang::SourceRange compare_range = {})
+ 	{
+ 		auto &netlist = context.netlist;
++		AttributeGuard guard(netlist);
++		guard.builder.source = compare_range.start().valid() ? compare_range : source;
+ 		save_snap = {};
+ 		vstate.save(save_snap);
+ 		assert_invariant(!current_case_info.has_value());
+@@ -114,6 +121,8 @@ struct SwitchHelper
+ 	void exit_branch()
+ 	{
+ 		auto &netlist = context.netlist;
++		AttributeGuard guard(netlist);
++		guard.builder.source = source;
+ 		assert_invariant(current_case_info.has_value());
+ 		masked_enabled =
+ 				netlist.LogicAnd(masked_enabled, netlist.LogicNot(current_case_info->cond));
+@@ -324,6 +333,9 @@ struct SwitchHelper
+ 	void finish(NetlistContext &netlist, bool full_case = false,
+ 			[[maybe_unused]] bool parallel_case = false)
+ 	{
++		AttributeGuard guard(netlist);
++		guard.builder.source = source;
++		full_case = full_case && trust_unique;
+ 		if (!full_case)
+ 			full_case = detect_full_case();
+ 
