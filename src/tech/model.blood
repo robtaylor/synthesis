@@ -1,0 +1,99 @@
+/// The technology model: the questions that synthesis passes ask about a process.
+namespace synth.tech
+
+/// The most inputs a function can have in `Model.matches`.
+pub const MAX_MATCH_INPUTS: u64 = 6
+
+/// One output of a cell that computes a wanted function.
+pub struct Match {
+    pub cell: u64
+    pub output: u64
+    /// The pin for each variable of the function that was asked for.
+    pub pins: Vec<u64>
+}
+
+pub struct Model {
+    pub library: Library
+    /// Outputs by function, under every order of the inputs, so that a lookup doesn't search.
+    priv by_function: Map<Table, Vec<Match>>
+}
+
+pub fn Model.new(move library: Library) -> Model {
+    // Smallest first, then strongest, then in file order.
+    let ranked: Vec<(f64, f64, u64, u64)> = []
+    for i in 0..library.cells.len() {
+        let c = library.cells[i]
+        if c.role is .Logic(outputs) {
+            for k in 0..outputs.len() {
+                if outputs[k].inputs.len() <= MAX_MATCH_INPUTS { ranked.push((c.area, c.resistance(outputs[k].output), i, k)) }
+            }
+        }
+    }
+    ranked.sort()
+    let all_orders = [orders(n) for n in 0..MAX_MATCH_INPUTS + 1]
+    let by_function: Map<Table, Vec<Match>> = Map.new()
+    let avoided: Map<Table, Vec<Match>> = Map.new()
+    for r in ranked {
+        let c = library.cells[r.2]
+        let .Logic(outputs) = c.role else { continue }
+        let o = outputs[r.3]
+        let seen: Set<Table> = Set.new()
+        for order in all_orders[o.inputs.len()] {
+            let table = o.table.select(order)
+            if !seen.insert(table.clone()) { continue }
+            let found = Match { cell: r.2, output: o.output, pins: [o.inputs[k] for k in order] }
+            if c.dont_use { avoided.push_entry(table, found) } else { by_function.push_entry(table, found) }
+        }
+    }
+    for table in avoided.keys_view() {
+        if !by_function.contains(table) { by_function.insert(table.clone(), avoided.get_cloned(table) ?? []) }
+    }
+    Model { library, by_function }
+}
+
+/// Every cell output that computes the function, smallest first, or `.None` if there isn't one. The function must depend on all its variables,
+/// and there can't be more than `MAX_MATCH_INPUTS`. A cell marked `dont_use` is only there if nothing else will do.
+pub fn Model.matches(m: Model, wanted: Table) -> Option<view Vec<Match>> { m.by_function.get_view(wanted) }
+
+/// The delay from one edge of an input to one edge of an output, for an input slew (ps) and a load (fF),
+/// or `.None` if the first can't cause the second. It's the worst case over the conditions on the other pins.
+///
+/// An output can also depend on another output, as an adder's sum can on its carry. `Pin.arcs` shows
+/// such arcs, and the caller has to follow them.
+pub fn Model.delay(m: Model, cell: u64, input: u64, cause: Edge, output: u64, effect: Edge, slew: f64, load: f64) -> Option<Timing> {
+    let c = m.library.cells[cell]
+    let worst: Option<Timing> = .None
+    for k in 0..c.pins[output].arcs.len() {
+        let a = c.pins[output].arcs[k]
+        if a.from != input || a.kind.is_check() || !a.can_cause(cause, effect) { continue }
+        let .Some(t) = c.timing(output, k, effect, slew, load) else { continue }
+        worst = match worst {
+            .None => .Some(t)
+            .Some(w) => .Some(Timing {
+                delay: std.num.max(w.delay, t.delay)
+                slew: std.num.max(w.slew, t.slew)
+                is_measured: w.is_measured && t.is_measured
+            })
+        }
+    }
+    worst
+}
+
+/// The delay of the smallest inverter driving four copies of itself, with the slew such a chain settles to.
+/// It's the mean of the two edges.
+pub fn Model.fo4(m: Model) -> Option<Timing> {
+    let .Some(found) = m.matches(Table.from_bits(1) { i => i == 0 }) else { return .None }
+    let x = found[0]
+    let load = m.library.cells[x.cell].pins[x.pins[0]].capacitance * 4.0
+    let last = Timing { delay: 0.0, slew: 0.0, is_measured: false }
+    for _ in 0..30 {
+        let rise = m.delay(x.cell, x.pins[0], .Fall, x.output, .Rise, last.slew, load)?
+        let fall = m.delay(x.cell, x.pins[0], .Rise, x.output, .Fall, last.slew, load)?
+        last = Timing {
+            delay: (rise.delay + fall.delay) / 2.0
+            slew: (rise.slew + fall.slew) / 2.0
+            is_measured: rise.is_measured && fall.is_measured
+        }
+    }
+    .Some(last)
+}

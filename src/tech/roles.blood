@@ -1,0 +1,279 @@
+/// What each cell is for, worked out from its functions. Cell and pin names mean nothing here.
+namespace synth.tech
+
+/// One output of a combinational cell.
+pub struct Logic {
+    pub output: u64
+    /// The function of `inputs`. It depends on all of them.
+    pub table: Table
+    /// The pin for each variable of `table`.
+    pub inputs: Vec<u64>
+}
+
+/// A pin that does something at one level.
+@derive(Copy, Eq)
+pub struct Control {
+    pub pin: u64
+    pub active_low: bool
+}
+
+@derive(Copy, Eq)
+pub struct StoredOutput {
+    pub pin: u64
+    /// Whether it's the inverse of the data that was captured.
+    pub is_inverted: bool
+    pub bit: u64
+}
+
+/// The test input of a flop, and the pin that selects it.
+@derive(Copy, Eq)
+pub struct Scan {
+    pub select: Control
+    pub data: u64
+}
+
+/// A flop or a latch. Everything is described as seen at its first output pin.
+pub struct Storage {
+    pub is_latch: bool
+    /// A flop with `active_low` captures on the falling edge. A latch with it is open while the clock is low.
+    pub clock: Control
+    /// The data pin of each bit.
+    pub data: Vec<u64>
+    pub outputs: Vec<StoredOutput>
+    /// Asynchronous controls that make the first output 0 and 1.
+    pub clear: Option<Control>
+    pub set: Option<Control>
+    pub enable: Option<Control>
+    pub scan: Option<Scan>
+}
+
+@derive(Copy)
+pub struct ClockGate {
+    /// Whether the output rests high, for registers on the falling edge.
+    pub is_negedge: bool
+    pub clock: u64
+    pub enable: u64
+    pub test_enable: Option<u64>
+    pub output: u64
+}
+
+pub enum Role {
+    /// Combinational logic. Every output is listed.
+    Logic(Vec<Logic>)
+    Storage(Storage)
+    ClockGate(ClockGate)
+    ThreeState
+    Memory
+    /// Fillers, taps and other cells with no function.
+    Physical
+    /// Something with a function that isn't understood, and why.
+    Unknown(str)
+}
+
+/// A half or full adder: which entries of `Role.Logic` are its outputs, and which of them are inverted.
+@derive(Copy, Eq)
+pub struct Adder {
+    pub is_full: bool
+    pub sum: u64
+    pub carry: u64
+    pub is_sum_inverted: bool
+    pub is_carry_inverted: bool
+}
+
+/// A function over pins, bundles and stored values, by name.
+priv struct Named {
+    names: Vec<str>
+    table: Table
+}
+
+priv fn Named.new(text: str, line: u64) -> Named fails { LibertyError } {
+    let names = names_in(text)
+    let table = function(text, names, line)?
+    Named { names, table }
+}
+
+/// The pins a name stands for: one pin, or the members of a bundle.
+priv fn Cell.pins_of(c: Cell, name: str) -> Vec<u64> {
+    if c.pin(name) is .Some(k) { return [k] }
+    for b in c.bundles { if b.name == name { return b.members.clone() } }
+    []
+}
+
+priv fn Cell.resolve(c: Cell, name: str) -> Option<u64> { c.pins_of(name).get_cloned(0) }
+
+/// The one variable a function is, or is the inverse of.
+priv fn Named.literal(n: Named) -> Option<(str, bool)> {
+    for k in 0..n.names.len() {
+        if n.table.literal(k) is .Some(positive) { return .Some((n.names[k].clone(), positive)) }
+    }
+    .None
+}
+
+priv fn Cell.control(c: Cell, text: str, line: u64) -> Option<Control> fails { LibertyError } {
+    if text == "" { return .None }
+    let .Some(found) = Named.new(text, line)?.literal() else { return .None }
+    let pin = c.resolve(found.0) ?? (return .None)
+    .Some(Control { pin, active_low: !found.1 })
+}
+
+priv fn Cell.logic(c: Cell, output: u64) -> Logic fails { LibertyError } {
+    let pin = c.pins[output]
+    let named = Named.new(pin.function, pin.line)?
+    let used = named.table.support()
+    let inputs: Vec<u64> = []
+    for k in used {
+        let name = named.names[k]
+        inputs.push(c.pin(name) ?? (fail LibertyError { line: pin.line, message: "there's no pin '$name'" }))
+    }
+    Logic { output, table: named.table.select(used), inputs }
+}
+
+/// Whether the stored value reads as true for `name`.
+priv fn State.polarity(s: State, name: str) -> Option<bool> {
+    if s.names.len() > 0 && s.names[0] == name { return .Some(true) }
+    if s.names.len() > 1 && s.names[1] == name { return .Some(false) }
+    .None
+}
+
+/// Whether the function is the value already stored.
+priv fn State.holds(s: State, names: Vec<str>, t: Table) -> bool {
+    for k in 0..names.len() {
+        if s.polarity(names[k]) is .Some(p) { if t.literal(k) == .Some(p) { return true } }
+    }
+    false
+}
+
+/// Whether the function is just a pin that the library marks as the test input.
+priv fn Cell.is_scan_data(c: Cell, names: Vec<str>, t: Table) -> bool {
+    let from = t.support()
+    if from.len() != 1 { return false }
+    let pin = c.resolve(names[from[0]]) ?? (return false)
+    c.pins[pin].scan_use is .Data
+}
+
+priv fn Cell.storage(c: Cell, s: State) -> Role fails { LibertyError } {
+    let .Some(clock) = c.control(s.clock, s.line)? else { return .Unknown("its clock isn't a pin") }
+    // Take the enable and the scan input off the next value until only the data is left.
+    let next = Named.new(s.next, s.line)?
+    let enable: Option<Control> = .None
+    let scan: Option<Scan> = .None
+    let is_scan_marked = c.pins.any({ p => p.scan_use is .Select })
+    let left = next.table.clone()
+    for _ in 0..2 {
+        for k in 0..next.names.len() {
+            let pin = c.resolve(next.names[k]) ?? { continue }
+            let (low, high) = (left.fix(k, false), left.fix(k, true))
+            if low == high { continue }
+            if enable is .None && s.holds(next.names, low) {
+                enable = .Some(Control { pin, active_low: false })
+                left = high
+            } else if enable is .None && s.holds(next.names, high) {
+                enable = .Some(Control { pin, active_low: true })
+                left = low
+            } else if scan is .None && low.support().len() > 0 && high.support().len() > 0 && left.support().len() > 2 {
+                if is_scan_marked && !(c.pins[pin].scan_use is .Select) { continue }
+                // If the file doesn't say which input is for test, take the one selected by a 1.
+                let active_low = c.is_scan_data(next.names, low)
+                let (chosen, other) = if active_low { (low, high) } else { (high, low) }
+                let from = chosen.support()
+                if from.len() != 1 { continue }
+                let data = c.resolve(next.names[from[0]]) ?? { continue }
+                scan = .Some(Scan { select: Control { pin, active_low }, data })
+                left = other
+            }
+        }
+    }
+    let rest = Named { names: next.names.clone(), table: left }
+    let .Some((data_name, is_data_true)) = rest.literal() else { return .Unknown("its next value isn't one data pin") }
+    let data = c.pins_of(data_name)
+    if data.is_empty() { return .Unknown("its data isn't a pin") }
+    if data.len() != s.bits { return .Unknown("it has ${s.bits} bits but ${data.len()} data pins") }
+    let clear = c.control(s.clear, s.line)?
+    let preset = c.control(s.preset, s.line)?
+    if (s.clear != "" && clear is .None) || (s.preset != "" && preset is .None) { return .Unknown("its reset isn't one pin") }
+
+    let outputs: Vec<StoredOutput> = []
+    // Whether the first output is the stored value itself.
+    let is_first_true = true
+    for k in 0..c.pins.len() {
+        let pin = c.pins[k]
+        if !(pin.direction is .Output) || pin.function == "" { continue }
+        let .Some((name, positive)) = Named.new(pin.function, pin.line)?.literal() else { return .Unknown("an output isn't the stored value") }
+        let .Some(polarity) = s.polarity(name) else { return .Unknown("an output isn't the stored value") }
+        let is_true = polarity == positive
+        if outputs.is_empty() { is_first_true = is_true }
+        let is_inverted = is_data_true != is_true
+        // A bank lists its bits in order, once for each polarity.
+        let before = outputs.filter({ o => o.is_inverted == is_inverted }).len()
+        outputs.push(StoredOutput { pin: k, is_inverted, bit: before % s.bits })
+    }
+    if outputs.is_empty() { return .Unknown("it has no output") }
+    .Storage(Storage {
+        is_latch: s.is_latch
+        clock
+        data
+        outputs
+        clear: if is_first_true { clear } else { preset }
+        set: if is_first_true { preset } else { clear }
+        enable
+        scan
+    })
+}
+
+priv fn Cell.clock_gate(c: Cell) -> Role {
+    let pin_for = [c.pins.find_index { p => p.gate_use == u } for u in [GateUse.Clock, GateUse.Enable, GateUse.Output, GateUse.Test]]
+    match (pin_for[0], pin_for[1], pin_for[2]) {
+        (.Some(clock), .Some(enable), .Some(output)) => .ClockGate(ClockGate {
+            is_negedge: c.clock_gate.contains("negedge")
+            clock
+            enable
+            test_enable: pin_for[3]
+            output
+        })
+        _ => .Unknown("its clock gate pins aren't marked")
+    }
+}
+
+/// Works out the role from the rest of the cell.
+pub fn Cell.find_role(c: Cell) -> Role fails { LibertyError } {
+    if c.is_memory { return .Memory }
+    if c.clock_gate != "" { return c.clock_gate() }
+    if c.pins.any({ p => p.is_three_state }) { return .ThreeState }
+    if c.states.len() == 1 { return c.storage(c.states[0])? }
+    if c.states.len() > 1 { return .Unknown("it stores more than one value") }
+    if c.has_table { return .Unknown("only a state table describes it") }
+    let outputs: Vec<Logic> = []
+    for k in 0..c.pins.len() {
+        if !(c.pins[k].direction is .Output) { continue }
+        if c.pins[k].function == "" { return .Unknown("an output has no function") }
+        outputs.push(c.logic(k)?)
+    }
+    if outputs.is_empty() { .Physical } else { .Logic(outputs) }
+}
+
+/// `.Some(false)` if the table is true for exactly the rows whose count of ones passes `f`, `.Some(true)` for its inverse.
+priv fn counts(t: Table, f: u64 -> bool) -> Option<bool> {
+    let same = true
+    let inverse = true
+    for i in 0..(1u64 << t.inputs) {
+        let ones = std.u64.popcount(i)
+        if t.bit(i) == f(ones) { inverse = false } else { same = false }
+    }
+    if same { .Some(false) } else if inverse { .Some(true) } else { .None }
+}
+
+/// Finds an adder in the outputs of a cell.
+pub fn adder(outputs: Vec<Logic>) -> Option<Adder> {
+    if outputs.len() != 2 { return .None }
+    let n = outputs[0].inputs.len()
+    if (n != 2 && n != 3) || outputs[1].inputs.len() != n { return .None }
+    for p in outputs[0].inputs { if !outputs[1].inputs.contains(p) { return .None } }
+    for sum in 0..2u64 {
+        let carry = 1 - sum
+        match (counts(outputs[sum].table) { ones => ones & 1 == 1 }, counts(outputs[carry].table) { ones => ones >= 2 }) {
+            (.Some(s), .Some(k)) => return .Some(Adder { is_full: n == 3, sum, carry, is_sum_inverted: s, is_carry_inverted: k })
+            _ => {}
+        }
+    }
+    .None
+}

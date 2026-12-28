@@ -1,0 +1,280 @@
+/// Reads the general structure of a Liberty file. `library.blood` gives it meaning.
+namespace synth.tech
+
+/// Text that isn't a usable library. `line` is a line of the Liberty file, or 0 for the whole file.
+@derive(Eq)
+pub struct LibertyError {
+    pub line: u64
+    pub message: str
+}
+
+/// `name : value;` or `name (value, ...);`
+pub struct Attribute {
+    pub name: str
+    pub values: Vec<str>
+    pub line: u64
+}
+
+/// `name (args) { ... }`
+pub struct Group {
+    pub name: str
+    pub args: Vec<str>
+    pub line: u64
+    pub attributes: Vec<Attribute>
+    pub groups: Vec<Group>
+}
+
+priv struct Reader {
+    text: str
+    /// The groups to keep. The rest can be bulky, such as power tables, so they're skipped unread.
+    kept: Set<str>
+    at: u64
+    line: u64
+}
+
+priv fn Reader.peek(r: Reader) -> u8 {
+    if r.at < r.text.len() { std.text.byte(r.text, r.at) } else { 0 }
+}
+
+priv fn Reader.peek_second(r: Reader) -> u8 {
+    if r.at + 1 < r.text.len() { std.text.byte(r.text, r.at + 1) } else { 0 }
+}
+
+/// Skips spaces, comments and line continuations. Stops at a line end if `within_line`.
+priv fn Reader.skip(mut r: Reader, within_line: bool) fails { LibertyError } {
+    while r.at < r.text.len() {
+        let c = r.peek()
+        if c == '\n' {
+            if within_line { return }
+            r.line += 1
+            r.at += 1
+        } else if c == ' ' || c == '\t' || c == '\r' {
+            r.at += 1
+        } else if c == '\\' {
+            r.at += 1
+            while r.peek() == ' ' || r.peek() == '\t' || r.peek() == '\r' { r.at += 1 }
+            if r.peek() == '\n' {
+                r.line += 1
+                r.at += 1
+            }
+        } else if c == '/' && r.peek_second() == '*' {
+            let start = r.line
+            r.at += 2
+            while !(r.peek() == '*' && r.peek_second() == '/') {
+                if r.at >= r.text.len() { fail LibertyError { line: start, message: "a comment isn't closed" } }
+                if r.peek() == '\n' { r.line += 1 }
+                r.at += 1
+            }
+            r.at += 2
+        } else if c == '/' && r.peek_second() == '/' {
+            while r.at < r.text.len() && r.peek() != '\n' { r.at += 1 }
+        } else {
+            return
+        }
+    }
+}
+
+/// Reads a string. The cursor is on its opening quote.
+priv fn Reader.string(mut r: Reader) -> str fails { LibertyError } {
+    let start = r.line
+    r.at += 1
+    let from = r.at
+    let continued = false
+    while r.peek() != '"' {
+        if r.at >= r.text.len() { fail LibertyError { line: start, message: "a string isn't closed" } }
+        if r.peek() == '\\' { continued = true }
+        if r.peek() == '\n' { r.line += 1 }
+        r.at += 1
+    }
+    let out = r.text[from..r.at].clone()
+    r.at += 1
+    if continued { out.replace("\\\r\n", " ").replace("\\\n", " ") } else { out }
+}
+
+pub fn is_name(c: u8) -> bool {
+    std.text.is_ascii_alnum(c) || c == '_' || c == '.' || c == '-' || c == '+' || c == '[' || c == ']' || c == '$'
+}
+
+/// Reads up to one of the bytes that end an unquoted value.
+priv fn Reader.bare(mut r: Reader, in_list: bool) -> str {
+    let from = r.at
+    while r.at < r.text.len() {
+        let c = r.peek()
+        if c == '\n' || c == ';' || c == '}' || c == '{' { break }
+        if in_list && (c == ',' || c == ')') { break }
+        if c == '/' && r.peek_second() == '*' { break }
+        r.at += 1
+    }
+    r.text[from..r.at].trim()
+}
+
+/// Reads `(value, ...)`. The cursor is on the opening parenthesis.
+priv fn Reader.arguments(mut r: Reader) -> Vec<str> fails { LibertyError } {
+    let start = r.line
+    r.at += 1
+    let out: Vec<str> = []
+    loop {
+        r.skip(false)?
+        let c = r.peek()
+        if r.at >= r.text.len() || c == ';' || c == '{' || c == '}' {
+            fail LibertyError { line: start, message: "a list isn't closed" }
+        }
+        if c == ')' {
+            r.at += 1
+            return out
+        }
+        if c == ',' {
+            r.at += 1
+        } else if c == '"' {
+            out.push(r.string()?)
+        } else {
+            out.push(r.bare(true))
+        }
+    }
+}
+
+/// Skips a group's body. The cursor is just after its opening brace.
+priv fn Reader.skip_body(mut r: Reader) fails { LibertyError } {
+    let start = r.line
+    let depth: u64 = 1
+    while depth > 0 {
+        r.skip(false)?
+        if r.at >= r.text.len() { fail LibertyError { line: start, message: "a group isn't closed" } }
+        match r.peek() {
+            '"' => { let _ = r.string()? }
+            '{' => {
+                depth += 1
+                r.at += 1
+            }
+            '}' => {
+                depth -= 1
+                r.at += 1
+            }
+            _ => r.at += 1
+        }
+    }
+}
+
+/// Reads statements into `group` up to the closing brace, or the end of the file at the top level.
+priv fn Reader.body(mut r: Reader, mut group: Group, top: bool) fails { LibertyError } {
+    loop {
+        r.skip(false)?
+        if r.at >= r.text.len() {
+            if top { return }
+            fail LibertyError { line: group.line, message: "the ${group.name} group isn't closed" }
+        }
+        let c = r.peek()
+        if c == ';' {
+            r.at += 1
+            continue
+        }
+        if c == '}' {
+            if top { fail LibertyError { line: r.line, message: "unexpected '}'" } }
+            r.at += 1
+            return
+        }
+        let line = r.line
+        let from = r.at
+        while is_name(r.peek()) { r.at += 1 }
+        if r.at == from { fail LibertyError { line: r.line, message: "expected an attribute or a group" } }
+        let name = r.text[from..r.at].clone()
+        r.skip(false)?
+        if r.peek() == ':' {
+            r.at += 1
+            r.skip(true)?
+            let value = if r.peek() == '"' { r.string()? } else { r.bare(false) }
+            group.attributes.push(Attribute { name, values: [move value], line })
+        } else if r.peek() == '(' {
+            let args = r.arguments()?
+            r.skip(false)?
+            if r.peek() == '{' {
+                r.at += 1
+                if !r.kept.contains(name) {
+                    r.skip_body()?
+                } else {
+                    let child = Group { name, args, line, attributes: [], groups: [] }
+                    r.body(mut child, false)?
+                    group.groups.push(move child)
+                }
+            } else {
+                group.attributes.push(Attribute { name, values: args, line })
+            }
+        } else {
+            fail LibertyError { line: r.line, message: "expected ':' or '(' after '$name'" }
+        }
+    }
+}
+
+/// The `library` group of a Liberty file, with only the kinds of group in `kept`.
+pub fn parse(text: str, kept: Set<str>) -> Group fails { LibertyError } {
+    let r = Reader { text: text.clone(), kept: kept.clone(), at: 0, line: 1 }
+    let file = Group { name: "file", args: [], line: 1, attributes: [], groups: [] }
+    r.body(mut file, true)?
+    if file.groups.len() != 1 || file.groups[0].name != "library" {
+        fail LibertyError { line: 0, message: "expected one library in the file" }
+    }
+    file.groups.pop() ?? (fail LibertyError { line: 0, message: "expected one library in the file" })
+}
+
+pub fn Group.find(g: Group, name: str) -> Option<Attribute> {
+    for a in g.attributes { if a.name == name { return .Some(a.clone()) } }
+    .None
+}
+
+/// The value of an attribute that has one, or an empty string.
+pub fn Group.text(g: Group, name: str) -> str {
+    for a in g.attributes { if a.name == name && a.values.len() > 0 { return a.values[0].clone() } }
+    ""
+}
+
+pub fn number(text: str, line: u64) -> f64 fails { LibertyError } {
+    let value = std.num.parse_f64(text.trim()) catch { _ => fail LibertyError { line, message: "'$text' isn't a number" } }
+    if !value.is_finite() { fail LibertyError { line, message: "'$text' isn't a finite number" } }
+    value
+}
+
+pub fn Group.number(g: Group, name: str, missing: f64) -> f64 fails { LibertyError } {
+    match g.find(name) {
+        .Some(a) => if a.values.len() == 1 { number(a.values[0], a.line)? } else { missing }
+        .None => missing
+    }
+}
+
+/// A power of ten, times an amount that's almost always 1.
+@derive(Copy)
+pub struct Unit {
+    pub places: i64
+    pub amount: f64
+}
+
+/// A number written in some unit, as a number of base units. The power of ten joins the decimal text
+/// before it's read, so the same quantity gives the same result to the last bit in any unit.
+pub fn Unit.read(u: Unit, text: str, line: u64) -> f64 fails { LibertyError } {
+    if u.places == 0 { return number(text, line)? * u.amount }
+    let whole = text.trim().replace("E", "e")
+    let at = whole.find("e") ?? whole.len()
+    let digits: str = whole[0..at].clone()
+    let own: i64 = 0
+    if at < whole.len() {
+        let power: str = whole[at + 1..].clone()
+        own = std.num.parse_i64(power.replace("+", "")) catch { _ => fail LibertyError { line, message: "'$text' isn't a number" } }
+    }
+    number("${digits}e${own + u.places}", line)? * u.amount
+}
+
+/// The value of an attribute that has one, in base units, or 0.
+pub fn Group.quantity(g: Group, name: str, unit: Unit) -> f64 fails { LibertyError } {
+    match g.find(name) {
+        .Some(a) => if a.values.len() == 1 { unit.read(a.values[0], a.line)? } else { 0.0 }
+        .None => 0.0
+    }
+}
+
+/// The numbers in lists such as `("1, 2", "3, 4")`, in order.
+pub fn Attribute.numbers(a: Attribute, unit: Unit) -> Vec<f64> fails { LibertyError } {
+    let out: Vec<f64> = []
+    for row in a.values {
+        for word in row.replace(",", " ").split_whitespace() { out.push(unit.read(word, a.line)?) }
+    }
+    out
+}
