@@ -15,8 +15,8 @@ Take small arithmetic-heavy SystemVerilog modules to a mapped ASAP7 netlist in w
 
 - Research is done. The notes are in `docs/research/`, except ABC and mockturtle, whose notes file wasn't saved.
 - WS1 is done. Blood 0.0.25 matched Rust on the graph benchmark.
-- WS2 and WS3 are done.
-- WS4 to WS6 haven't started. No synthesizer code exists.
+- WS2, WS3 and WS4 are done.
+- WS5 and WS6 haven't started. No synthesizer code exists.
 
 ## Workstreams
 
@@ -68,14 +68,14 @@ Yosys proved 18 of those 21 designs equivalent to their RTL. The proofs for `ibe
 
 ### WS4 — Technology model
 
-**Status:** Not started.
+**Status:** Done (2026-12-28). See [technology model](../architecture/technology-model.md).
 
 Read Liberty, work out cell roles from function, and answer delay and area queries using slew and load.
 
 **Exit criteria:**
 
-- Arc delays match OpenSTA on sampled cells.
-- Scrambling ASAP7's cell names and units doesn't change any result.
+- Met: arc delays match OpenSTA, on every ASAP7 RVT cell and on three other open libraries. Three-state cells and arcs that start at an output weren't compared.
+- Met: scrambling the cell names, pin names and units of ASAP7 and those three libraries doesn't change any result.
 
 ### WS5 — Arithmetic, mapping and sizing
 

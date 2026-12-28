@@ -13,3 +13,4 @@ for how a release is cut.
 - A specification for the word-level IR and its text format.
 - `synth check` and `synth format`, which validate and normalize IR files.
 - `synth-import`, which turns SystemVerilog into IR.
+- A technology model that reads Liberty files, with `synth cells` and `synth delays` to query it.

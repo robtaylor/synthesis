@@ -1,0 +1,121 @@
+/// Text output of the technology model, for people and for the scripts in tests/tech/.
+namespace synth.tech
+
+priv fn describe(c: Cell, x: Option<Control>, what: str) -> str {
+    match x {
+        .Some(k) => " $what=${if k.active_low { "!" } else { "" }}${c.pins[k.pin].name}"
+        .None => ""
+    }
+}
+
+priv fn describe_logic(c: Cell, outputs: Vec<Logic>) -> str {
+    let out = "logic"
+    if adder(outputs) is .Some(a) {
+        let sum = c.pins[outputs[a.sum].output].name
+        let carry = c.pins[outputs[a.carry].output].name
+        out = "${if a.is_full { "full" } else { "half" }}-adder"
+        out.push(" sum=${if a.is_sum_inverted { "!" } else { "" }}$sum carry=${if a.is_carry_inverted { "!" } else { "" }}$carry")
+    }
+    for o in outputs {
+        let pins = std.text.join([c.pins[k].name.clone() for k in o.inputs], ",")
+        let words = std.text.join(["$w" for w in o.table.words], ".")
+        out.push(" ${c.pins[o.output].name}($pins)=$words")
+    }
+    out
+}
+
+priv fn describe_role(c: Cell) -> str {
+    match c.role {
+        .Logic(outputs) => describe_logic(c, outputs)
+        .Storage(s) => {
+            let out = if s.is_latch { "latch" } else { "flop" }
+            out.push(describe(c, .Some(s.clock), "clock"))
+            out.push(" data=${std.text.join([c.pins[k].name.clone() for k in s.data], ",")}")
+            let outputs = ["${if o.is_inverted { "!" } else { "" }}${c.pins[o.pin].name}" for o in s.outputs]
+            out.push(" output=${std.text.join(outputs, ",")}")
+            out.push(describe(c, s.clear, "clear"))
+            out.push(describe(c, s.set, "set"))
+            out.push(describe(c, s.enable, "enable"))
+            if s.scan is .Some(x) { out.push("${describe(c, .Some(x.select), "scan")}:${c.pins[x.data].name}") }
+            out
+        }
+        .ClockGate(g) => {
+            let edge = if g.is_negedge { "!" } else { "" }
+            let out = "clock-gate clock=$edge${c.pins[g.clock].name} enable=${c.pins[g.enable].name} output=${c.pins[g.output].name}"
+            if g.test_enable is .Some(k) { out.push(" test=${c.pins[k].name}") }
+            out
+        }
+        .ThreeState => "three-state"
+        .Memory => "memory"
+        .Physical => "physical"
+        .Unknown(why) => "unknown: $why"
+    }
+}
+
+/// One line for each cell, then what the process is like.
+pub fn list_cells(m: Model) -> str {
+    let out = ""
+    for i in 0..m.library.cells.len() {
+        let c = m.library.cells[i]
+        out.push("${c.name} area=${c.area} leakage=${c.leakage}")
+        if c.dont_use { out.push(" dont-use") }
+        out.push(" ${describe_role(c)}\n")
+    }
+    if m.fo4() is .Some(t) { out.push("# fan-out-of-4 delay ${t.delay} ps, slew ${t.slew} ps\n") }
+    out
+}
+
+priv fn letter(e: Edge) -> str { if e is .Rise { "r" } else { "f" } }
+
+/// One arc for each pair of edges: the query's number, the edges, then the delay and slew or the setup or hold time.
+/// `worst` lines are what passes see, for each pair of edges over all the arcs.
+priv fn answer_one(c: Cell, number: u64, from: u64, to: u64, slew: f64, load: f64, mut out: str) {
+    for k in 0..c.pins[to].arcs.len() {
+        let a = c.pins[to].arcs[k]
+        if a.from != from { continue }
+        for edge in [Edge.Rise, Edge.Fall] {
+            let what = match a.kind {
+                .Setup(clock) => "setup ${letter(clock)}"
+                .Hold(clock) => "hold ${letter(clock)}"
+                _ => ""
+            }
+            if what != "" {
+                if a.check(edge, slew, load) is .Some(x) { out.push("$number $what ${letter(edge)} $x\n") }
+            } else if c.timing(to, k, edge, slew, load) is .Some(t) {
+                for cause in [Edge.Rise, Edge.Fall] {
+                    if !a.can_cause(cause, edge) { continue }
+                    let mark = if t.is_measured { "" } else { " extrapolated" }
+                    out.push("$number delay ${letter(cause)} ${letter(edge)} ${t.delay} ${t.slew}$mark\n")
+                }
+            }
+        }
+    }
+}
+
+/// Answers lines of `CELL FROM TO SLEW LOAD`. For a setup or hold time, the last two are the slews of `FROM` and `TO`.
+pub fn answer(m: Model, queries: str) -> str fails { LibertyError } {
+    let cells: Map<str, u64> = Map.new()
+    for i in 0..m.library.cells.len() { cells.insert(m.library.cells[i].name.clone(), i) }
+    let out = ""
+    let line: u64 = 0
+    for text in queries.lines() {
+        line += 1
+        let words = text.split_whitespace()
+        if words.is_empty() { continue }
+        if words.len() != 5 { fail LibertyError { line, message: "expected CELL FROM TO SLEW LOAD" } }
+        let i = cells.get_cloned(words[0]) ?? (fail LibertyError { line, message: "there's no cell '${words[0]}'" })
+        let c = m.library.cells[i]
+        let from = c.pin(words[1]) ?? (fail LibertyError { line, message: "there's no pin '${words[1]}'" })
+        let to = c.pin(words[2]) ?? (fail LibertyError { line, message: "there's no pin '${words[2]}'" })
+        let (slew, load) = (number(words[3], line)?, number(words[4], line)?)
+        answer_one(c, line, from, to, slew, load, mut out)
+        for cause in [Edge.Rise, Edge.Fall] {
+            for effect in [Edge.Rise, Edge.Fall] {
+                if m.delay(i, from, cause, to, effect, slew, load) is .Some(t) {
+                    out.push("$line worst ${letter(cause)} ${letter(effect)} ${t.delay} ${t.slew}\n")
+                }
+            }
+        }
+    }
+    out
+}

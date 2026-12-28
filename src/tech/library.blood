@@ -1,0 +1,578 @@
+/// Standard cells, their pins and their timing, from Liberty files.
+///
+/// Everything is converted when it's read: times are in picoseconds, capacitances in femtofarads
+/// and leakage in picowatts, whatever units the file uses.
+namespace synth.tech
+
+@derive(Copy, Eq)
+pub enum Edge { Rise, Fall }
+
+@derive(Copy, Eq)
+pub enum Direction { Input, Output, Inout, Internal }
+
+/// How a change on the related pin affects the output.
+@derive(Copy, Eq)
+pub enum Sense { Positive, Negative, Either }
+
+@derive(Copy, Eq)
+pub enum ArcKind {
+    /// A path through logic.
+    Combinational
+    /// From a clock edge to an output.
+    Launch { from: Edge }
+    /// An asynchronous clear or preset reaching an output.
+    Clear
+    Preset
+    Setup { clock: Edge }
+    Hold { clock: Edge }
+    /// Recovery, removal, pulse width, three-state and anything else.
+    Other
+}
+
+@derive(Copy, Eq)
+pub enum GateUse { None, Clock, Enable, Test, Output }
+
+/// What the library says a pin does in test mode. Many libraries don't say.
+@derive(Copy, Eq)
+pub enum ScanUse { None, Data, Select }
+
+/// Pins that the library's functions can refer to by one name.
+pub struct Bundle {
+    pub name: str
+    pub members: Vec<u64>
+}
+
+/// A lookup table. For a delay, `rows` is the input slew and `columns` is the load.
+/// For a setup or hold time, `rows` is the clock's slew and `columns` is the data's.
+pub struct Grid {
+    pub rows: Vec<f64>
+    pub columns: Vec<f64>
+    /// Row by row.
+    pub values: Vec<f64>
+}
+
+pub struct Arc {
+    /// Index of the related pin in the cell.
+    pub from: u64
+    pub kind: ArcKind
+    pub sense: Sense
+    /// Delay to each output edge, or the setup or hold time for each data edge.
+    pub rise: Option<Grid>
+    pub fall: Option<Grid>
+    pub rise_slew: Option<Grid>
+    pub fall_slew: Option<Grid>
+}
+
+pub struct Pin {
+    pub name: str
+    pub direction: Direction
+    pub capacitance: f64
+    pub function: str
+    pub is_three_state: bool
+    pub gate_use: GateUse
+    pub scan_use: ScanUse
+    pub arcs: Vec<Arc>
+    pub line: u64
+}
+
+/// The storage in a flop or latch, with the library's own expressions.
+pub struct State {
+    pub is_latch: bool
+    /// The names of the stored value and its inverse.
+    pub names: Vec<str>
+    pub next: str
+    pub clock: str
+    pub clear: str
+    pub preset: str
+    pub bits: u64
+    pub line: u64
+}
+
+pub struct Cell {
+    pub name: str
+    pub area: f64
+    pub leakage: f64
+    pub dont_use: bool
+    pub is_memory: bool
+    /// The value of `clock_gating_integrated_cell`, or an empty string.
+    pub clock_gate: str
+    pub pins: Vec<Pin>
+    pub bundles: Vec<Bundle>
+    pub states: Vec<State>
+    /// Whether a `statetable` describes the cell.
+    pub has_table: bool
+    pub role: Role
+}
+
+pub struct Library {
+    pub cells: Vec<Cell>
+    /// How slews and delays are measured. Files can only be used together if this matches.
+    priv measure: Vec<f64>
+}
+
+@derive(Copy)
+pub struct Timing {
+    pub delay: f64
+    pub slew: f64
+    /// False if the point is outside the library's table, so the answer is extrapolated.
+    pub is_measured: bool
+}
+
+/// The segment of `axis` to interpolate in. Values outside the axis use the nearest segment.
+priv fn segment(axis: Vec<f64>, x: f64) -> u64 {
+    let i: u64 = 0
+    while i + 2 < axis.len() && x >= axis[i + 1] { i += 1 }
+    i
+}
+
+/// Interpolates along one row of the table.
+priv fn Grid.across(g: Grid, row: u64, column: f64) -> f64 {
+    let width = g.columns.len()
+    if width == 1 { return g.values[row] }
+    let c = segment(g.columns, column)
+    let share = (column - g.columns[c]) / (g.columns[c + 1] - g.columns[c])
+    let a = g.values[row * width + c]
+    a + (g.values[row * width + c + 1] - a) * share
+}
+
+/// Whether an edge at the related pin can cause an edge at the output.
+pub fn Arc.can_cause(a: Arc, cause: Edge, effect: Edge) -> bool {
+    match a.kind {
+        .Launch(from) => cause == from
+        _ => a.sense is .Either || (a.sense is .Positive) == (cause == effect)
+    }
+}
+
+/// Bilinear interpolation, continued in a straight line outside the table.
+pub fn Grid.at(g: Grid, row: f64, column: f64) -> f64 {
+    if g.rows.len() == 1 { return g.across(0, column) }
+    let r = segment(g.rows, row)
+    let share = (row - g.rows[r]) / (g.rows[r + 1] - g.rows[r])
+    let a = g.across(r, column)
+    a + (g.across(r + 1, column) - a) * share
+}
+
+priv fn inside(axis: Vec<f64>, x: f64) -> bool { axis.len() == 1 || (x >= axis[0] && x <= axis[axis.len() - 1]) }
+
+/// Whether the point is inside the table, so that nothing is extrapolated.
+pub fn Grid.covers(g: Grid, row: f64, column: f64) -> bool { inside(g.rows, row) && inside(g.columns, column) }
+
+priv fn look_up(delay: Option<Grid>, out: Option<Grid>, slew: f64, load: f64) -> Option<Timing> {
+    let .Some(d) = delay else { return .None }
+    let .Some(s) = out else { return .None }
+    .Some(Timing { delay: d.at(slew, load), slew: s.at(slew, load), is_measured: d.covers(slew, load) })
+}
+
+/// The delay and slew at the output for one output edge, if this arc causes it.
+priv fn Arc.timing(a: Arc, edge: Edge, slew: f64, load: f64) -> Option<Timing> {
+    match edge {
+        .Rise => look_up(a.rise, a.rise_slew, slew, load)
+        .Fall => look_up(a.fall, a.fall_slew, slew, load)
+    }
+}
+
+/// The setup or hold time for one data edge.
+pub fn Arc.check(a: Arc, edge: Edge, clock_slew: f64, data_slew: f64) -> Option<f64> {
+    match edge {
+        .Rise => if a.rise is .Some(g) { .Some(g.at(clock_slew, data_slew)) } else { .None }
+        .Fall => if a.fall is .Some(g) { .Some(g.at(clock_slew, data_slew)) } else { .None }
+    }
+}
+
+/// The delay and slew one arc gives for one output edge. The load is what the net adds;
+/// the output pin's own capacitance is added here.
+pub fn Cell.timing(c: Cell, output: u64, arc: u64, effect: Edge, slew: f64, load: f64) -> Option<Timing> {
+    let pin = c.pins[output]
+    pin.arcs[arc].timing(effect, slew, load + pin.capacitance)
+}
+
+/// How much an output's delay grows with load, in ps per fF. It's the worst input's slope over the library's table.
+pub fn Cell.resistance(c: Cell, output: u64) -> f64 {
+    let worst: f64 = 0.0
+    for a in c.pins[output].arcs {
+        for g in [a.rise.clone(), a.fall.clone()] {
+            let .Some(g) = g else { continue }
+            let last = g.columns.len() - 1
+            if last == 0 || a.kind.is_check() { continue }
+            worst = std.num.max(worst, (g.values[last] - g.values[0]) / (g.columns[last] - g.columns[0]))
+        }
+    }
+    worst
+}
+
+pub fn Cell.pin(c: Cell, name: str) -> Option<u64> { c.pins.find_index { p => p.name == name } }
+
+/// A unit such as `"1ns"` or `"10ps"`, counted from the unit whose prefix is `base` places above 1e-15.
+priv fn unit(text: str, base: i64, line: u64) -> Unit fails { LibertyError } {
+    let end = std.text.skip_bytes(text, 0) { c => std.text.is_ascii_digit(c) || c == '.' }
+    let amount: f64 = if end == 0 { 1.0 } else { number(text[0..end], line)? }
+    if amount <= 0.0 { fail LibertyError { line, message: "unknown unit '$text'" } }
+    let rest = text[end..].trim()
+    let first: u8 = if rest.len() > 1 { std.text.byte(rest, 0) } else { ' ' }
+    let places: i64 = match first {
+        'f' | 'F' => 0
+        'p' | 'P' => 3
+        'n' | 'N' => 6
+        'u' | 'U' => 9
+        'm' => 12
+        ' ' => 15
+        _ => fail LibertyError { line, message: "unknown unit '$text'" }
+    }
+    while amount >= 10.0 {
+        amount = amount / 10.0
+        places += 1
+    }
+    while amount < 1.0 {
+        amount = amount * 10.0
+        places -= 1
+    }
+    Unit { places: places - base, amount }
+}
+
+/// The library's units, counted from picoseconds, femtofarads and picowatts.
+@derive(Copy)
+priv struct Scales {
+    time: Unit
+    load: Unit
+    power: Unit
+}
+
+priv fn Scales.new(library: Group) -> Scales fails { LibertyError } {
+    let time = if library.find("time_unit") is .Some(a) { unit(a.values[0], 3, a.line)? } else { unit("1ns", 3, 0)? }
+    let power = if library.find("leakage_power_unit") is .Some(a) { unit(a.values[0], 3, a.line)? } else { unit("1pW", 3, 0)? }
+    let load = match library.find("capacitive_load_unit") {
+        .Some(a) => {
+            if a.values.len() != 2 { fail LibertyError { line: a.line, message: "capacitive_load_unit needs two values" } }
+            unit("${a.values[0]}${a.values[1]}", 0, a.line)?
+        }
+        .None => unit("1pF", 0, 0)?
+    }
+    Scales { time, load, power }
+}
+
+/// The table templates of a library, by name.
+priv struct Context {
+    scales: Scales
+    templates: Map<str, Group>
+}
+
+priv struct Axis {
+    is_row: bool
+    points: Vec<f64>
+}
+
+priv fn Context.axis(c: Context, table: Group, template: Group, k: u64, line: u64) -> Axis fails { LibertyError } {
+    let variable = template.text("variable_$k")
+    let (is_row, unit) = match variable {
+        "input_net_transition" | "input_transition_time" | "related_pin_transition" => (true, c.scales.time)
+        "constrained_pin_transition" => (false, c.scales.time)
+        "total_output_net_capacitance" => (false, c.scales.load)
+        _ => fail LibertyError { line, message: "tables over '$variable' aren't supported" }
+    }
+    let points = match table.find("index_$k") {
+        .Some(a) => a.numbers(unit)?
+        .None => match template.find("index_$k") {
+            .Some(a) => a.numbers(unit)?
+            .None => fail LibertyError { line, message: "a table has no index_$k" }
+        }
+    }
+    for i in 1..std.num.max(points.len(), 1) {
+        if points[i] <= points[i - 1] { fail LibertyError { line, message: "a table's index doesn't increase" } }
+    }
+    Axis { is_row, points }
+}
+
+/// The table in the child group `name`, with values scaled to picoseconds.
+priv fn Context.grid(c: Context, timing: Group, name: str) -> Option<Grid> fails { LibertyError } {
+    let k = timing.groups.find_index { g => g.name == name } ?? (return .None)
+    let table = timing.groups[k]
+    let line = table.line
+    let values = match table.find("values") {
+        .Some(a) => a.numbers(c.scales.time)?
+        .None => fail LibertyError { line, message: "$name has no values" }
+    }
+    let rows: Vec<f64> = [0.0]
+    let columns: Vec<f64> = [0.0]
+    let template_name = if table.args.len() > 0 { table.args[0].clone() } else { "scalar" }
+    let transposed = false
+    if template_name != "scalar" {
+        let .Some(template) = c.templates.get_view(template_name) else {
+            fail LibertyError { line, message: "table template '$template_name' isn't defined" }
+        }
+        let first = c.axis(table, template, 1, line)?
+        let has_second = template.text("variable_2") != ""
+        if template.text("variable_3") != "" { fail LibertyError { line, message: "tables with three indices aren't supported" } }
+        transposed = !first.is_row && has_second
+        if first.is_row { rows = first.points.clone() } else { columns = first.points.clone() }
+        if has_second {
+            let second = c.axis(table, template, 2, line)?
+            if second.is_row == first.is_row { fail LibertyError { line, message: "both indices of a table mean the same thing" } }
+            if second.is_row { rows = second.points.clone() } else { columns = second.points.clone() }
+        }
+    }
+    let (n, m) = (rows.len(), columns.len())
+    if values.len() != n * m {
+        fail LibertyError { line, message: "$name has ${values.len()} values, but its indices need ${n * m}" }
+    }
+    if transposed { values = [values[(i % m) * n + i / m] for i in 0..n * m] }
+    .Some(Grid { rows, columns, values })
+}
+
+priv fn arc_kind(text: str) -> ArcKind {
+    match text {
+        "" | "combinational" | "combinational_rise" | "combinational_fall" => .Combinational
+        "rising_edge" => .Launch(.Rise)
+        "falling_edge" => .Launch(.Fall)
+        "clear" => .Clear
+        "preset" => .Preset
+        "setup_rising" => .Setup(.Rise)
+        "setup_falling" => .Setup(.Fall)
+        "hold_rising" => .Hold(.Rise)
+        "hold_falling" => .Hold(.Fall)
+        _ => .Other
+    }
+}
+
+/// Whether the arc is a setup or hold time rather than a delay.
+pub fn ArcKind.is_check(k: ArcKind) -> bool { k is .Setup(_) | .Hold(_) }
+
+/// The arcs into one pin. `names` are the pins of the cell.
+priv fn Context.arcs(c: Context, pin: Group, names: Vec<str>) -> Vec<Arc> fails { LibertyError } {
+    let out: Vec<Arc> = []
+    for t in pin.groups {
+        if t.name != "timing" { continue }
+        let kind = arc_kind(t.text("timing_type"))
+        if kind is .Other { continue }
+        let sense: Sense = match t.text("timing_sense") {
+            "positive_unate" => .Positive
+            "negative_unate" => .Negative
+            _ => .Either
+        }
+        let (rise, fall) = if kind.is_check() { ("rise_constraint", "fall_constraint") } else { ("cell_rise", "cell_fall") }
+        let arc = Arc {
+            from: 0
+            kind
+            sense
+            rise: c.grid(t, rise)?
+            fall: c.grid(t, fall)?
+            rise_slew: c.grid(t, "rise_transition")?
+            fall_slew: c.grid(t, "fall_transition")?
+        }
+        // With both a clear and a preset, releasing one can let the other show. That isn't a path worth timing.
+        if kind is .Clear { arc.rise = .None }
+        if kind is .Preset { arc.fall = .None }
+        for related in t.text("related_pin").split_whitespace() {
+            arc.from = names.find_index { n => n == related } ?? (fail LibertyError { line: t.line, message: "there's no pin '$related'" })
+            out.push(arc.clone())
+        }
+    }
+    out
+}
+
+/// The pin groups of a cell, with those inside a `bus` or `bundle` taking what they don't say from it.
+priv fn pin_groups(cell: Group) -> Vec<Group> {
+    let out: Vec<Group> = []
+    for g in cell.groups {
+        if g.name == "pin" {
+            for name in g.args {
+                let pin = g.clone()
+                pin.args = [name.clone()]
+                out.push(move pin)
+            }
+        } else if g.name == "bus" || g.name == "bundle" {
+            for inner in pin_groups(g) {
+                let pin = inner.clone()
+                for a in g.attributes { if pin.find(a.name) is .None { pin.attributes.push(a.clone()) } }
+                for t in g.groups { if t.name == "timing" { pin.groups.push(t.clone()) } }
+                out.push(move pin)
+            }
+        }
+    }
+    out
+}
+
+priv fn direction(text: str) -> Direction {
+    match text {
+        "input" => .Input
+        "output" => .Output
+        "inout" => .Inout
+        _ => .Internal
+    }
+}
+
+priv fn read_state(g: Group) -> State fails { LibertyError } {
+    let is_latch = g.name.starts_with("latch")
+    State {
+        is_latch
+        names: g.args.slice(0, std.num.min(g.args.len(), 2))
+        next: g.text(if is_latch { "data_in" } else { "next_state" })
+        clock: g.text(if is_latch { "enable" } else { "clocked_on" })
+        clear: g.text("clear")
+        preset: g.text("preset")
+        bits: if g.name.ends_with("_bank") && g.args.len() == 3 { number(g.args[2], g.line)?.to_u64() } else { 1 }
+        line: g.line
+    }
+}
+
+/// The leakage in picowatts: the total of the supplies, averaged over the input values.
+priv fn leakage(cell: Group, unit: Unit) -> f64 fails { LibertyError } {
+    if cell.find("cell_leakage_power") is .Some(_) { return cell.quantity("cell_leakage_power", unit)? }
+    let conditions: Set<str> = Set.new()
+    let total: f64 = 0.0
+    for g in cell.groups {
+        if g.name != "leakage_power" { continue }
+        total += g.quantity("value", unit)?
+        let _ = conditions.insert(g.text("when"))
+    }
+    if conditions.len() == 0 { 0.0 } else { total / conditions.len().to_f64() }
+}
+
+priv fn read_bundles(cell: Group, names: Vec<str>) -> Vec<Bundle> {
+    let out: Vec<Bundle> = []
+    for g in cell.groups {
+        if (g.name == "bus" || g.name == "bundle") && g.args.len() == 1 {
+            let members: Vec<u64> = []
+            for p in pin_groups(g) { if (names.find_index { n => n == p.args[0] }) is .Some(k) { members.push(k) } }
+            out.push(Bundle { name: g.args[0].clone(), members })
+        }
+    }
+    out
+}
+
+/// What a pin of a clock gate does.
+priv fn gate_use(p: Group) -> GateUse {
+    if p.text("clock_gate_clock_pin") == "true" {
+        .Clock
+    } else if p.text("clock_gate_enable_pin") == "true" {
+        .Enable
+    } else if p.text("clock_gate_test_pin") == "true" {
+        .Test
+    } else if p.text("clock_gate_out_pin") == "true" {
+        .Output
+    } else {
+        .None
+    }
+}
+
+/// A pin's `nextstate_type`, or its `signal_type` in the cell's `test_cell`.
+priv fn scan_use(cell: Group, p: Group) -> ScanUse {
+    let kind = p.text("nextstate_type")
+    for t in cell.groups {
+        if t.name != "test_cell" { continue }
+        for q in t.groups { if q.args.contains(p.args[0]) && q.text("signal_type") != "" { kind = q.text("signal_type") } }
+    }
+    match kind {
+        "scan_in" | "test_scan_in" | "test_scan_in_inverted" => .Data
+        "scan_enable" | "test_scan_enable" | "test_scan_enable_inverted" => .Select
+        _ => .None
+    }
+}
+
+priv fn Context.cell(c: Context, g: Group) -> Cell fails { LibertyError } {
+    let groups = pin_groups(g)
+    let names = [p.args[0].clone() for p in groups]
+    let pins: Vec<Pin> = []
+    for p in groups {
+        // Some libraries only give the capacitance of each edge.
+        let edges = (p.quantity("rise_capacitance", c.scales.load)? + p.quantity("fall_capacitance", c.scales.load)?) / 2.0
+        pins.push(Pin {
+            name: p.args[0].clone()
+            direction: direction(p.text("direction"))
+            capacitance: if p.find("capacitance") is .Some(_) { p.quantity("capacitance", c.scales.load)? } else { edges }
+            function: p.text("function")
+            is_three_state: p.text("three_state") != ""
+            gate_use: gate_use(p)
+            scan_use: scan_use(g, p)
+            arcs: c.arcs(p, names)?
+            line: p.line
+        })
+    }
+    let states: Vec<State> = []
+    for s in g.groups {
+        if s.name == "ff" || s.name == "latch" || s.name == "ff_bank" || s.name == "latch_bank" { states.push(read_state(s)?) }
+    }
+    Cell {
+        name: g.args[0].clone()
+        area: g.number("area", 0.0)?
+        leakage: leakage(g, c.scales.power)?
+        dont_use: g.text("dont_use") == "true"
+        is_memory: g.groups.any({ x => x.name == "memory" })
+        clock_gate: g.text("clock_gating_integrated_cell")
+        pins
+        bundles: read_bundles(g, names)
+        states
+        has_table: g.groups.any({ x => x.name == "statetable" })
+        role: .Unknown("")
+    }
+}
+
+/// How the library measures time: thresholds in percent, and the slew derating factor.
+priv fn measure(g: Group) -> Vec<f64> fails { LibertyError } {
+    let out: Vec<f64> = [g.number("slew_derate_from_library", 1.0)?]
+    for edge in ["rise", "fall"] {
+        out.push(g.number("input_threshold_pct_$edge", 50.0)?)
+        out.push(g.number("output_threshold_pct_$edge", 50.0)?)
+        out.push(g.number("slew_lower_threshold_pct_$edge", 20.0)?)
+        out.push(g.number("slew_upper_threshold_pct_$edge", 80.0)?)
+    }
+    out
+}
+
+/// The groups of a Liberty file that are read.
+priv fn kept_groups() -> Set<str> {
+    let out: Set<str> = Set.new()
+    for name in [
+        "library", "lu_table_template", "cell", "pin", "bus", "bundle", "ff", "latch", "ff_bank", "latch_bank",
+        "statetable", "memory", "test_cell", "leakage_power", "timing", "cell_rise", "cell_fall", "rise_transition",
+        "fall_transition", "rise_constraint", "fall_constraint",
+    ] { let _ = out.insert(name.clone()) }
+    out
+}
+
+/// A cell and its role. One that can't be read keeps its name, with the reason as its role.
+priv fn Context.cell_or_reason(c: Context, g: Group, name: str) -> Cell {
+    try {
+        let cell = c.cell(g)?
+        cell.role = cell.find_role()?
+        cell
+    } catch {
+        LibertyError { line, message } => Cell {
+            name: name.clone()
+            area: 0.0
+            leakage: 0.0
+            dont_use: true
+            is_memory: false
+            clock_gate: ""
+            pins: []
+            bundles: []
+            states: []
+            has_table: false
+            role: .Unknown("line $line: $message")
+        }
+    }
+}
+
+pub fn Library.new() -> Library { Library { cells: [], measure: [] } }
+
+/// Adds the cells of one Liberty file. A library is often split over several files.
+pub fn Library.add(mut l: Library, text: str) fails { LibertyError } {
+    let g = parse(text, kept_groups())?
+    let c = Context { scales: Scales.new(g)?, templates: Map.new() }
+    for t in g.groups {
+        if t.name == "lu_table_template" && t.args.len() == 1 { c.templates.insert(t.args[0].clone(), t.clone()) }
+    }
+    let m = measure(g)?
+    if l.measure.is_empty() { l.measure = m.clone() }
+    if l.measure != m {
+        fail LibertyError { line: g.line, message: "this file measures slews or delays differently from the ones before it" }
+    }
+    for x in g.groups {
+        if x.name != "cell" { continue }
+        if x.args.len() != 1 { fail LibertyError { line: x.line, message: "a cell needs one name" } }
+        let name = x.args[0].clone()
+        if l.cells.any({ o => o.name == name }) {
+            fail LibertyError { line: x.line, message: "there are two cells named '$name'" }
+        }
+        l.cells.push(c.cell_or_reason(x, name))
+    }
+}

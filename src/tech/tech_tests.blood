@@ -1,0 +1,234 @@
+/// The parts of the technology model that the scripts in tests/tech can't reach.
+namespace synth.tech
+
+/// Some attributes have no semicolon, as in many real files. The cells after it start at line 18.
+const HEADER: str = r#"library (tiny) {
+  time_unit : "1ns" /* a comment
+                       over two lines */
+  capacitive_load_unit (1, pf);
+  leakage_power_unit : "1nW";
+  lu_table_template (delay) {
+    variable_1 : input_net_transition;
+    variable_2 : total_output_net_capacitance;
+    index_1 ("0.01, 0.02");
+    index_2 ("0.001, 0.003");
+  }
+  lu_table_template (turned) {
+    variable_1 : total_output_net_capacitance;
+    variable_2 : input_net_transition;
+    index_1 ("0.001, 0.003");
+    index_2 ("0.01, 0.02");
+  }
+"#
+
+priv fn library(cells: str) -> Library fails { LibertyError } {
+    let l = Library.new()
+    l.add("$HEADER$cells\n}")?
+    l
+}
+
+/// Why the first cell has no role, or why the whole file is refused.
+priv fn problem(cells: str) -> str {
+    try {
+        if library(cells)?.cells[0].role is .Unknown(why) { why.clone() } else { "none" }
+    } catch { LibertyError { line, message } => "refused, $line: $message" }
+}
+
+/// A combinational cell with one output, Y.
+priv fn gate(name: str, area: u64, inputs: str, function: str) -> str {
+    let pins = std.text.join(["pin ($p) { direction : input; }" for p in inputs.split(" ")], " ")
+    "cell ($name) { area : $area; $pins pin (Y) { direction : output; function : \"$function\"; } }\n"
+}
+
+test "function syntax" {
+    let names: Vec<str> = ["A", "B", "C"]
+    let same = [
+        ("A B + C", "(A & B) | C")
+        ("!A ^ B", "(!A) ^ B")
+        ("A ^ B C", "(A ^ B) & C")
+        ("A' B''", "(!A) * B")
+        ("!(A+B)'", "A | B")
+        ("A !B", "A & (!B)")
+        ("A && B || C", "(A * B) + C")
+        ("1 A + 0", "A")
+    ]
+    for s in same { assert function(s.0, names, 1)? == function(s.1, names, 1)? }
+    assert function("A B + C", names, 1)?.words == [0xf8]
+    for bad in ["", "A +", "(A", "A)", "D", "A @ B"] {
+        let refused = try { function(bad, names, 1)?.inputs == 99 } catch { LibertyError { .. } => true }
+        assert refused
+    }
+}
+
+test "reordering a table's inputs reorders its function" {
+    let f = function("A B' + C D", ["A", "B", "C", "D"], 1)?
+    assert orders(4).len() == 24
+    for o in orders(4) {
+        let names = [["A", "B", "C", "D"][k].clone() for k in o]
+        assert f.select(o) == function("A B' + C D", names, 1)?
+    }
+}
+
+test "matches give the pin for each variable, smallest cell first" {
+    let cells = "${gate("big", 4, "P Q R", "!((P Q) + R)")}${gate("small", 3, "X Y1 Z", "(!X) (!Z + !Y1)")}${gate("other", 1, "P Q R", "!((P + Q) R)")}"
+    let m = Model.new(library(cells)?)
+    for o in orders(3) {
+        let names = [["A", "B", "C"][k].clone() for k in o]
+        let wanted = function("!(A + B C)", names, 1)?
+        let .Some(found) = m.matches(wanted) else {
+            assert false
+            return
+        }
+        assert found.len() == 2
+        assert m.library.cells[found[0].cell].name == "small"
+        assert m.library.cells[found[1].cell].name == "big"
+        for x in found {
+            let c = m.library.cells[x.cell]
+            // Reading the cell's function with the pins in this order must give the function that was asked for.
+            assert function(c.pins[x.output].function, [c.pins[k].name.clone() for k in x.pins], 1)? == wanted
+        }
+    }
+    assert m.matches(function("A ^ B", ["A", "B"], 1)?) is .None
+}
+
+test "a cell marked dont_use only matches if nothing else does" {
+    let avoided = gate("no", 1, "A", "!A").replace("area", "dont_use : true; area")
+    let inverter = function("!A", ["A"], 1)?
+    for others in [("", "no"), (gate("yes", 9, "A", "!A"), "yes")] {
+        let m = Model.new(library("$avoided${others.0}")?)
+        let .Some(found) = m.matches(inverter) else {
+            assert false
+            return
+        }
+        assert found.len() == 1 && m.library.cells[found[0].cell].name == others.1
+    }
+}
+
+const TIMED: str = r#"cell (inv) {
+  area : 1;
+  pin (A) { direction : input; capacitance : 0.0005; }
+  pin (Y) { direction : output; capacitance : 0.001; function : "!A";
+    timing () { related_pin : "A"; timing_sense : negative_unate;
+      cell_rise (KIND) { values (ROWS); }
+      rise_transition (KIND) { values (ROWS); }
+      cell_fall (scalar) { values ("0.007"); }
+      fall_transition (scalar) { values ("0.009"); }
+    } } }"#
+
+priv fn timing(t: Option<Timing>) -> Timing fails { LibertyError } {
+    t ?? (fail LibertyError { line: 0, message: "no delay" })
+}
+
+test "tables are read in either order, and the output's own capacitance counts" {
+    // 10 ps + slew row and load column: rows are 0.01 and 0.02 ns, columns 1 and 3 fF.
+    let usual = TIMED.replace("KIND", "delay").replace("ROWS", "\"0.010, 0.030\", \\\n \"0.014, 0.038\"")
+    let turned = TIMED.replace("KIND", "turned").replace("ROWS", "\"0.010, 0.014\", \"0.030, 0.038\"")
+    for text in [usual, turned] {
+        let m = Model.new(library(text)?)
+        assert m.library.cells[0].pins[0].capacitance == 0.5
+        let rise = timing(m.delay(0, 0, .Fall, 1, .Rise, 15.0, 1.0))?
+        assert rise.delay == 23.0 && rise.is_measured
+        let fall = timing(m.delay(0, 0, .Rise, 1, .Fall, 15.0, 1.0))?
+        assert fall.delay == 7.0 && fall.slew == 9.0
+        assert m.delay(0, 0, .Rise, 1, .Rise, 15.0, 1.0) is .None
+        // Past the end of the table it carries on in a straight line, and says so.
+        let far = timing(m.delay(0, 0, .Fall, 1, .Rise, 10.0, 4.0))?
+        assert far.delay == 50.0 && !far.is_measured
+    }
+}
+
+/// A flop with this next value, clock and controls.
+priv fn flop(next: str, rest: str, output: str) -> str {
+    let pins = std.text.join(["pin ($p) { direction : input; }" for p in ["D", "E", "S", "T", "C", "R"]], " ")
+    "cell (f) { area : 1; $pins ff (IQ, IQN) { next_state : \"$next\"; $rest } pin (Q) { direction : output; function : \"$output\"; } }"
+}
+
+priv fn role_of(cell: str) -> str fails { LibertyError } {
+    let m = Model.new(library(cell)?)
+    describe_role(m.library.cells[0])
+}
+
+test "flops are described as seen at their output" {
+    let clock = "clocked_on : \"C\";"
+    assert role_of(flop("D", clock, "IQ"))? == "flop clock=C data=D output=Q"
+    assert role_of(flop("!D", clock, "IQN"))? == "flop clock=C data=D output=Q"
+    assert role_of(flop("D", clock, "IQN"))? == "flop clock=C data=D output=!Q"
+    assert role_of(flop("D", "$clock clear : \"!R\";", "IQN"))? == "flop clock=C data=D output=!Q set=!R"
+    assert role_of(flop("(D E) + (IQ !E)", "clocked_on : \"!C\";", "IQ"))? == "flop clock=!C data=D output=Q enable=E"
+    assert role_of(flop("(D !E) + (!IQN E)", clock, "IQ"))? == "flop clock=C data=D output=Q enable=!E"
+    assert role_of(flop("S T + !S (E D + !E IQ)", clock, "IQ"))? == "flop clock=C data=D output=Q enable=E scan=S:T"
+    assert role_of(flop("D E", clock, "IQ"))? == "unknown: its next value isn't one data pin"
+    assert role_of(flop("D", "clocked_on : \"C E\";", "IQ"))? == "unknown: its clock isn't a pin"
+    assert role_of(flop("D", clock, "IQ E"))? == "unknown: an output isn't the stored value"
+}
+
+test "test pins come from the library if it says, and otherwise the pin selected by a 1 is for test" {
+    let next = "S T + !S D"
+    let clock = "clocked_on : \"C\";"
+    let marked = "test_cell () { pin (D) { signal_type : test_scan_in; } pin (S) { signal_type : test_scan_enable; } }"
+    assert role_of(flop(next, clock, "IQ"))? == "flop clock=C data=D output=Q scan=S:T"
+    assert role_of(flop(next, clock, "IQ").replace("cell (f) {", "cell (f) { $marked"))? == "flop clock=C data=T output=Q scan=!S:D"
+    // A library that marks a different pin is believed, so choosing between two data pins isn't scan.
+    let elsewhere = "test_cell () { pin (E) { signal_type : test_scan_enable; } }"
+    assert role_of(flop(next, clock, "IQ").replace("cell (f) {", "cell (f) { $elsewhere"))? == "unknown: its next value isn't one data pin"
+}
+
+test "a bank lists every bit" {
+    let bank = r#"cell (b) { bundle (D) { members (D0, D1); direction : input; pin (D0) { } pin (D1) { } } pin (C) { direction : input; }
+        ff_bank (IQ, IQN, 2) { next_state : "D"; clocked_on : "C"; }
+        bundle (Q) { members (Q0, Q1); direction : output; function : "IQN"; pin (Q0) { } pin (Q1) { } } }"#
+    let m = Model.new(library(bank)?)
+    assert describe_role(m.library.cells[0]) == "flop clock=C data=D0,D1 output=!Q0,!Q1"
+    let .Storage(s) = m.library.cells[0].role else {
+        assert false
+        return
+    }
+    assert [o.bit for o in s.outputs] == [0, 1]
+}
+
+test "one cell that can't be read doesn't spoil the library" {
+    assert problem("cell (a) { area : 1; pin (Y) { direction : output; function : \"B\"; } }") == "line 18: there's no pin 'B'"
+    assert problem("cell (a) { area : x; }") == "line 18: 'x' isn't a number"
+    assert problem("cell (a) { area : nan; }") == "line 18: 'nan' isn't a finite number"
+    assert problem(flop("D + E + S + T + R + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8", "clocked_on : \"C\";", "IQ")) == "line 18: a function has more than 12 inputs"
+    assert problem(TIMED.replace("KIND", "delay").replace("ROWS", "\"1, 2, 3\"")) == "line 23: cell_rise has 3 values, but its indices need 4"
+    assert problem(TIMED.replace("KIND", "missing").replace("ROWS", "\"1\"")) == "line 23: table template 'missing' isn't defined"
+    let l = library("cell (a) { area : x; }\n${gate("b", 1, "A", "A")}")?
+    assert l.cells.len() == 2 && l.cells[1].role is .Logic(_)
+}
+
+test "broken files are refused with the line" {
+    assert problem("cell (a) { }\ncell (a) { }") == "refused, 19: there are two cells named 'a'"
+    assert problem("cell (a) { ") == "refused, 1: the library group isn't closed"
+    assert problem("cell (a) { comment : \"open; }") == "refused, 18: a string isn't closed"
+    assert problem("}\ncell (a) { }").starts_with("refused")
+}
+
+test "leakage is the total of the supplies, averaged over the input values" {
+    let states = "leakage_power () { value : 1; when : \"A\"; related_pg_pin : V; } leakage_power () { value : 2; when : \"A\"; related_pg_pin : G; }"
+    let other = "leakage_power () { value : 5; when : \"!A\"; related_pg_pin : V; } leakage_power () { value : 0; when : \"!A\"; related_pg_pin : G; }"
+    assert library("cell (a) { $states $other }")?.cells[0].leakage == 4000.0
+    assert library("cell (a) { cell_leakage_power : 7; $states }")?.cells[0].leakage == 7000.0
+}
+
+test "the same quantity in any unit is the same number" {
+    let u = Unit { places: 3, amount: 1.0 }
+    assert u.read("0.9644675", 1)? == 964.4675
+    assert u.read("9.644675E-01", 1)? == 964.4675
+    assert u.read(" 9.644675e+2", 1)? == 964467.5
+    for t in ["10ps", "0.01 ns", "10000fs"] { assert unit(t, 3, 1)?.read("0.3", 1)? == 3.0 }
+    for bad in ["1", "0ps", "1xs"] {
+        let refused = try { unit(bad, 3, 1)?.places == 99 } catch { LibertyError { .. } => true }
+        assert refused || bad == "1"
+    }
+}
+
+test "files that measure slews differently can't be mixed" {
+    let l = library(gate("a", 1, "A", "A"))?
+    let other = "library (b) { slew_lower_threshold_pct_rise : 10; ${gate("b", 1, "A", "A")} }"
+    let refused = try {
+        l.add(other)?
+        false
+    } catch { LibertyError { .. } => true }
+    assert refused
+}
