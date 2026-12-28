@@ -1,0 +1,149 @@
+/// Finds out which word-level nodes each gate comes from after ABC has restructured the logic.
+///
+/// ABC carries origins through its passes, but restructuring blurs them. The function of a signal doesn't
+/// blur: a gate that computes the same thing as a gate we made comes from the same place. Functions are
+/// compared by simulating both graphs with the same random inputs.
+namespace synth.gate
+
+/// Words of 64 random input patterns.
+const PATTERNS: u64 = 160
+const SEED: u64 = 0x5eed
+
+/// The value of every variable for every pattern, as `PATTERNS` words each.
+priv fn simulate(inputs: Vec<u64>, left: Vec<u64>, right: Vec<u64>) -> Vec<u64> {
+    let count = left.len()
+    let random = std.rand.seeded(SEED)
+    let out = Vec.filled(count * PATTERNS, 0u64)
+    let is_input = Vec.filled(count, false)
+    for v in inputs {
+        is_input[v] = true
+        for k in 0..PATTERNS {
+            // Mostly even odds, but wide ANDs and ORs only switch if some patterns are nearly all ones or zeros.
+            let x = random.next()
+            let y = x & random.next() & random.next()
+            out[v * PATTERNS + k] = match k % 4 {
+                0 => y
+                1 => y ^ std.u64.MAX
+                _ => x
+            }
+        }
+    }
+    for v in 1..count {
+        if is_input[v] { continue }
+        let (a, b) = (left[v] >> 1, right[v] >> 1)
+        let (flip_a, flip_b) = (if left[v] & 1 == 1 { std.u64.MAX } else { 0u64 }, if right[v] & 1 == 1 { std.u64.MAX } else { 0u64 })
+        for k in 0..PATTERNS { out[v * PATTERNS + k] = (out[a * PATTERNS + k] ^ flip_a) & (out[b * PATTERNS + k] ^ flip_b) }
+    }
+    out
+}
+
+/// A name for the function of each variable, the same for its inverse. `.None` if it never changed.
+///
+/// Unrelated signals that hardly ever change can look alike, so for those the inputs that they depend on
+/// have to be the same too.
+priv fn signatures(inputs: Vec<u64>, left: Vec<u64>, right: Vec<u64>) -> Vec<Option<(u64, u64)>> {
+    let values = simulate(inputs, left, right)
+    let out: Vec<Option<(u64, u64)>> = Vec.filled(left.len(), .None)
+    // A sum of one random number for each input would count shared inputs twice, so sets are kept as bits.
+    let words = inputs.len() / 64 + 1
+    let support = Vec.filled(left.len() * words, 0u64)
+    let is_input = Vec.filled(left.len(), false)
+    for k in 0..inputs.len() {
+        support[inputs[k] * words + k / 64] = 1u64 << (k % 64)
+        is_input[inputs[k]] = true
+    }
+    for v in 1..left.len() {
+        if is_input[v] { continue }
+        for k in 0..words { support[v * words + k] = support[(left[v] >> 1) * words + k] | support[(right[v] >> 1) * words + k] }
+        let flip = if values[v * PATTERNS] & 1 == 1 { std.u64.MAX } else { 0u64 }
+        let (a, b, ones) = (0x243f6a8885a308d3u64, 0x13198a2e03707344u64, 0u64)
+        for k in 0..PATTERNS {
+            let x = values[v * PATTERNS + k] ^ flip
+            ones += std.u64.popcount(x)
+            a = mix(a ^ x)
+            b = mix(b ^ x)
+        }
+        let rare = std.num.min(ones, PATTERNS * 64 - ones)
+        if rare == 0 { continue }
+        if rare < 8 { for k in 0..words { b = mix(b ^ support[v * words + k]) } }
+        out[v] = .Some((a, b))
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn mix(x: u64) -> u64 {
+    let y = (x ^ (x >> 32)) * 0xd6e8feb86659fd93u64
+    let z = (y ^ (y >> 32)) * 0xd6e8feb86659fd93u64
+    z ^ (z >> 32)
+}
+
+/// Adds what isn't there yet, up to a limit.
+priv fn add_origins(mut to: Vec<u64>, more: Vec<u64>) {
+    for o in more { if to.len() < MOST_ORIGINS && !to.contains(o) { to.push(o) } }
+}
+
+/// How many ANDs of the mapped graph got their origin in which way.
+@derive(Copy)
+pub struct Recovery {
+    pub matched: u64
+    pub inherited: u64
+}
+
+/// Replaces the origins from ABC. A variable that computes the same function as some gate in `g` gets that
+/// gate's origins. Any other only exists to compute the matched ones it feeds, so it gets theirs. `owners`
+/// has the word-level node behind each output, for the few that nothing else explains.
+pub fn Mapped.recover(mut m: Mapped, g: Aig, owners: Vec<u64>) -> Recovery {
+    let before = signatures(g.inputs, g.left, g.right)
+    let known: Map<(u64, u64), Vec<u64>> = Map.new()
+    for v in 1..g.len() {
+        if !g.is_and(v) { continue }
+        let .Some(key) = before[v] else { continue }
+        let origins = known.get_cloned(key) ?? []
+        add_origins(mut origins, g.origins(v))
+        known.insert(key, origins)
+    }
+    let inputs = [v for v in 1..m.inputs + 1]
+    let after = signatures(inputs, m.left, m.right)
+    for k in 0..m.inputs { m.origins[k + 1] = [g.from[g.inputs[k]]] }
+    let start: Vec<Vec<u64>> = [[] for _ in 0..m.left.len()]
+    for k in 0..m.outputs.len() { add_origins(mut start[m.outputs[k] >> 1], [owners[k]]) }
+    // ABC can keep a second way to build a signal, which nothing in the graph refers to. A first pass
+    // finds the origins of the signal it stands for.
+    let (first, _) = m.inherit(after, known, start)
+    let stand_ins = known.clone()
+    for v in 1..m.left.len() {
+        if after[v] is .Some(key) && !first[v].is_empty() && !stand_ins.contains(key) { stand_ins.insert(key, first[v].clone()) }
+    }
+    for v in m.inputs + 1..m.left.len() {
+        if first[v].is_empty() && after[v] is .Some(key) { start[v] = stand_ins.get_cloned(key) ?? [] }
+    }
+    let (origins, counts) = m.inherit(after, known, start)
+    for v in m.inputs + 1..m.left.len() { m.origins[v] = origins[v].clone() }
+    counts
+}
+
+/// The origins of each AND: those of its function if that's known, or else those of whatever it feeds.
+/// `start` has origins that aren't found by following the graph.
+priv fn Mapped.inherit(m: Mapped, functions: Vec<Option<(u64, u64)>>, known: Map<(u64, u64), Vec<u64>>, start: Vec<Vec<u64>>) -> (Vec<Vec<u64>>, Recovery) {
+    let counts = Recovery { matched: 0, inherited: 0 }
+    let wanted = start.clone()
+    let out: Vec<Vec<u64>> = [[] for _ in 0..m.left.len()]
+    let v = m.left.len()
+    while v > m.inputs + 1 {
+        v -= 1
+        let found: Vec<u64> = if functions[v] is .Some(key) { known.get_cloned(key) ?? [] } else { [] }
+        if found.is_empty() {
+            counts.inherited += 1
+            // ABC's own claim is worth having where the two agree.
+            let agreed = [o for o in m.origins[v] if wanted[v].contains(o)]
+            found = if agreed.is_empty() { wanted[v].clone() } else { agreed }
+        } else {
+            counts.matched += 1
+        }
+        add_origins(mut wanted[m.left[v] >> 1], found)
+        add_origins(mut wanted[m.right[v] >> 1], found)
+        out[v] = found
+    }
+    (out, counts)
+}

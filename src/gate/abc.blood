@@ -1,0 +1,141 @@
+/// Hands logic to ABC as a separate process, and reads back what it mapped.
+namespace synth.gate
+
+/// The gates offered to ABC. There's one for each function, and sizing chooses the strength later.
+pub struct Gates {
+    pub text: str
+    pub families: Vec<Family>
+    /// The family of each gate, by the name that ABC sees.
+    pub by_name: Map<str, u64>
+    pub inverter: u64
+    pub buffer: u64
+    /// The delay of an inverter that drives four like it.
+    pub fo4: synth.tech.Timing
+}
+
+/// The gates that ABC uses for constants.
+pub const ZERO_GATE: str = "zero"
+pub const ONE_GATE: str = "one"
+
+/// Load over input capacitance, for the delays that ABC sees. Gates end up near this after sizing.
+const EFFORT: f64 = 4.0
+
+/// Whether a pin of a gate rises, falls or does either when the output rises.
+priv fn phase(t: synth.tech.Table, input: u64) -> str {
+    let (rises, falls) = (false, false)
+    for row in 0..1u64 << t.inputs {
+        if (row >> input) & 1 == 1 { continue }
+        let (before, after) = (t.bit(row), t.bit(row | (1u64 << input)))
+        if !before && after { rises = true }
+        if before && !after { falls = true }
+    }
+    if rises && falls { "UNKNOWN" } else if rises { "NONINV" } else { "INV" }
+}
+
+/// The function as a sum of its true rows, in the syntax of genlib.
+priv fn formula(t: synth.tech.Table) -> str {
+    let rows: Vec<str> = []
+    for row in 0..1u64 << t.inputs {
+        if !t.bit(row) { continue }
+        let parts = [if (row >> k) & 1 == 1 { "p$k" } else { "!p$k" } for k in 0..t.inputs]
+        rows.push(std.text.join(parts, "*"))
+    }
+    std.text.join(rows, "+")
+}
+
+/// The worst delay through a pin when the cell drives `EFFORT` times its own input.
+priv fn pin_delay(m: synth.tech.Model, x: synth.tech.Match, input: u64, slew: f64) -> f64 {
+    let c = m.library.cells[x.cell]
+    let total: f64 = 0.0
+    for p in x.pins { total += c.pins[p].capacitance }
+    let load = total / x.pins.len().to_f64() * EFFORT
+    let worst: f64 = 0.0
+    for effect in [synth.tech.Edge.Rise, synth.tech.Edge.Fall] {
+        for cause in [synth.tech.Edge.Rise, synth.tech.Edge.Fall] {
+            if m.delay(x.cell, x.pins[input], cause, x.output, effect, slew, load) is .Some(t) { worst = std.num.max(worst, t.delay) }
+        }
+    }
+    worst
+}
+
+/// Lists every function in the library that ABC can use.
+pub fn Gates.new(m: synth.tech.Model) -> Gates fails { MapError } {
+    let (.Some(base), .Some(smallest)) = (m.fo4(), m.inverter()) else { fail MapError { node: .None, message: "the library has no inverter" } }
+    // ABC treats areas that differ by less than 0.01 as equal, so they're relative to an inverter.
+    let unit = m.library.cells[smallest.cell].area
+    let text = "GATE $ZERO_GATE 0 Y=CONST0;\nGATE $ONE_GATE 0 Y=CONST1;\n"
+    let families: Vec<Family> = []
+    let by_name: Map<str, u64> = Map.new()
+    let (inverter, buffer): (Option<u64>, Option<u64>) = (.None, .None)
+    let seen: Set<synth.tech.Table> = Set.new()
+    for i in 0..m.library.cells.len() {
+        let c = m.library.cells[i]
+        let .Logic(outputs) = c.role else { continue }
+        if c.dont_use || outputs.len() != 1 { continue }
+        let o = outputs[0]
+        let n = o.table.inputs
+        if n == 0 || n > synth.tech.MAX_MATCH_INPUTS || seen.contains(o.table) { continue }
+        // The same function with its inputs in another order is the same gate.
+        for order in synth.tech.orders(n) { seen.insert(o.table.select(order)) }
+        let .Some(found) = m.matches(o.table) else { continue }
+        let choices = [x.clone() for x in found if is_plain(m, x)]
+        if choices.is_empty() { continue }
+        let name = "g${families.len()}"
+        text = "${text}GATE $name ${m.library.cells[choices[0].cell].area / unit} Y=${formula(o.table)};\n"
+        for k in 0..n {
+            let delay = pin_delay(m, choices[0], k, base.slew)
+            text = "${text}  PIN p$k ${phase(o.table, k)} 1 999 $delay 0 $delay 0\n"
+        }
+        by_name.insert(name, families.len())
+        if n == 1 {
+            if o.table.bit(0) { inverter = .Some(families.len()) } else { buffer = .Some(families.len()) }
+        }
+        let ties: Vec<Vec<(u64, bool)>> = [[] for _ in 0..choices.len()]
+        families.push(Family { part: .Gate, choices, ties })
+    }
+    Gates {
+        text: move text
+        families: move families
+        by_name: move by_name
+        inverter: inverter ?? (fail MapError { node: .None, message: "the library has no inverter that may be used" })
+        buffer: buffer ?? (fail MapError { node: .None, message: "the library has no buffer that may be used" })
+        fo4: base
+    }
+}
+
+/// Whether the cell has only this output.
+priv fn is_plain(m: synth.tech.Model, x: synth.tech.Match) -> bool {
+    let c = m.library.cells[x.cell]
+    if c.role is .Logic(outputs) { outputs.len() == 1 && !c.dont_use } else { false }
+}
+
+/// Where to find ABC and what to ask of it.
+pub struct Abc {
+    pub program: str
+    /// A directory for the files that go back and forth. They stay there.
+    pub work: str
+    /// Commands to run between reading and writing. The last one has to map.
+    pub recipe: str
+}
+
+/// Maps the logic of a module with ABC.
+pub fn Abc.map(abc: Abc, low: Lowered, gates: Gates, names: Vec<str>) -> Mapped needs { std.sys.Fs, std.sys.Process } fails { FormatError, std.sys.IoError } {
+    let library = "${abc.work}/gates.genlib"
+    let before = "${abc.work}/logic.xaig"
+    let after = "${abc.work}/mapped.xaig"
+    std.sys.Fs.write(library, std.bytes.of_str(gates.text))?
+    std.sys.Fs.write(before, write_xaiger(low.graph, low.outputs, names).into_vec())?
+    if std.sys.Fs.exists(after)? { std.sys.Fs.remove(after)? }
+    let command = std.sys.command(abc.program)
+    std.sys.arg(mut command, "-q")
+    std.sys.arg(mut command, "read_genlib $library; &read $before; ${abc.recipe}; &write $after")
+    let done = std.sys.Process.run_status(command)?
+    if !std.sys.Fs.exists(after)? {
+        fail FormatError { message: "ABC failed: ${done.stdout.trim()} ${done.stderr.trim()}" }
+    }
+    let out = read_xaiger(std.sys.Fs.read(after)?)?
+    if out.inputs != low.graph.inputs.len() || out.outputs.len() != low.outputs.len() {
+        fail FormatError { message: "ABC changed the inputs or outputs" }
+    }
+    out
+}

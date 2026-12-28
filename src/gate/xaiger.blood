@@ -1,0 +1,189 @@
+/// Reads and writes AIGER with the extensions that carry origins and a cell mapping.
+namespace synth.gate
+
+/// A mapped graph, as ABC writes it.
+pub struct Mapped {
+    /// How many inputs there are. Variable 0 is false, and the inputs come next.
+    pub inputs: u64
+    pub outputs: Vec<u64>
+    /// The operands of each AND, by variable.
+    pub left: Vec<u64>
+    pub right: Vec<u64>
+    /// The origins of each variable.
+    pub origins: Vec<Vec<u64>>
+    /// The name of each gate that `instances` refers to.
+    pub gates: Vec<str>
+    pub instances: Vec<MappedGate>
+}
+
+pub struct MappedGate {
+    pub gate: u64
+    /// The literal that it drives.
+    pub root: u64
+    pub inputs: Vec<u64>
+}
+
+/// Something wrong with a file from ABC.
+pub struct FormatError { pub message: str }
+
+const HAS_SEVERAL_ORIGINS: u32 = 0xffff_fffe
+
+priv fn push_number(mut out: std.bytes.Bytes, x: u64) {
+    let left = x
+    while left >= 128 {
+        out.push_byte(((left & 127) | 128).to_u8())
+        left = left >> 7
+    }
+    out.push_byte(left.to_u8())
+}
+
+priv fn renamed_literal(renamed: Vec<u64>, lit: u64) -> u64 { renamed[lit >> 1] * 2 + (lit & 1) }
+
+/// Writes the graph as binary AIGER. Every AND lists the word-level nodes it came from.
+///
+/// Gates that no output depends on are left out. `names` has a name for each input, for other tools to go by.
+pub fn write_xaiger(g: Aig, outputs: Vec<u64>, names: Vec<str>) -> std.bytes.Bytes {
+    let is_used = g.reached(outputs)
+    let renamed = Vec.filled(g.len(), 0u64)
+    let next: u64 = 1
+    for v in g.inputs {
+        renamed[v] = next
+        next += 1
+    }
+    let ands: Vec<u64> = [v for v in 0..g.len() if is_used[v] && g.is_and(v)]
+    for v in ands {
+        renamed[v] = next
+        next += 1
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("aig ${next - 1} ${g.inputs.len()} 0 ${outputs.len()} ${ands.len()}\n")
+    for o in outputs { out.push_str("${renamed_literal(renamed, o)}\n") }
+    for v in ands {
+        let (a, b) = (renamed_literal(renamed, g.left[v]), renamed_literal(renamed, g.right[v]))
+        let (low, high) = (std.num.min(a, b), std.num.max(a, b))
+        push_number(mut out, renamed[v] * 2 - high)
+        push_number(mut out, high - low)
+    }
+    for k in 0..names.len() { out.push_str("i$k ${names[k]}\n") }
+    out.push_str("cy")
+    // Variable 0 comes from nowhere.
+    let words: Vec<u64> = [0]
+    for v in 1..g.len() {
+        if g.is_and(v) && !is_used[v] { continue }
+        let from = g.origins(v)
+        words.push(from.len())
+        for f in from { words.push(f * 2) }
+    }
+    out.push_u32_be(((words.len() + 1) * 4).to_u32())
+    // ABC copies this part from memory, so it has the byte order of the machine.
+    out.push_u32_le(HAS_SEVERAL_ORIGINS)
+    for w in words { out.push_u32_le(w.to_u32()) }
+    out
+}
+
+priv struct Reader {
+    data: Vec<u8>
+    at: u64
+}
+
+priv fn Reader.byte(mut r: Reader) -> u64 fails { FormatError } {
+    if r.at >= r.data.len() { fail FormatError { message: "the file from ABC ends too early" } }
+    r.at += 1
+    r.data[r.at - 1].to_u64()
+}
+
+priv fn Reader.big(mut r: Reader) -> u64 fails { FormatError } {
+    let x: u64 = 0
+    for _ in 0..4 { x = (x << 8) | r.byte()? }
+    x
+}
+
+priv fn Reader.little(mut r: Reader) -> u64 fails { FormatError } {
+    let x: u64 = 0
+    for k in 0..4u64 { x = x | (r.byte()? << (8 * k)) }
+    x
+}
+
+priv fn Reader.number(mut r: Reader) -> u64 fails { FormatError } {
+    let x: u64 = 0
+    loop (shift: u64 = 0) {
+        let b = r.byte()?
+        x = x | ((b & 127) << shift)
+        if b < 128 || shift > 50 { break x }
+        continue(shift + 7)
+    }
+}
+
+/// Reads up to a byte and drops it.
+priv fn Reader.until(mut r: Reader, end: u64) -> str fails { FormatError } {
+    let out = std.bytes.Bytes.new()
+    loop {
+        let b = r.byte()?
+        if b == end { break }
+        out.push_byte(b.to_u8())
+    }
+    out.into_str_lossy()
+}
+
+priv fn number_in(text: str) -> u64 fails { FormatError } {
+    std.num.parse_u64(text) catch { _ => fail FormatError { message: "expected a number in the file from ABC, and got '$text'" } }
+}
+
+/// Reads a mapped graph.
+pub fn read_xaiger(move data: Vec<u8>) -> Mapped fails { FormatError } {
+    let r = Reader { data: move data, at: 0 }
+    let head = r.until(10)?.split(" ")
+    if head.len() < 6 || head[0] != "aig" { fail FormatError { message: "ABC didn't write a binary AIGER file" } }
+    let inputs = number_in(head[2])?
+    let (latches, output_count, ands) = (number_in(head[3])?, number_in(head[4])?, number_in(head[5])?)
+    if latches != 0 { fail FormatError { message: "ABC added registers" } }
+    let out = Mapped { inputs, outputs: [], left: Vec.filled(1 + inputs, 0u64), right: Vec.filled(1 + inputs, 0u64), origins: [], gates: [], instances: [] }
+    for _ in 0..output_count { out.outputs.push(number_in(r.until(10)?)?) }
+    for k in 0..ands {
+        let high = (1 + inputs + k) * 2 - r.number()?
+        out.right.push(high)
+        out.left.push(high - r.number()?)
+    }
+    out.origins = [[] for _ in 0..out.left.len()]
+    if r.at < r.data.len() && r.byte()? != 99 { fail FormatError { message: "the file from ABC has no extensions" } }
+    while r.at < r.data.len() {
+        let kind = r.byte()?
+        // A newline starts the comment.
+        if kind == 10 { break }
+        let end = r.big()? + r.at
+        if end > r.data.len() { fail FormatError { message: "an extension in the file from ABC is cut short" } }
+        if kind == 121 { r.read_origins(mut out)? }
+        if kind == 77 { r.read_mapping(mut out)? }
+        if (kind == 121 || kind == 77) && r.at != end { fail FormatError { message: "an extension in the file from ABC has the wrong size" } }
+        r.at = end
+    }
+    out
+}
+
+priv fn Reader.read_origins(mut r: Reader, mut out: Mapped) fails { FormatError } {
+    if r.little()? != HAS_SEVERAL_ORIGINS.to_u64() { fail FormatError { message: "this version of ABC doesn't keep several origins" } }
+    for v in 0..out.left.len() {
+        for _ in 0..r.little()? { out.origins[v].push(r.little()? / 2) }
+    }
+}
+
+priv fn Reader.read_mapping(mut r: Reader, mut out: Mapped) fails { FormatError } {
+    let gates = r.big()?
+    let instances = r.big()?
+    let pins: Vec<u64> = []
+    for _ in 0..gates {
+        out.gates.push(r.until(0)?)
+        r.until(0)?
+        let n = r.big()?
+        for _ in 0..n { r.until(0)? }
+        pins.push(n)
+    }
+    for _ in 0..instances {
+        let gate = r.big()?
+        let root = r.big()?
+        if gate >= gates { fail FormatError { message: "ABC used a gate that it didn't list" } }
+        let inputs: Vec<u64> = []
+        for _ in 0..pins[gate] { inputs.push(r.big()?) }
+        out.instances.push(MappedGate { gate, root, inputs })
+    }
+}

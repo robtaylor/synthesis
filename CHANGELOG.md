@@ -14,3 +14,4 @@ for how a release is cut.
 - `synth check` and `synth format`, which validate and normalize IR files.
 - `synth-import`, which turns SystemVerilog into IR.
 - A technology model that reads Liberty files, with `synth cells` and `synth delays` to query it.
+- `synth map`, which turns IR into a buffered and sized Verilog netlist whose cells name their RTL lines.

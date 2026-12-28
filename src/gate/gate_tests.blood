@@ -1,0 +1,186 @@
+namespace synth.gate
+
+/// The value of each variable for one assignment of the inputs.
+priv fn Aig.evaluate(g: Aig, inputs: Vec<bool>) -> Vec<bool> {
+    let out = Vec.filled(g.len(), false)
+    for i in 0..inputs.len() { out[g.inputs[i]] = inputs[i] }
+    for v in 0..g.len() {
+        if g.is_and(v) { out[v] = value(out, g.left[v]) && value(out, g.right[v]) }
+    }
+    out
+}
+
+priv fn value(values: Vec<bool>, lit: u64) -> bool { values[lit >> 1] != (lit & 1 == 1) }
+
+priv fn number_of(values: Vec<bool>, bits: Vec<u64>) -> u64 {
+    let out: u64 = 0
+    for i in 0..bits.len() { if value(values, bits[i]) { out = out | (1u64 << i) } }
+    out
+}
+
+/// Reads the low bits of a number as signed or unsigned, modulo 2^64.
+@overflow(wrap)
+priv fn extend(x: u64, width: u64, signed: bool) -> u64 {
+    if signed && (x >> (width - 1)) & 1 == 1 { x - (1u64 << width) } else { x }
+}
+
+test "prefix adders trade steps for depth" {
+    let flat = Vec.filled(32, 0u64)
+    let fast = prefix_steps(flat, 0)
+    let small = prefix_steps(flat, 100)
+    assert small.len() == 31
+    assert fast.len() > 31 && fast.len() <= 90
+    let last: u64 = 1000
+    for slack in 0..6u64 {
+        let n = prefix_steps(flat, slack).len()
+        assert n <= last
+        last = n
+    }
+}
+
+@overflow(wrap)
+priv fn check_sum(mut t: std.rand.Rng, style: Style) -> bool {
+    let g = Aig.new()
+    let width = 1 + t.below(14)
+    let sizes = [1 + t.below(7) for _ in 0..4]
+    let signs = [t.below(2) == 1 for _ in 0..4]
+    let words = [Number { bits: [g.input() for _ in 0..sizes[i]], signed: signs[i] } for i in 0..4]
+    let factor = t.below(200).to_i64() - 100
+    let is_minus = [t.below(2) == 1 for _ in 0..3]
+    let h = Heap.new(width)
+    h.add(words[0], 1, is_minus[0])
+    h.add_scaled(words[1], std.bigint.BigInt.from_i64(factor), is_minus[1])
+    h.add_product(mut g, words[2], words[3], is_minus[2], style)
+    let out = h.total(mut g, style)
+    for _ in 0..40 {
+        let inputs = [t.below(2) == 1 for _ in 0..g.inputs.len()]
+        let values = g.evaluate(inputs)
+        let n = [extend(number_of(values, words[i].bits), sizes[i], signs[i]) for i in 0..4]
+        let terms = [n[0] * 2, n[1] * factor.to_u64(), n[2] * n[3]]
+        let wanted: u64 = 0
+        for i in 0..3 { wanted = if is_minus[i] { wanted - terms[i] } else { wanted + terms[i] } }
+        if number_of(values, out) != wanted & ((1u64 << width) - 1) { return false }
+    }
+    true
+}
+
+test "sums of products are right for every style" {
+    let t = std.rand.seeded(3)
+    for _ in 0..150 {
+        for booth in [false, true] {
+            for slack in [0u64, 1, 3, 100] { assert check_sum(mut t, Style { booth, slack }) }
+        }
+    }
+}
+
+/// A graph with random logic, where each gate has an origin of its own.
+priv fn random_graph(mut t: std.rand.Rng, inputs: u64, gates: u64) -> Aig {
+    let g = Aig.new()
+    let lits = [g.input() for _ in 0..inputs]
+    for k in 0..gates {
+        g.current = 100 + k
+        let (a, b) = (lits[t.below(lits.len())], lits[t.below(lits.len())])
+        lits.push(if t.below(2) == 0 { g.xor(a, b) } else { g.and(a, not(b)) })
+    }
+    g
+}
+
+test "a graph survives being written and read" {
+    let t = std.rand.seeded(5)
+    for _ in 0..20 {
+        let g = random_graph(mut t, 6, 40)
+        let outputs = [t.below(g.len() * 2) for _ in 0..5]
+        outputs.push(TRUE)
+        let m = read_xaiger(write_xaiger(g, outputs, []).into_vec())?
+        assert m.inputs == 6 && m.outputs.len() == 6 && m.outputs[5] == TRUE
+        let before = simulate(g.inputs, g.left, g.right)
+        let after = simulate([v for v in 1..7u64], m.left, m.right)
+        for k in 0..outputs.len() {
+            let (a, b) = (outputs[k], m.outputs[k])
+            assert a & 1 == b & 1
+            for w in 0..PATTERNS { assert before[(a >> 1) * PATTERNS + w] == after[(b >> 1) * PATTERNS + w] }
+            if g.is_and(a >> 1) { assert m.origins[b >> 1] == g.origins(a >> 1) }
+        }
+    }
+}
+
+test "a file that's cut short is refused" {
+    let t = std.rand.seeded(6)
+    let g = random_graph(mut t, 4, 20)
+    let whole = write_xaiger(g, [g.len() * 2 - 2], []).into_vec()
+    for size in [0u64, 5, whole.len() / 2, whole.len() - 1] {
+        let cut = whole.clone()
+        cut.truncate(size)
+        let refused = try { read_xaiger(cut)?.inputs == 99 } catch { FormatError { .. } => true }
+        assert refused
+    }
+}
+
+test "restructured logic gets the origins of the same function, and new logic those of what it feeds" {
+    let g = Aig.new()
+    let (a, b, c, d) = (g.input(), g.input(), g.input(), g.input())
+    g.current = 10
+    let first = g.and(g.and(a, b), c)
+    g.current = 11
+    let second = g.or(first, d)
+    // The same functions, but with the first AND taken as a & (b & c). Variables 1 to 4 are the inputs.
+    let m = Mapped {
+        inputs: 4
+        outputs: [15]
+        left: [0, 0, 0, 0, 0, 4, 2, 13]
+        right: [0, 0, 0, 0, 0, 6, 10, 9]
+        origins: [[] for _ in 0..8]
+        gates: []
+        instances: []
+    }
+    assert second & 1 == 1
+    let counts = m.recover(g, [12])
+    assert m.origins[7] == [11]
+    assert m.origins[6] == [10]
+    assert m.origins[5] == [10]
+    assert counts.matched == 2 && counts.inherited == 1
+}
+
+/// Two registers behind two clock gates in a row.
+const GATED: str = r#"ir 0
+file 0 "a.sv"
+src 0 = 0:1.1-1.9
+module "both" {
+%0 = input "clk" clock !0
+%1 = input "en" u1 !0
+%2 = input "d" u4 !0
+%3 = gate %0, %1 !0
+%4 = gate %3, %1 !0
+%5 = reg "a" u4 clock FIRST %4 next %2 init any !0
+%6 = reg "b" u4 clock SECOND %3 next %2 init any !0
+output "x" %5 !0
+output "y" %6 !0
+}
+"#
+
+const FLOPS: str = r#"library (tiny) {
+  time_unit : "1ns"; capacitive_load_unit (1, pf); leakage_power_unit : "1nW";
+  cell (f) { area : 1; ff (IQ, IQN) { next_state : "D"; clocked_on : "C"; }
+    pin (D) { direction : input; } pin (C) { direction : input; } pin (Q) { direction : output; function : "IQ"; } }
+}"#
+
+/// Whether each clock gate is for falling edges, or the message if it's refused.
+priv fn gate_edges(first: str, second: str) -> str fails { synth.ir.SyntaxError, synth.tech.LibertyError, synth.ir.Loop } {
+    let d = synth.ir.read(GATED.replace("FIRST", first).replace("SECOND", second))?
+    assert !synth.ir.has_errors(synth.ir.check(mut d))
+    let library = synth.tech.Library.new()
+    library.add(FLOPS)?
+    try {
+        let low = lower(d.modules[0], synth.tech.Model.new(move library), Style { booth: false, slack: 0 }, Idle.new())?
+        std.text.join(["${g.is_negedge}" for g in low.gates], " ")
+    } catch {
+        MapError { message, .. } => message.clone()
+        synth.ir.Loop { nodes } => fail synth.ir.Loop { nodes }
+    }
+}
+
+test "a clock gate suits the edge of the registers behind it, through other gates too" {
+    assert gate_edges("posedge", "posedge")? == "false false"
+    assert gate_edges("negedge", "negedge")? == "true true"
+    assert gate_edges("negedge", "posedge")?.contains("both edges")
+}

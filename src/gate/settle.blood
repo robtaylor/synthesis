@@ -1,0 +1,136 @@
+/// Finds register bits that the design doesn't need.
+namespace synth.gate
+
+/// What's known about a signal when some registers are assumed to be constant.
+@derive(Copy, Eq)
+priv enum Known { Zero, One, Varies }
+
+priv fn known_literal(values: Vec<Known>, lit: u64) -> Known {
+    match values[lit >> 1] {
+        .Varies => .Varies
+        v => if (v is .One) == (lit & 1 == 0) { .One } else { .Zero }
+    }
+}
+
+/// Why a register bit isn't needed.
+@derive(Copy, Eq)
+pub enum Reason {
+    /// It never leaves its reset value, which is this. That counts on the reset being used before the register is.
+    Stuck(bool)
+    /// Nothing reads it, apart from other bits like it.
+    Unread
+}
+
+/// Register bits to leave out, by node and bit.
+pub struct Idle { pub bits: Map<(u64, u64), Reason> }
+
+pub fn Idle.new() -> Idle { Idle { bits: Map.new() } }
+
+/// The constant to use instead of a register bit, if it's left out.
+pub fn Idle.value(idle: Idle, node: u64, bit: u64) -> Option<bool> {
+    match idle.bits.lookup((node, bit)) {
+        .Some(.Stuck(v)) => .Some(v)
+        .Some(.Unread) => .Some(false)
+        .None => .None
+    }
+}
+
+/// Finds the register bits that do nothing. Leaving some out can show that others aren't needed either.
+pub fn find_idle(m: synth.ir.Module, model: synth.tech.Model) -> Idle fails { MapError, synth.ir.Loop } {
+    let idle = Idle.new()
+    loop {
+        let before = idle.bits.len()
+        lower(m, model, Style { booth: false, slack: 0 }, idle)?.add_idle(m, mut idle)
+        if idle.bits.len() == before { break idle }
+    }
+}
+
+/// Adds the register bits of a graph that do nothing. Synchronizers are left alone.
+priv fn Lowered.add_idle(l: Lowered, m: synth.ir.Module, mut out: Idle) {
+    let input_of = Vec.filled(l.registers.len(), 0u64)
+    for k in 0..l.inputs.len() { if l.inputs[k] is .Register { index } { input_of[index] = l.graph.inputs[k] } }
+    // Assume every bit with a reset is stuck, and drop the ones that aren't until nothing changes.
+    let held: Vec<Option<bool>> = []
+    for r in l.registers {
+        let .Reg(reg) = m.nodes[r.node].op else { continue }
+        held.push(if reg.reset is .Some(x) && !reg.is_sync { .Some(bit_of(x.value, r.bit)) } else { .None })
+    }
+    loop {
+        let values = Vec.filled(l.graph.len(), Known.Varies)
+        values[0] = .Zero
+        for k in 0..l.registers.len() {
+            // The graph has the output pin, which can be the inverse of the register.
+            if held[k] is .Some(v) { values[input_of[k]] = if v != l.kinds[l.registers[k].kind].is_inverted { .One } else { .Zero } }
+        }
+        for v in 1..l.graph.len() {
+            if !l.graph.is_and(v) { continue }
+            let (a, b) = (known_literal(values, l.graph.left[v]), known_literal(values, l.graph.right[v]))
+            values[v] = if a is .Zero || b is .Zero { .Zero } else if a is .One && b is .One { .One } else { .Varies }
+        }
+        let changed = false
+        for k in 0..l.registers.len() {
+            let .Some(v) = held[k] else { continue }
+            let r = l.registers[k]
+            let wanted: Known = if v != l.kinds[r.kind].is_data_inverted { .One } else { .Zero }
+            if known_literal(values, l.outputs[r.data]) == wanted { continue }
+            held[k] = .None
+            changed = true
+        }
+        if !changed { break }
+    }
+    for k in 0..l.registers.len() { if held[k] is .Some(v) { out.bits.insert((l.registers[k].node, l.registers[k].bit), .Stuck(v)) } }
+
+    // Everything that a port, a clock or a register in use looks at is in use.
+    let is_used = Vec.filled(l.graph.len(), false)
+    let is_live = Vec.filled(l.registers.len(), false)
+    let waiting: Vec<u64> = []
+    for g in l.gates { waiting.push(l.outputs[g.enable] >> 1) }
+    for o in l.made_clocks.values() { waiting.push(l.outputs[o] >> 1) }
+    for p in l.ports { if !p.is_clock { for b in 0..p.width { waiting.push(l.outputs[p.start + b] >> 1) } } }
+    let register_at: Map<u64, u64> = Map.new()
+    for k in 0..l.registers.len() {
+        register_at.insert(input_of[k], k)
+        if m.nodes[l.registers[k].node].op is .Reg(reg) && reg.is_sync { waiting.push(input_of[k]) }
+    }
+    let at: u64 = 0
+    while at < waiting.len() {
+        let v = waiting[at]
+        at += 1
+        if is_used[v] { continue }
+        is_used[v] = true
+        if l.graph.is_and(v) {
+            waiting.push(l.graph.left[v] >> 1)
+            waiting.push(l.graph.right[v] >> 1)
+        } else if register_at.lookup(v) is .Some(k) {
+            is_live[k] = true
+            waiting.push(l.outputs[l.registers[k].data] >> 1)
+            if l.registers[k].reset is .Some(r) { waiting.push(l.outputs[r] >> 1) }
+        }
+    }
+    for k in 0..l.registers.len() {
+        let key = (l.registers[k].node, l.registers[k].bit)
+        if !is_live[k] && !out.bits.contains(key) { out.bits.insert(key, .Unread) }
+    }
+}
+
+/// Joins the bits of each register into ranges, for a message.
+pub fn Idle.report(idle: Idle, d: synth.ir.Design, m: synth.ir.Module) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..m.nodes.len() {
+        let .Reg(reg) = m.nodes[i].op else { continue }
+        let width = m.nodes[i].ty.width()
+        let k: u64 = 0
+        while k < width {
+            let start = k
+            let is_stuck = idle.bits.lookup((i, k)) is .Some(.Stuck(_))
+            while k < width && idle.bits.lookup((i, k)) is .Some(why) && (why is .Stuck(_)) == is_stuck { k += 1 }
+            if k == start {
+                k += 1
+                continue
+            }
+            let range = if k - start == width { "" } else if k - start == 1 { "[$start]" } else { "[${k - 1}:$start]" }
+            out.push("${d.place_of(m, i)}: note: ${reg.name}$range ${if is_stuck { "never leaves its reset value" } else { "is never read" }}")
+        }
+    }
+    out
+}

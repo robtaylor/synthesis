@@ -1,0 +1,642 @@
+/// Turns the word-level IR into an and-inverter graph between registers and ports.
+namespace synth.gate
+
+/// Something the prototype can't map yet, or that the library has no cell for.
+pub struct MapError {
+    /// The word-level node, if one is to blame.
+    pub node: Option<u64>
+    pub message: str
+}
+
+/// What drives an input of the graph.
+@derive(Copy)
+pub enum InputUse {
+    /// A bit of an input port, by node.
+    Port { node: u64, bit: u64 }
+    /// The output pin of a register bit, by index into `Lowered.registers`.
+    Register { index: u64 }
+    /// A clock read as data, by node.
+    Clock { node: u64 }
+}
+
+@derive(Copy)
+pub struct RegisterBit {
+    pub node: u64
+    pub bit: u64
+    /// Index into `Lowered.kinds`.
+    pub kind: u64
+    /// The clock's node.
+    pub clock: u64
+    /// Index into `Lowered.outputs`.
+    pub data: u64
+    /// The asynchronous reset, by index into `Lowered.outputs`, at the level that the flop needs.
+    pub reset: Option<u64>
+}
+
+/// An integrated clock gate.
+@derive(Copy)
+pub struct Gated {
+    pub node: u64
+    pub clock: u64
+    pub enable: u64
+    /// Whether it clocks falling-edge registers, so it has to rest high.
+    pub is_negedge: bool
+}
+
+pub struct PortOut {
+    pub name: str
+    /// Where its bits start in `Lowered.outputs`.
+    pub start: u64
+    pub width: u64
+    pub node: u64
+    pub is_clock: bool
+}
+
+pub struct Lowered {
+    pub graph: Aig
+    /// For each input of the graph.
+    pub inputs: Vec<InputUse>
+    pub outputs: Vec<u64>
+    /// The node behind each output.
+    pub owners: Vec<u64>
+    pub registers: Vec<RegisterBit>
+    pub kinds: Vec<FlopKind>
+    pub gates: Vec<Gated>
+    /// Data used as a clock: node, then index into `outputs`.
+    pub made_clocks: Map<u64, u64>
+    pub ports: Vec<PortOut>
+}
+
+/// One arm of a select: a condition and the bits it chooses.
+priv struct Arm {
+    when: u64
+    value: Vec<u64>
+}
+
+priv struct Lowerer {
+    module: synth.ir.Module
+    style: Style
+    idle: Idle
+    out: Lowered
+    values: Vec<Vec<u64>>
+    uses: Vec<u64>
+    /// Nodes that a sum or a select takes in whole. They have no value of their own.
+    absorbed: Vec<bool>
+    /// How many low bits of each node anything looks at. For a merged sum, it's the width of the whole sum.
+    needed: Vec<u64>
+    /// Where each control literal is in `outputs`.
+    exported: Map<u64, u64>
+}
+
+priv fn is_signed(t: synth.ir.Type) -> bool { if t is .Data { signed, .. } { signed } else { false } }
+
+priv fn Lowerer.signed(l: Lowerer, i: u64) -> bool { is_signed(l.module.nodes[i].ty) }
+
+priv fn Lowerer.width(l: Lowerer, i: u64) -> u64 { l.module.nodes[i].ty.width() }
+
+/// The value of node `i`, continued to `width` bits.
+priv fn Lowerer.bits(l: Lowerer, i: u64, width: u64) -> Vec<u64> {
+    let x = l.number(i)
+    [x.bit(k) for k in 0..width]
+}
+
+/// Bit `k` of a number.
+pub fn bit_of(n: std.bigint.BigInt, k: u64) -> bool { !n.shr(k).bit_and(std.bigint.BigInt.one()).is_zero() }
+
+priv fn constant_bits(n: std.bigint.BigInt, width: u64) -> Vec<u64> { [if bit_of(n, k) { TRUE } else { FALSE } for k in 0..width] }
+
+priv fn Lowerer.plain(l: Lowerer, i: u64) -> Option<synth.ir.Plain> {
+    if l.module.nodes[i].op is .Plain(op) { .Some(op) } else { .None }
+}
+
+/// The node that gives the same low bits as `i`, without the cuts in between that don't matter.
+priv fn Lowerer.through_wraps(l: Lowerer, i: u64, width: u64) -> u64 {
+    loop (at: u64 = i) {
+        if !(l.plain(at) is .Some(.Wrap)) || l.width(at) < width { break at }
+        // A shared cut can still be looked through. It just isn't removed.
+        continue(l.module.nodes[at].args[0])
+    }
+}
+
+/// Works out how many low bits of each node matter. `order` has operands first.
+priv fn Lowerer.find_needed(mut l: Lowerer, order: Vec<u64>) {
+    for o in l.module.outputs { l.need(o.value, std.u64.MAX) }
+    for i in 0..l.module.nodes.len() {
+        if l.module.nodes[i].op.is_reg() { for a in l.module.nodes[i].args.clone() { l.need(a, std.u64.MAX) } }
+    }
+    for k in 0..order.len() {
+        let i = order[order.len() - 1 - k]
+        let node = l.module.nodes[i].clone()
+        let bits = match node.op {
+            .Reg(_) => continue
+            // The low bits of these only depend on the low bits of the operands.
+            .Sum(_) | .Plain { op: .Wrap } => l.needed[i]
+            .Slice { low } => low + l.needed[i]
+            _ => std.u64.MAX
+        }
+        for a in node.args { l.need(a, bits) }
+    }
+}
+
+priv fn Lowerer.need(mut l: Lowerer, node: u64, bits: u64) {
+    l.needed[node] = std.num.max(l.needed[node], std.num.min(bits, l.width(node)))
+}
+
+/// Finds sums that only feed another sum, so that they're added in the same tree.
+priv fn Lowerer.find_merged_sums(mut l: Lowerer, order: Vec<u64>) {
+    // Users first, so that a merged sum already has the width of the sum it ends up in.
+    for k in 0..order.len() {
+        let i = order[order.len() - 1 - k]
+        let .Sum(terms) = l.module.nodes[i].op.clone() else { continue }
+        let width = l.needed[i]
+        for t in terms {
+            let .Arg(a) = t.left else { continue }
+            if t.right is .Some(_) { continue }
+            let start = l.module.nodes[i].args[a]
+            let inner = l.through_wraps(start, width)
+            if !(l.module.nodes[inner].op is .Sum(_)) || !l.only_used_through(start, inner) { continue }
+            let at = start
+            while at != inner {
+                l.absorbed[at] = true
+                at = l.module.nodes[at].args[0]
+            }
+            l.absorbed[inner] = true
+            l.needed[inner] = width
+        }
+    }
+}
+
+/// Whether `inner` and every cut on the way from `start` have one use.
+priv fn Lowerer.only_used_through(l: Lowerer, start: u64, inner: u64) -> bool {
+    loop (at: u64 = start) {
+        if l.uses[at] != 1 { break false }
+        if at == inner { break true }
+        continue(l.module.nodes[at].args[0])
+    }
+}
+
+/// The value of node `i`.
+priv fn Lowerer.number(l: Lowerer, i: u64) -> Number { Number { bits: l.values[i].clone(), signed: l.signed(i) } }
+
+priv fn Lowerer.add_terms(mut l: Lowerer, mut h: Heap, i: u64, negative: bool) {
+    let node = l.module.nodes[i].clone()
+    let .Sum(terms) = node.op else { return }
+    let width = h.columns.len()
+    for t in terms {
+        let minus = negative != t.negative
+        match (t.left, t.right) {
+            (.Lit(n), .None) => h.add_scaled(Number { bits: [TRUE], signed: false }, n, minus)
+            (.Lit(n), .Some(.Lit(m))) => h.add_scaled(Number { bits: [TRUE], signed: false }, n.mul(m), minus)
+            (.Arg(a), .None) => {
+                let start = node.args[a]
+                let inner = l.through_wraps(start, width)
+                if l.absorbed[inner] {
+                    l.out.graph.current = inner
+                    l.add_terms(mut h, inner, minus)
+                    l.out.graph.current = i
+                } else {
+                    h.add(l.number(start), 0, minus)
+                }
+            }
+            (.Arg(a), .Some(.Lit(n))) | (.Lit(n), .Some(.Arg(a))) => {
+                h.add_scaled(l.number(node.args[a]), n, minus)
+            }
+            (.Arg(a), .Some(.Arg(b))) => {
+                h.add_product(mut l.out.graph, l.number(node.args[a]), l.number(node.args[b]), minus, l.style)
+            }
+        }
+    }
+}
+
+priv fn Lowerer.lower_sum(mut l: Lowerer, i: u64) -> Vec<u64> {
+    let h = Heap.new(l.needed[i])
+    l.add_terms(mut h, i, false)
+    let out = h.total(mut l.out.graph, l.style)
+    // Nothing looks at the rest.
+    while out.len() < l.width(i) { out.push(FALSE) }
+    out
+}
+
+/// Whether `a < b`, from the sign of the difference.
+priv fn Lowerer.less(mut l: Lowerer, a: u64, b: u64) -> u64 {
+    let width = std.num.max(l.width(a), l.width(b)) + 2
+    let h = Heap.new(width)
+    h.add(l.number(a), 0, false)
+    h.add(l.number(b), 0, true)
+    let bits = h.total(mut l.out.graph, l.style)
+    bits[width - 1]
+}
+
+priv fn Lowerer.equal(mut l: Lowerer, a: u64, b: u64) -> u64 {
+    // One more bit, so that a signed and an unsigned number can't look the same.
+    let width = std.num.max(l.width(a), l.width(b)) + if l.signed(a) != l.signed(b) { 1u64 } else { 0u64 }
+    let (x, y) = (l.bits(a, width), l.bits(b, width))
+    l.out.graph.and_all([not(l.out.graph.xor(x[k], y[k])) for k in 0..width])
+}
+
+priv fn Lowerer.mux_bits(mut l: Lowerer, c: u64, x: Vec<u64>, y: Vec<u64>) -> Vec<u64> {
+    [l.out.graph.mux(c, x[k], y[k]) for k in 0..x.len()]
+}
+
+/// The first true arm between `low` and `high`, and whether there is one. Built as a tree, so it's shallow.
+priv fn Lowerer.first_of(mut l: Lowerer, arms: Vec<Arm>, low: u64, high: u64) -> Arm {
+    if high - low == 1 { return arms[low].clone() }
+    let middle = (low + high + 1) / 2
+    let upper = l.first_of(arms, low, middle)
+    let lower = l.first_of(arms, middle, high)
+    let when = l.out.graph.or(upper.when, lower.when)
+    let value = l.mux_bits(upper.when, upper.value, lower.value)
+    Arm { when, value }
+}
+
+/// A select where the first true arm wins.
+priv fn Lowerer.select(mut l: Lowerer, arms: Vec<Arm>, otherwise: Vec<u64>, is_exclusive: bool, is_full: bool) -> Vec<u64> {
+    if is_exclusive {
+        let none = if is_full { FALSE } else { not(l.out.graph.or_all([a.when for a in arms])) }
+        let out: Vec<u64> = []
+        for k in 0..otherwise.len() {
+            let parts = [l.out.graph.and(a.when, a.value[k]) for a in arms]
+            parts.push(l.out.graph.and(none, otherwise[k]))
+            out.push(l.out.graph.or_all(parts))
+        }
+        return out
+    }
+    let chosen = l.first_of(arms, 0, arms.len())
+    l.mux_bits(chosen.when, chosen.value, otherwise)
+}
+
+/// The constants that make a condition true, if it only compares one value with constants.
+priv fn Lowerer.tested(l: Lowerer, i: u64) -> Option<(u64, Vec<std.bigint.BigInt>)> {
+    let n = l.module.nodes[i]
+    match l.plain(i) {
+        .Some(.Eq) => {
+            for k in 0..2u64 {
+                if l.module.nodes[n.args[k]].op is .Const { value } { return .Some((n.args[1 - k], [value.clone()])) }
+            }
+            .None
+        }
+        .Some(.Or) => {
+            let found: Vec<std.bigint.BigInt> = []
+            let subject: Option<u64> = .None
+            for a in n.args {
+                let part = l.tested(a) ?? (return .None)
+                if subject is .Some(s) && s != part.0 { return .None }
+                subject = .Some(part.0)
+                for c in part.1 { found.push(c.clone()) }
+            }
+            if subject is .Some(s) { .Some((s, found)) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+/// Whether at most one condition can be true, and whether one always is.
+priv fn Lowerer.exclusive(l: Lowerer, conditions: Vec<u64>) -> (bool, bool) {
+    let seen: Set<str> = Set.new()
+    let subject: Option<u64> = .None
+    let is_in_range = true
+    for c in conditions {
+        let part = l.tested(c) ?? (return (false, false))
+        if subject is .Some(s) && s != part.0 { return (false, false) }
+        subject = .Some(part.0)
+        for n in part.1 {
+            if !seen.insert(n.to_str()) { return (false, false) }
+            is_in_range = is_in_range && !n.is_neg() && n.bit_len() <= l.width(part.0)
+        }
+    }
+    let .Some(s) = subject else { return (false, false) }
+    let width = l.width(s)
+    (true, is_in_range && !l.signed(s) && width < 20 && seen.len() == 1u64 << width)
+}
+
+/// A run of muxes where each one is the last choice of the one before, as RTL `case` statements become.
+/// `find_chains` has marked the ones after the first.
+priv fn Lowerer.chain(l: Lowerer, i: u64) -> Vec<u64> {
+    let out = [i]
+    loop (at: u64 = i) {
+        let next = l.module.nodes[at].args[2]
+        if !l.absorbed[next] { break }
+        out.push(next)
+        continue(next)
+    }
+    out
+}
+
+/// Muxes in the middle of a chain are built with its head.
+priv fn Lowerer.find_chains(mut l: Lowerer) {
+    for i in 0..l.module.nodes.len() {
+        if !(l.plain(i) is .Some(.Mux)) { continue }
+        let next = l.module.nodes[i].args[2]
+        if l.uses[next] == 1 && l.plain(next) is .Some(.Mux) { l.absorbed[next] = true }
+    }
+}
+
+priv fn Lowerer.lower_mux(mut l: Lowerer, i: u64) -> Vec<u64> {
+    let chain = l.chain(i)
+    let width = l.width(i)
+    let last = l.module.nodes[chain[chain.len() - 1]].args[2]
+    let otherwise = l.bits(last, width)
+    let conditions = [l.module.nodes[c].args[0] for c in chain]
+    let arms: Vec<Arm> = []
+    for c in chain { arms.push(Arm { when: l.values[l.module.nodes[c].args[0]][0], value: l.bits(l.module.nodes[c].args[1], width) }) }
+    if arms.len() == 1 { return l.mux_bits(arms[0].when, arms[0].value, otherwise) }
+    let (is_exclusive, is_full) = l.exclusive(conditions)
+    l.select(arms, otherwise, is_exclusive && arms.len() > 2, is_full)
+}
+
+priv fn Lowerer.pick(mut l: Lowerer, index: Vec<u64>, choices: Vec<u64>, otherwise: Vec<u64>, low: u64, bit: u64) -> Vec<u64> {
+    if low >= choices.len() { return otherwise.clone() }
+    if bit == 0 { return l.bits(choices[low], otherwise.len()) }
+    let k = bit - 1
+    // An index bit too high to matter for the choices is only there to reach the default.
+    let step = if k < 40 { 1u64 << k } else { choices.len() }
+    let high = if low + step >= choices.len() { otherwise.clone() } else { l.pick(index, choices, otherwise, low + step, k) }
+    let rest = l.pick(index, choices, otherwise, low, k)
+    l.mux_bits(index[k], high, rest)
+}
+
+priv fn Lowerer.shift(mut l: Lowerer, i: u64, is_left: bool) -> Vec<u64> {
+    let n = l.module.nodes[i].clone()
+    let width = l.width(i)
+    let from = std.num.max(width, l.width(n.args[0]))
+    let fill = if is_left { FALSE } else { l.number(n.args[0]).bit(from) }
+    let now = l.bits(n.args[0], from)
+    let amount = l.values[n.args[1]].clone()
+    for k in 0..amount.len() {
+        let step = if k < 40 { 1u64 << k } else { from }
+        let moved: Vec<u64> = []
+        for b in 0..from {
+            moved.push(if is_left {
+                if b >= step { now[b - step] } else { FALSE }
+            } else if b + step < from {
+                now[b + step]
+            } else {
+                fill
+            })
+        }
+        now = l.mux_bits(amount[k], moved, now)
+    }
+    now.slice(0, width)
+}
+
+/// Joins the same bit of every operand.
+priv fn Lowerer.bitwise(mut l: Lowerer, i: u64, op: synth.ir.Plain) -> Vec<u64> {
+    let args = l.module.nodes[i].args.clone()
+    let out: Vec<u64> = []
+    for k in 0..l.width(i) {
+        let bits = [l.values[a][k] for a in args]
+        out.push(match op {
+            .And => l.out.graph.and_all(bits)
+            .Or => l.out.graph.or_all(bits)
+            _ => {
+                while bits.len() > 1 {
+                    let x = l.out.graph.take_earliest(mut bits)
+                    let y = l.out.graph.take_earliest(mut bits)
+                    bits.push(l.out.graph.xor(x, y))
+                }
+                bits[0]
+            }
+        })
+    }
+    out
+}
+
+/// A literal that's true while reset `i` is asserted.
+priv fn Lowerer.asserted(l: Lowerer, i: u64) -> u64 {
+    let is_low = l.module.nodes[i].ty is .Reset { active_low: true }
+    flip(l.values[i][0], is_low)
+}
+
+/// Makes a literal an output of the graph, once.
+priv fn Lowerer.export(mut l: Lowerer, lit: u64) -> u64 {
+    if l.exported.lookup(lit) is .Some(k) { return k }
+    let k = l.out.outputs.len()
+    l.out.outputs.push(lit)
+    l.out.owners.push(l.out.graph.current)
+    l.exported.insert(lit, k)
+    k
+}
+
+priv fn Lowerer.lower_plain(mut l: Lowerer, i: u64, op: synth.ir.Plain) -> Vec<u64> fails { MapError } {
+    let args = l.module.nodes[i].args.clone()
+    let width = l.width(i)
+    match op {
+        // Any value will do, and 0 removes the most logic.
+        .Any => Vec.filled(width, FALSE)
+        .Wrap => l.bits(args[0], width)
+        .Eq => [l.equal(args[0], args[1])]
+        .Ne => [not(l.equal(args[0], args[1]))]
+        .Lt => [l.less(args[0], args[1])]
+        .Le => [not(l.less(args[1], args[0]))]
+        .Shl => l.shift(i, true)
+        .Shr => l.shift(i, false)
+        .And | .Or | .Xor => l.bitwise(i, op)
+        .Not => [not(b) for b in l.values[args[0]]]
+        .Concat => {
+            let out: Vec<u64> = []
+            for k in 0..args.len() { for b in l.values[args[args.len() - 1 - k]] { out.push(b) } }
+            out
+        }
+        .Mux => l.lower_mux(i)
+        .Index => {
+            let choices = args.slice(1, args.len() - 1)
+            let otherwise = l.bits(args[args.len() - 1], width)
+            let index = l.values[args[0]].clone()
+            l.pick(index, choices, otherwise, 0, index.len())
+        }
+        .Priority => {
+            let arms: Vec<Arm> = []
+            for k in 0..args.len() / 2 { arms.push(Arm { when: l.values[args[2 * k]][0], value: l.bits(args[2 * k + 1], width) }) }
+            let (is_exclusive, is_full) = l.exclusive([args[2 * k] for k in 0..args.len() / 2])
+            l.select(arms, l.bits(args[args.len() - 1], width), is_exclusive, is_full)
+        }
+        .Gate => {
+            l.out.gates.push(Gated { node: i, clock: args[0], enable: l.export(l.values[args[1]][0]), is_negedge: false })
+            []
+        }
+        .ClockMux => fail MapError { node: .Some(i), message: "choosing between clocks isn't supported yet" }
+        .AsClock => {
+            l.out.made_clocks.insert(i, l.export(l.values[args[0]][0]))
+            []
+        }
+        .ClockLevel => {
+            l.out.inputs.push(.Clock { node: args[0] })
+            [l.out.graph.input()]
+        }
+        .AsReset | .ResetLevel => l.values[args[0]].clone()
+        .ResetAny => [l.out.graph.or_all([l.asserted(a) for a in args])]
+    }
+}
+
+/// Makes the output bits of a register into inputs of the graph.
+priv fn Lowerer.start_register(mut l: Lowerer, m: synth.tech.Model, i: u64) fails { MapError } {
+    let node = l.module.nodes[i].clone()
+    let .Reg(reg) = node.op else { return }
+    let resets = if reg.reset is .Some(r) && r.is_async { constant_bits(r.value, l.width(i)) } else { [] }
+    let bits: Vec<u64> = []
+    for k in 0..l.width(i) {
+        if l.idle.value(i, k) is .Some(v) {
+            bits.push(if v { TRUE } else { FALSE })
+            continue
+        }
+        let value: Option<bool> = if resets.is_empty() { .None } else { .Some(resets[k] == TRUE) }
+        let need = FlopNeed { negedge: reg.negedge, async_reset: value }
+        let kind = find_flop(m, need) ?? (fail MapError { node: .Some(i), message: "the library has no flop for this register" })
+        let index = l.out.kinds.find_index { o => o.is_same(kind) } ?? l.out.kinds.len()
+        let is_inverted = kind.is_inverted
+        if index == l.out.kinds.len() { l.out.kinds.push(move kind) }
+        l.out.inputs.push(.Register { index: l.out.registers.len() })
+        bits.push(flip(l.out.graph.input(), is_inverted))
+        l.out.registers.push(RegisterBit { node: i, bit: k, kind: index, clock: node.clock(), data: 0, reset: .None })
+    }
+    l.values[i] = move bits
+}
+
+/// Builds what a register loads, once everything else has a value. `first` and `end` are its place in `registers`.
+priv fn Lowerer.finish_register(mut l: Lowerer, first: u64, end: u64) {
+    let i = l.out.registers[first].node
+    let node = l.module.nodes[i].clone()
+    let .Reg(reg) = node.op else { return }
+    let width = l.width(i)
+    let next = l.bits(node.next(), width)
+    if node.enable() is .Some(e) { next = l.mux_bits(l.values[e][0], next, l.values[i].clone()) }
+    let asserted = if node.reset() is .Some(r) { l.asserted(r) } else { FALSE }
+    let values = if reg.reset is .Some(r) { constant_bits(r.value, width) } else { [] }
+    if reg.reset is .Some(r) && !r.is_async { next = l.mux_bits(asserted, values, next) }
+    for k in first..end {
+        let kind = l.out.registers[k].kind
+        l.out.registers[k].data = l.export(flip(next[l.out.registers[k].bit], l.out.kinds[kind].is_data_inverted))
+        if reg.reset is .Some(r) && r.is_async {
+            // A flop that's active low takes the inverse of "asserted".
+            l.out.registers[k].reset = .Some(l.export(flip(asserted, l.out.kinds[kind].is_reset_low)))
+        }
+    }
+}
+
+/// Works out which edge each clock gate is for, from the registers behind it. Other gates can be in between.
+priv fn Lowerer.find_gate_edges(mut l: Lowerer) fails { MapError } {
+    let edges: Map<u64, bool> = Map.new()
+    let uses: Vec<(u64, bool)> = []
+    for r in l.out.registers { if l.module.nodes[r.node].op is .Reg(reg) { uses.push((r.clock, reg.negedge)) } }
+    let at: u64 = 0
+    while at < uses.len() {
+        let (clock, is_negedge) = uses[at]
+        at += 1
+        let .Some(k) = l.out.gates.find_index { g => g.node == clock } else { continue }
+        if edges.lookup(clock) is .Some(known) {
+            if known != is_negedge { fail MapError { node: .Some(clock), message: "this gated clock is used on both edges, and a clock gate only suits one" } }
+            continue
+        }
+        edges.insert(clock, is_negedge)
+        l.out.gates[k].is_negedge = is_negedge
+        uses.push((l.out.gates[k].clock, is_negedge))
+    }
+}
+
+/// Lowers a checked module. Its nodes must have types. The register bits in `idle` become constants.
+pub fn lower(m: synth.ir.Module, model: synth.tech.Model, style: Style, idle: Idle) -> Lowered fails { MapError, synth.ir.Loop } {
+    let count = m.nodes.len()
+    let l = Lowerer {
+        module: m.clone()
+        style
+        idle: idle.clone()
+        out: Lowered {
+            graph: Aig.new()
+            inputs: []
+            outputs: []
+            owners: []
+            registers: []
+            kinds: []
+            gates: []
+            made_clocks: Map.new()
+            ports: []
+        }
+        values: [[] for _ in 0..count]
+        uses: Vec.filled(count, 0u64)
+        absorbed: Vec.filled(count, false)
+        needed: Vec.filled(count, 0u64)
+        exported: Map.new()
+    }
+    for n in m.nodes { for a in n.args { l.uses[a] += 1 } }
+    for o in m.outputs { l.uses[o.value] += 1 }
+    let order = m.order()?.nodes
+    l.find_needed(order)
+    l.find_merged_sums(order)
+    l.find_chains()
+    // Registers and inputs come first, because the pass over the logic expects them to have values.
+    for i in 0..count {
+        l.out.graph.current = i
+        if m.nodes[i].op.is_reg() { l.start_register(model, i)? }
+        if m.nodes[i].op.is_input() && !(m.nodes[i].ty is .Clock) {
+            let bits: Vec<u64> = []
+            for k in 0..l.width(i) {
+                l.out.inputs.push(.Port { node: i, bit: k })
+                bits.push(l.out.graph.input())
+            }
+            l.values[i] = move bits
+        }
+    }
+    for i in order {
+        if l.absorbed[i] { continue }
+        l.out.graph.current = i
+        let value = match m.nodes[i].op {
+            .Input(_) | .Reg(_) => continue
+            .Const { value } => constant_bits(value, l.width(i))
+            .Sum(_) => l.lower_sum(i)
+            .Slice { low } => [l.values[m.nodes[i].args[0]][low + k] for k in 0..l.width(i)]
+            .Onehot(_) => {
+                let args = m.nodes[i].args.clone()
+                let arms: Vec<Arm> = []
+                for k in 0..args.len() / 2 { arms.push(Arm { when: l.values[args[2 * k]][0], value: l.values[args[2 * k + 1]].clone() }) }
+                l.select(arms, Vec.filled(l.width(i), FALSE), true, true)
+            }
+            .Plain { op } => l.lower_plain(i, op)?
+        }
+        l.values[i] = move value
+    }
+    l.find_gate_edges()?
+    let k: u64 = 0
+    while k < l.out.registers.len() {
+        let node = l.out.registers[k].node
+        let end = k
+        while end < l.out.registers.len() && l.out.registers[end].node == node { end += 1 }
+        l.out.graph.current = node
+        l.finish_register(k, end)
+        k = end
+    }
+    for o in m.outputs {
+        let start = l.out.outputs.len()
+        let is_clock = m.nodes[o.value].ty is .Clock
+        // Ports get outputs of their own, so that their bits stay in order.
+        for b in l.values[o.value] {
+            l.out.outputs.push(b)
+            l.out.owners.push(o.value)
+        }
+        l.out.ports.push(PortOut {
+            name: o.name.clone()
+            start
+            width: if is_clock { 1 } else { l.values[o.value].len() }
+            node: o.value
+            is_clock
+        })
+    }
+    l.out.clone()
+}
+
+/// What each input of the graph is called in the netlist.
+pub fn Lowered.input_names(l: Lowered, m: synth.ir.Module) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in l.inputs {
+        out.push(match x {
+            .Port { node, bit } => bit_name(m.name_of(node), bit, m.nodes[node].ty.width())
+            .Register { index } => {
+                let r = l.registers[index]
+                bit_name(m.name_of(r.node), r.bit, m.nodes[r.node].ty.width())
+            }
+            .Clock { node } => m.name_of(node)
+        })
+    }
+    out
+}
+
+pub fn bit_name(name: str, bit: u64, width: u64) -> str { if width <= 1 { name.clone() } else { "$name[$bit]" } }

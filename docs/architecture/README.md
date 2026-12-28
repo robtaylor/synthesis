@@ -9,3 +9,4 @@ If you're an agent or a new reader, start here: this page maps every area to its
 | IR (word level built, gate level proposed) | [ir](ir.md) | [0001](decisions/0001-separate-synthesizer-with-its-own-two-level-ir.md) |
 | SystemVerilog importer | [importer](importer.md) | [0001](decisions/0001-separate-synthesizer-with-its-own-two-level-ir.md) |
 | Technology model | [technology-model](technology-model.md) | [0001](decisions/0001-separate-synthesizer-with-its-own-two-level-ir.md) |
+| Mapping | [mapping](mapping.md) | [0001](decisions/0001-separate-synthesizer-with-its-own-two-level-ir.md), [0002](decisions/0002-do-our-own-buffering-and-sizing-and-recover-origins-by-simulation.md) |

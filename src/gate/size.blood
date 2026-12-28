@@ -1,0 +1,297 @@
+/// Buffers and sizes a netlist.
+namespace synth.gate
+
+/// The load that slows an output down by `budget` ps, in fF.
+priv fn load_limit(m: synth.tech.Model, x: synth.tech.Match, budget: f64) -> f64 {
+    budget / std.num.max(m.library.cells[x.cell].resistance(x.output), 1.0e-6)
+}
+
+/// The smallest size that can drive the load within the budget, or else the strongest, and its limit.
+priv fn Family.size_for(f: Family, m: synth.tech.Model, load: f64, budget: f64) -> (u64, f64) {
+    let best: u64 = 0
+    let most: f64 = 0.0
+    for k in 0..f.choices.len() {
+        let limit = load_limit(m, f.choices[k], budget)
+        if limit >= load { return (k, limit) }
+        if limit > most {
+            most = limit
+            best = k
+        }
+    }
+    (best, most)
+}
+
+/// A sink of a net while buffers are being added.
+@derive(Copy)
+priv struct Sink {
+    instance: u64
+    pin: u64
+    load: f64
+    /// Gates from here to the end of the longest path.
+    height: u64
+}
+
+/// The state of the first pass over a netlist, from the outputs back.
+priv struct Preparation {
+    /// The family of the buffers.
+    buffer: u64
+    budget: f64
+    sinks: Vec<Vec<Sink>>
+    port_load: Vec<f64>
+}
+
+/// Adds buffers to a net until its driver can manage the load. The sinks nearest the end of their paths go
+/// behind the buffers. Returns the load and height that are left.
+priv fn Preparation.finish(mut p: Preparation, mut n: Netlist, m: synth.tech.Model, net: u64, from: Vec<u64>, limit: f64) -> (f64, u64) {
+    let sinks = p.sinks[net].clone()
+    sinks.sort_by({ a, b => b.height.cmp(a.height) })
+    let total = p.port_load[net]
+    for s in sinks { total += s.load }
+    if total <= limit || sinks.len() <= 2 { return (total, if sinks.is_empty() { 0 } else { sinks[0].height }) }
+    let (size, buffer_limit) = n.families[p.buffer].size_for(m, limit / 2.0, p.budget)
+    let x = n.families[p.buffer].choices[size].clone()
+    let buffer_load = m.library.cells[x.cell].pins[x.pins[0]].capacitance
+    while total > limit && sinks.len() > 2 {
+        // Take sinks from the end while the buffer can carry them.
+        let group: f64 = 0.0
+        let output = n.add_net()
+        let instance = n.instances.len()
+        let height: u64 = 0
+        let taken: u64 = 0
+        while sinks.len() > 0 && (taken < 2 || (group + sinks[sinks.len() - 1].load <= buffer_limit && total + buffer_load > limit)) {
+            let s = sinks[sinks.len() - 1]
+            sinks.truncate(sinks.len() - 1)
+            group += s.load
+            total -= s.load
+            height = std.num.max(height, s.height)
+            n.instances[s.instance].inputs[s.pin] = output
+            taken += 1
+        }
+        n.instances.push(Instance.unnamed(p.buffer, size, [net], output, from.clone()))
+        total += buffer_load
+        let added = Sink { instance, pin: 0, load: buffer_load, height: height + 1 }
+        let place = sinks.find_index { s => s.height < added.height } ?? sinks.len()
+        sinks.insert_copy(place, added) catch { std.NotFound => sinks.push(added) }
+        // Buffers that save nothing would go on for ever.
+        if group <= buffer_load { break }
+    }
+    (total, if sinks.is_empty() { 0 } else { sinks[0].height })
+}
+
+/// A first guess: sizes and buffers that keep each output's delay from its load within `budget` ps.
+pub fn Netlist.prepare(mut n: Netlist, m: synth.tech.Model, t: Timer, buffer: u64, budget: f64) {
+    let count = n.instances.len()
+    let p = Preparation { buffer, budget, sinks: [[] for _ in 0..n.nets], port_load: [t.ports[x].to_f64() * t.around.load for x in 0..n.nets] }
+    // Gates from the outputs back, then the flops that drive them. The load is known at each step.
+    let order: Vec<u64> = []
+    for i in 0..count { if !n.is_gate(i) { p.note(n, m, i, 0) } }
+    for k in 0..t.order.len() {
+        let i = t.order[t.order.len() - 1 - k]
+        if n.is_gate(i) { order.push(i) }
+    }
+    for i in 0..count { if n.families[n.instances[i].family].part is .Flop { order.push(i) } }
+    for i in order {
+        let x = n.instances[i].clone()
+        if t.is_clock[x.output] { continue }
+        let (_, limit) = n.families[x.family].size_for(m, ALWAYS, budget)
+        let (load, height) = p.finish(mut n, m, x.output, x.from, limit)
+        n.instances[i].size = n.families[x.family].size_for(m, load, budget).0
+        if n.is_gate(i) { p.note(n, m, i, height + 1) }
+    }
+    let limit = load_limit(m, t.around.driver, budget)
+    for port in 0..n.ports.len() {
+        if !n.ports[port].is_input { continue }
+        for x in n.ports[port].nets.clone() { if !t.is_clock[x] { p.finish(mut n, m, x, [n.ports[port].node], limit) } }
+    }
+}
+
+/// Records an instance as a sink of the nets on its inputs. Clock pins don't count.
+priv fn Preparation.note(mut p: Preparation, n: Netlist, m: synth.tech.Model, i: u64, height: u64) {
+    let x = n.instances[i]
+    let chosen = n.chosen(i)
+    let first: u64 = if n.is_gate(i) { 0 } else { 1 }
+    for pin in first..x.inputs.len() {
+        p.sinks[x.inputs[pin]].push(Sink { instance: i, pin, load: m.library.cells[chosen.cell].pins[chosen.pins[pin]].capacitance, height })
+    }
+}
+
+/// Which instances to leave alone while their neighbours change.
+priv fn Netlist.lock_around(n: Netlist, t: Timer, i: u64, mut locked: Vec<bool>) {
+    locked[i] = true
+    for x in n.instances[i].inputs {
+        if t.is_clock[x] { continue }
+        if t.driver[x] != NOBODY { locked[t.driver[x]] = true }
+        for s in t.sinks[x] { locked[s.0] = true }
+    }
+    for s in t.sinks[n.instances[i].output] { locked[s.0] = true }
+}
+
+priv fn Netlist.sizes(n: Netlist) -> Vec<u64> { [x.size for x in n.instances] }
+
+priv fn Netlist.set_sizes(mut n: Netlist, sizes: Vec<u64>) { for i in 0..sizes.len() { n.instances[i].size = sizes[i] } }
+
+/// Instances with a slack from `low` to `high`, the most critical first.
+priv fn Netlist.ranked(n: Netlist, t: Timer, low: f64, high: f64) -> Vec<(f64, u64)> {
+    let out: Vec<(f64, u64)> = []
+    for i in 0..n.instances.len() {
+        let x = n.instances[i]
+        if t.is_clock[x.output] { continue }
+        let slack = t.slack(x.output)
+        if !n.is_gate(i) { slack = std.num.min(slack, t.slack(x.inputs[1])) }
+        if slack >= low && slack <= high { out.push((slack, i)) }
+    }
+    out.sort()
+    out
+}
+
+/// The size that gives instance `i` the most slack, if that's better than now.
+priv fn Netlist.best_size(n: Netlist, t: Timer, m: synth.tech.Model, i: u64) -> u64 {
+    let now = n.instances[i].size
+    let choice = now
+    let most = t.slack_with(n, m, i, now, -std.f64.INFINITY) + 0.02
+    for k in 0..n.families[n.instances[i].family].choices.len() {
+        if k == now { continue }
+        let s = t.slack_with(n, m, i, k, most)
+        if s > most {
+            most = s
+            choice = k
+        }
+    }
+    choice
+}
+
+/// Makes the worst path faster by changing sizes, until it meets the period or it no longer helps.
+pub fn Netlist.speed_up(mut n: Netlist, mut t: Timer, m: synth.tech.Model) {
+    let random = std.rand.seeded(1)
+    let best = n.sizes()
+    let times = t.save()
+    // What each round starts from only changes when a round succeeds, so the answers are kept until then.
+    // The choice for an instance doesn't depend on the others changed in a round, because those lock it.
+    let choices: Vec<Option<u64>> = Vec.filled(n.instances.len(), .None)
+    let ranked: Option<Vec<(f64, u64)>> = .None
+    // How far above the worst slack to look, as a share of the longest path, and how many of those to change.
+    let window: f64 = 0.03
+    let share: u64 = 100
+    let failures: u64 = 0
+    for _ in 0..150 {
+        if t.worst >= 0.0 || failures > 12 { break }
+        let locked = Vec.filled(n.instances.len(), false)
+        if ranked is .None { ranked = .Some(n.ranked(t, -std.f64.INFINITY, t.worst + window * (t.around.period - t.worst))) }
+        let changed: u64 = 0
+        for (_, i) in ranked.clone() ?? [] {
+            if locked[i] || random.below(100) >= share { continue }
+            let choice = choices[i] ?? n.best_size(t, m, i)
+            choices[i] = .Some(choice)
+            if choice == n.instances[i].size { continue }
+            n.instances[i].size = choice
+            n.lock_around(t, i, mut locked)
+            changed += 1
+        }
+        if changed == 0 && share == 100 { break }
+        t.update(n, m)
+        if t.worst > times.worst + 0.001 {
+            if t.worst < times.worst + 0.0005 * (t.around.period - times.worst) { failures += 1 } else { failures = 0 }
+            best = n.sizes()
+            times = t.save()
+            choices = Vec.filled(n.instances.len(), .None)
+            ranked = .None
+        } else {
+            n.set_sizes(best)
+            t.restore(times)
+            failures += 1
+            share = std.num.max(share * 2 / 3, 10)
+        }
+    }
+}
+
+/// Makes cells smaller where there's time to spare, keeping the worst slack at `floor` or better.
+pub fn Netlist.shrink(mut n: Netlist, mut t: Timer, m: synth.tech.Model, floor: f64) {
+    let span = t.around.period - floor
+    // A step is only taken if it leaves this much spare, because neighbouring steps add up.
+    let guard = 0.1 * span
+    for _ in 0..40 {
+        let before = n.sizes()
+        let times = t.save()
+        let locked = Vec.filled(n.instances.len(), false)
+        let saved: f64 = 0.0
+        // Anything under the limit is refused, so the search can stop there. The step keeps equality allowed.
+        let below = floor + guard - 1.0e-6
+        let ranked = n.ranked(t, floor + guard, std.f64.INFINITY)
+        ranked.reverse()
+        for (_, i) in ranked {
+            if locked[i] { continue }
+            let f = n.instances[i].family
+            let now = n.instances[i].size
+            let choice = now
+            for k in 0..n.families[f].choices.len() {
+                let area = t.drives[f][k].area
+                if area < t.drives[f][choice].area && t.slack_with(n, m, i, k, below) >= floor + guard { choice = k }
+            }
+            if choice == now { continue }
+            saved += t.drives[f][now].area - t.drives[f][choice].area
+            n.instances[i].size = choice
+            n.lock_around(t, i, mut locked)
+        }
+        t.update(n, m)
+        if t.worst < floor {
+            n.set_sizes(before)
+            t.restore(times)
+            guard = guard * 2.0
+            if guard > 0.5 * span { break }
+        } else if saved <= 0.0 || guard > 0.0 && saved < 0.001 * n.area(m) {
+            if guard <= 0.002 * span { break }
+            guard = guard / 3.0
+        }
+    }
+}
+
+/// Puts the relaxed sinks of critical nets behind a buffer. Returns how many buffers it added.
+priv fn Netlist.isolate(mut n: Netlist, t: Timer, m: synth.tech.Model, buffer: u64, wait: f64) -> u64 {
+    let limit = t.worst + 0.01 * (t.around.period - t.worst)
+    let added: u64 = 0
+    // The word-level node of each net that comes from a port.
+    let ports: Map<u64, u64> = Map.new()
+    for p in n.ports { if p.is_input { for x in p.nets { ports.insert(x, p.node) } } }
+    for net in 0..t.sinks.len() {
+        if t.is_clock[net] || t.slack(net) > limit || t.sinks[net].len() < 3 { continue }
+        let relaxed: Vec<(u64, u64)> = []
+        let load: f64 = 0.0
+        for s in t.sinks[net] {
+            let slack = t.sink_slack(n, m, s, t.waves[net])
+            if slack < t.worst + wait * 1.5 { continue }
+            relaxed.push(s)
+            load += t.drives[n.instances[s.0].family][n.instances[s.0].size].loads[s.1]
+        }
+        let (size, _) = n.families[buffer].size_for(m, load, wait / 2.0)
+        if relaxed.is_empty() || load < 1.5 * t.drives[buffer][size].loads[0] { continue }
+        let output = n.add_net()
+        for s in relaxed { n.instances[s.0].inputs[s.1] = output }
+        let from: Vec<u64> = if t.driver[net] == NOBODY { [ports.lookup(net) ?? 0] } else { n.instances[t.driver[net]].from.clone() }
+        n.instances.push(Instance.unnamed(buffer, size, [net], output, move from))
+        added += 1
+    }
+    added
+}
+
+/// Buffers and sizes the netlist to meet the period in `around`, then saves area.
+pub fn Netlist.optimize(mut n: Netlist, m: synth.tech.Model, move around: Surroundings, buffer: u64, fo4: f64) -> Timer {
+    let t = Timer.new(n, m, move around)
+    n.prepare(m, t, buffer, fo4)
+    t.rebuild(n, m)
+    n.speed_up(mut t, m)
+    for _ in 0..6 {
+        if t.worst >= 0.0 { break }
+        let before = n.clone()
+        let worst = t.worst
+        if n.isolate(t, m, buffer, fo4) == 0 { break }
+        t.rebuild(n, m)
+        n.speed_up(mut t, m)
+        if t.worst <= worst {
+            n = move before
+            t.rebuild(n, m)
+            break
+        }
+    }
+    n.shrink(mut t, m, std.num.min(t.worst, 0.0))
+    t
+}

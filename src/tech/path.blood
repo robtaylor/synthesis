@@ -1,0 +1,103 @@
+/// Worst-case delay through a cell, laid out for passes that ask millions of times.
+namespace synth.tech
+
+/// From one edge of an input to one edge of the output, over every condition on the other pins.
+pub struct Path {
+    /// Which of the pins that were asked for.
+    pub input: u64
+    pub cause: Edge
+    pub effect: Edge
+    slews: Vec<f64>
+    loads: Vec<f64>
+    /// The output pin's own capacitance.
+    own: f64
+    /// Tables over `slews` and `loads`, one after the other: `delay_count` for the delay, then the rest for the slew.
+    values: Vec<f64>
+    delay_count: u64
+    table_count: u64
+}
+
+/// Tables with the ones left out that another one is never below.
+priv fn worst_only(tables: Vec<Vec<f64>>) -> Vec<Vec<f64>> {
+    let out: Vec<Vec<f64>> = []
+    for t in tables {
+        if out.any({ o => covers_all(o, t) }) { continue }
+        let kept: Vec<Vec<f64>> = [o.clone() for o in out if !covers_all(t, o)]
+        kept.push(t.clone())
+        out = kept
+    }
+    out
+}
+
+priv fn covers_all(high: Vec<f64>, low: Vec<f64>) -> bool {
+    for k in 0..low.len() { if high[k] < low[k] { return false } }
+    true
+}
+
+/// Every path from the given pins to an output, through logic or from a clock. They're in the order of the pins.
+pub fn Cell.paths(c: Cell, output: u64, pins: Vec<u64>) -> Vec<Path> {
+    let out: Vec<Path> = []
+    for input in 0..pins.len() {
+        for cause in [Edge.Rise, Edge.Fall] {
+            for effect in [Edge.Rise, Edge.Fall] {
+                // Tables can only share a lookup if their axes are the same.
+                let groups: Vec<(Grid, Vec<Vec<f64>>, Vec<Vec<f64>>)> = []
+                for a in c.pins[output].arcs {
+                    if a.from != pins[input] || !(a.kind is .Combinational | .Launch(_)) || !a.can_cause(cause, effect) { continue }
+                    let (delay, slew) = if effect is .Rise { (a.rise.clone(), a.rise_slew.clone()) } else { (a.fall.clone(), a.fall_slew.clone()) }
+                    let (.Some(d), .Some(s)) = (delay, slew) else { continue }
+                    let k = groups.find_index { g => g.0.rows == d.rows && g.0.columns == d.columns } ?? groups.len()
+                    if k == groups.len() { groups.push((d.clone(), [], [])) }
+                    groups[k].1.push(d.values.clone())
+                    // The slew nearly always has the axes of the delay. If not, it's sampled at those points.
+                    let sampled: Vec<f64> = []
+                    for r in d.rows { for x in d.columns { sampled.push(s.at(r, x)) } }
+                    groups[k].2.push(sampled)
+                }
+                for g in groups {
+                    let (delays, slews) = (worst_only(g.1), worst_only(g.2))
+                    let values: Vec<f64> = []
+                    for t in delays { for x in t { values.push(x) } }
+                    for t in slews { for x in t { values.push(x) } }
+                    out.push(Path {
+                        input
+                        cause
+                        effect
+                        slews: g.0.rows.clone()
+                        loads: g.0.columns.clone()
+                        own: c.pins[output].capacitance
+                        values
+                        delay_count: delays.len()
+                        table_count: delays.len() + slews.len()
+                    })
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The delay and the output slew, for an input slew (ps) and the load on the net (fF).
+pub fn Path.at(p: Path, slew: f64, load: f64) -> (f64, f64) { p.look_up(slew, load, p.table_count) }
+
+/// Only the delay, which takes half the time.
+pub fn Path.delay_at(p: Path, slew: f64, load: f64) -> f64 { p.look_up(slew, load, p.delay_count).0 }
+
+/// Goes through the first `tables` tables.
+priv fn Path.look_up(p: Path, slew: f64, load: f64, tables: u64) -> (f64, f64) {
+    let (width, height) = (p.loads.len(), p.slews.len())
+    let (r, down) = place(p.slews, slew)
+    let (x, across) = place(p.loads, load + p.own)
+    // With a single row or column there's nothing to interpolate.
+    let (next_row, next_column) = (if height > 1 { width } else { 0 }, if width > 1 { 1u64 } else { 0u64 })
+    let (delay, out_slew) = (-1.0e30f64, 0.0f64)
+    let at = r * width + x
+    for t in 0..tables {
+        let a = p.values[at] + (p.values[at + next_column] - p.values[at]) * across
+        let b = p.values[at + next_row] + (p.values[at + next_row + next_column] - p.values[at + next_row]) * across
+        let v = a + (b - a) * down
+        if t < p.delay_count { delay = std.num.max(delay, v) } else { out_slew = std.num.max(out_slew, v) }
+        at += width * height
+    }
+    (delay, out_slew)
+}

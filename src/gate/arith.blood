@@ -1,0 +1,266 @@
+/// Adders and multipliers. Everything becomes one heap of weighted bits, which is reduced to two rows
+/// and added once.
+namespace synth.gate
+
+/// How to build one sum.
+@derive(Copy, Eq)
+pub struct Style {
+    /// Recode the narrower operand of a product, which halves the number of rows.
+    pub booth: bool
+    /// Prefix steps allowed beyond the fastest adder. More steps make it smaller.
+    pub slack: u64
+}
+
+pub fn Style.name(s: Style) -> str { "${if s.booth { "booth" } else { "plain" }}-${s.slack}" }
+
+/// A number as literals, lowest bit first.
+pub struct Number {
+    pub bits: Vec<u64>
+    /// Whether the top bit counts as negative.
+    pub signed: bool
+}
+
+/// Bit `i`, continued above the top.
+pub fn Number.bit(n: Number, i: u64) -> u64 {
+    if i < n.bits.len() { n.bits[i] } else if n.signed { n.bits[n.bits.len() - 1] } else { FALSE }
+}
+
+/// Bits to add, by weight. Everything is modulo 2 to the number of columns.
+pub struct Heap {
+    pub columns: Vec<Vec<u64>>
+    pub constant: std.bigint.BigInt
+}
+
+pub fn Heap.new(width: u64) -> Heap { Heap { columns: [[] for _ in 0..width], constant: std.bigint.BigInt.zero() } }
+
+/// Adds a bit, or subtracts it. Subtracting b is the same as adding !b and subtracting 1.
+pub fn Heap.push(mut h: Heap, column: u64, lit: u64, negative: bool) {
+    if column >= h.columns.len() || lit == FALSE { return }
+    let one = std.bigint.BigInt.one().shl(column)
+    if lit == TRUE {
+        h.constant = if negative { h.constant.sub(one) } else { h.constant.add(one) }
+    } else if negative {
+        h.constant = h.constant.sub(one)
+        h.columns[column].push(not(lit))
+    } else {
+        h.columns[column].push(lit)
+    }
+}
+
+/// Adds a whole number, shifted left.
+pub fn Heap.add(mut h: Heap, x: Number, shift: u64, negative: bool) {
+    for i in 0..x.bits.len() { h.push(shift + i, x.bits[i], negative != (x.signed && i + 1 == x.bits.len())) }
+}
+
+/// Adds a number times a constant, with as few rows as signed digits allow.
+pub fn Heap.add_scaled(mut h: Heap, x: Number, factor: std.bigint.BigInt, negative: bool) {
+    let left = factor.abs()
+    let sign = negative != factor.is_neg()
+    let shift: u64 = 0
+    let three = std.bigint.BigInt.from_u64(3)
+    let one = std.bigint.BigInt.one()
+    while !left.is_zero() && shift < h.columns.len() {
+        let low = left.bit_and(three).to_u64_wrapping()
+        if low & 1 == 1 {
+            // A run of ones is cheaper as one subtraction and one addition further up.
+            let is_run = low == 3
+            h.add(x, shift, sign != is_run)
+            left = if is_run { left.add(one) } else { left.sub(one) }
+        }
+        left = left.shr(1)
+        shift += 1
+    }
+}
+
+/// Adds a product of two numbers.
+pub fn Heap.add_product(mut h: Heap, mut g: Aig, x: Number, y: Number, negative: bool, style: Style) {
+    if y.bits.len() > x.bits.len() { return h.add_product(mut g, y, x, negative, style) }
+    if style.booth && y.bits.len() > 3 { return h.add_booth(mut g, x, y, negative) }
+    for j in 0..y.bits.len() {
+        let is_top = y.signed && j + 1 == y.bits.len()
+        for i in 0..x.bits.len() {
+            if i + j >= h.columns.len() { break }
+            let is_sign = x.signed && i + 1 == x.bits.len()
+            h.push(i + j, g.and(x.bits[i], y.bits[j]), negative != (is_top != is_sign))
+        }
+    }
+}
+
+/// Radix-4 Booth recoding: each pair of bits of `y` chooses -2, -1, 0, 1 or 2 times `x`.
+priv fn Heap.add_booth(mut h: Heap, mut g: Aig, x: Number, y: Number, negative: bool) {
+    let wide = x.bits.len() + if x.signed { 0u64 } else { 1u64 }
+    let digits = (y.bits.len() + if y.signed { 1u64 } else { 2u64 }) / 2
+    for d in 0..digits {
+        let below = if d == 0 { FALSE } else { y.bit(2 * d - 1) }
+        let low = y.bit(2 * d)
+        let high = y.bit(2 * d + 1)
+        let one = g.xor(low, below)
+        let same = not(one)
+        let differs = g.xor(high, low)
+        let two = g.and(same, differs)
+        for i in 0..wide + 1 {
+            if 2 * d + i >= h.columns.len() { break }
+            let single = g.and(one, x.bit(i))
+            let double = if i == 0 { FALSE } else { g.and(two, x.bit(i - 1)) }
+            let chosen = g.or(single, double)
+            h.push(2 * d + i, g.xor(chosen, high), negative != (i == wide))
+        }
+        // The row was inverted, not negated, so it's one short.
+        h.push(2 * d, high, negative)
+    }
+}
+
+/// Reduces every column to at most two bits, always adding the three that arrive first.
+priv fn Heap.reduce(mut h: Heap, mut g: Aig) -> (Vec<u64>, Vec<u64>) {
+    let width = h.columns.len()
+    for i in 0..width {
+        if bit_of(h.constant, i) { h.columns[i].push(TRUE) }
+    }
+    let first = Vec.filled(width, FALSE)
+    let second = Vec.filled(width, FALSE)
+    for i in 0..width {
+        let bits = h.columns[i].clone()
+        while bits.len() > 2 {
+            let a = g.take_earliest(mut bits)
+            let b = g.take_earliest(mut bits)
+            let c = g.take_earliest(mut bits)
+            let half = g.xor(a, b)
+            bits.push(g.xor(half, c))
+            if i + 1 < width {
+                let both = g.and(a, b)
+                let rest = g.and(half, c)
+                h.columns[i + 1].push(g.or(both, rest))
+            }
+        }
+        if bits.len() > 0 { first[i] = bits[0] }
+        if bits.len() > 1 { second[i] = bits[1] }
+    }
+    (first, second)
+}
+
+/// The sum, modulo 2 to the number of columns.
+pub fn Heap.total(move h: Heap, mut g: Aig, style: Style) -> Vec<u64> {
+    let (x, y) = h.reduce(mut g)
+    add(mut g, x, y, style.slack)
+}
+
+/// The cheapest way found to make a span: where to split it, and how many new steps it takes.
+@derive(Copy)
+priv struct Plan {
+    cost: u64
+    split: u64
+}
+
+/// A prefix step: joins `top..split` and `split-1..bottom` into `top..bottom`.
+@derive(Copy, Eq)
+pub struct Join {
+    pub top: u64
+    pub split: u64
+    pub bottom: u64
+}
+
+const IMPOSSIBLE: u64 = 1_000_000
+
+priv struct Prefix {
+    width: u64
+    /// When each span is ready, by top bit times width plus bottom bit.
+    ready: Map<u64, u64>
+    /// Plans for spans with the current top bit, by bottom bit and deadline.
+    plans: Map<u64, Plan>
+    joins: Vec<Join>
+}
+
+priv fn Prefix.is_ready(p: Prefix, top: u64, bottom: u64, deadline: u64) -> bool {
+    if p.ready.lookup(top * p.width + bottom) is .Some(t) { t <= deadline } else { false }
+}
+
+/// Plans a span that's ready by `deadline`. The lower part has to exist already.
+priv fn Prefix.plan(mut p: Prefix, top: u64, bottom: u64, deadline: u64) -> Plan {
+    if p.is_ready(top, bottom, deadline) { return Plan { cost: 0, split: 0 } }
+    if top == bottom || deadline == 0 { return Plan { cost: IMPOSSIBLE, split: 0 } }
+    let key = deadline * p.width + bottom
+    if p.plans.lookup(key) is .Some(known) { return known }
+    let best = Plan { cost: IMPOSSIBLE, split: 0 }
+    let split = top
+    while split > bottom {
+        if p.is_ready(split - 1, bottom, deadline - 1) {
+            let cost = p.plan(top, split, deadline - 1).cost + 1
+            if cost < best.cost { best = Plan { cost, split } }
+            // Nothing beats a single new step.
+            if cost == 1 { break }
+        }
+        split -= 1
+    }
+    p.plans.insert(key, best)
+    best
+}
+
+priv fn Prefix.join(mut p: Prefix, top: u64, bottom: u64, deadline: u64) {
+    if p.is_ready(top, bottom, deadline) { return }
+    let split = p.plan(top, bottom, deadline).split
+    p.join(top, split, deadline - 1)
+    let high = p.ready.lookup(top * p.width + split) ?? 0
+    let low = p.ready.lookup((split - 1) * p.width + bottom) ?? 0
+    p.ready.insert(top * p.width + bottom, std.num.max(high, low) + 1)
+    p.joins.push(Join { top, split, bottom })
+}
+
+/// The steps that carry from every bit down to bit 0 by `deadline`, or `.None` if there's no way.
+priv fn schedule(arrival: Vec<u64>, deadline: u64) -> Option<Vec<Join>> {
+    let width = arrival.len()
+    let p = Prefix { width, ready: Map.new(), plans: Map.new(), joins: [] }
+    for i in 0..width { p.ready.insert(i * width + i, arrival[i]) }
+    // From the bottom up, because each carry can use the ones below it.
+    for top in 1..width {
+        p.plans = Map.new()
+        if p.plan(top, 0, deadline).cost >= IMPOSSIBLE { return .None }
+        p.join(top, 0, deadline)
+    }
+    .Some(p.joins.clone())
+}
+
+/// The prefix steps of an adder. `arrival` is when each bit is ready, in steps.
+///
+/// Each carry uses as few new steps as the shared deadline allows. With plenty of slack this is a ripple
+/// adder, and with none it's as shallow as the arrival times permit.
+pub fn prefix_steps(arrival: Vec<u64>, slack: u64) -> Vec<Join> {
+    if arrival.len() < 2 { return [] }
+    let deadline: u64 = 0
+    for a in arrival { deadline = std.num.max(deadline, a) }
+    loop (deadline: u64 = deadline) {
+        if schedule(arrival, deadline) is .Some(fastest) {
+            if slack == 0 { break fastest.clone() }
+            break schedule(arrival, deadline + slack) ?? fastest.clone()
+        }
+        continue(deadline + 1)
+    }
+}
+
+/// Adds two numbers of the same width with a prefix adder.
+pub fn add(mut g: Aig, x: Vec<u64>, y: Vec<u64>, slack: u64) -> Vec<u64> {
+    let width = x.len()
+    let half: Vec<u64> = []
+    // Carry generate and propagate over each span, by top bit times width plus bottom bit.
+    let generate: Map<u64, u64> = Map.new()
+    let propagate: Map<u64, u64> = Map.new()
+    let arrival: Vec<u64> = []
+    for i in 0..width {
+        half.push(g.xor(x[i], y[i]))
+        generate.insert(i * width + i, g.and(x[i], y[i]))
+        propagate.insert(i * width + i, half[i])
+        // A step is two levels of logic.
+        if i + 1 < width { arrival.push((std.num.max(g.level_of(x[i]), g.level_of(y[i])) + 1) / 2) }
+    }
+    for j in prefix_steps(arrival, slack) {
+        let high = j.top * width + j.split
+        let low = (j.split - 1) * width + j.bottom
+        let through = propagate.lookup(high) ?? FALSE
+        let rest = g.and(through, generate.lookup(low) ?? FALSE)
+        generate.insert(j.top * width + j.bottom, g.or(generate.lookup(high) ?? FALSE, rest))
+        // Nothing passes through a span that reaches bit 0.
+        if j.bottom > 0 { propagate.insert(j.top * width + j.bottom, g.and(through, propagate.lookup(low) ?? FALSE)) }
+    }
+    let out: Vec<u64> = []
+    for i in 0..width { out.push(if i == 0 { half[0] } else { g.xor(half[i], generate.lookup((i - 1) * width) ?? FALSE) }) }
+    out
+}

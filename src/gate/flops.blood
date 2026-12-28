@@ -1,0 +1,92 @@
+/// Which flops a library offers for each kind of register.
+namespace synth.gate
+
+/// What a register bit needs from its flop.
+@derive(Copy, Eq)
+pub struct FlopNeed {
+    pub negedge: bool
+    /// The value an asynchronous reset loads.
+    pub async_reset: Option<bool>
+}
+
+/// Flops that differ only in size.
+pub struct FlopKind {
+    /// Smallest first. The pins are the clock, the data and, if there's a reset, the pin for it.
+    pub choices: Vec<synth.tech.Match>
+    /// For each choice, pins that have to be held at a level.
+    pub ties: Vec<Vec<(u64, bool)>>
+    /// Whether the output is the inverse of the register.
+    pub is_inverted: bool
+    /// Whether the data pin takes the inverse of what the register loads.
+    pub is_data_inverted: bool
+    /// Whether the clock has to be inverted first, because the library has no flop for this edge.
+    pub is_clock_inverted: bool
+    /// Whether the reset is asserted while its pin is low.
+    pub is_reset_low: bool
+}
+
+pub fn FlopKind.is_same(k: FlopKind, other: FlopKind) -> bool {
+    k.choices[0].cell == other.choices[0].cell && k.choices[0].pins == other.choices[0].pins
+        && k.is_data_inverted == other.is_data_inverted && k.is_clock_inverted == other.is_clock_inverted
+}
+
+/// The flops for a need, smallest first.
+///
+/// A flop with controls the register doesn't need can still be used, because they can be tied off. If
+/// nothing fits, the register can hold its inverse, which swaps set and clear, or use the other edge.
+pub fn find_flop(m: synth.tech.Model, need: FlopNeed) -> Option<FlopKind> {
+    for is_clock_inverted in [false, true] {
+        for is_data_inverted in [false, true] {
+            let value: Option<bool> = if need.async_reset is .Some(v) { .Some(v != is_data_inverted) } else { .None }
+            let .Some(found) = find_exact(m, FlopNeed { negedge: need.negedge != is_clock_inverted, async_reset: value }) else { continue }
+            let is_inverted = found.is_inverted != is_data_inverted
+            return .Some(FlopKind { is_inverted, is_data_inverted, is_clock_inverted, ..found })
+        }
+    }
+    .None
+}
+
+priv fn find_exact(m: synth.tech.Model, need: FlopNeed) -> Option<FlopKind> {
+    let ranked: Vec<(u64, f64, u64)> = []
+    for i in 0..m.library.cells.len() {
+        let c = m.library.cells[i]
+        if c.role is .Storage(s) && fits(c, s, need) { ranked.push((ties(s, need).len(), c.area, i)) }
+    }
+    if ranked.is_empty() { return .None }
+    ranked.sort()
+    let .Storage(first) = m.library.cells[ranked[0].2].role else { return .None }
+    let is_reset_low = if reset_pin(first, need) is .Some(c) { c.active_low } else { false }
+    let out = FlopKind { choices: [], ties: [], is_inverted: first.outputs[0].is_inverted, is_data_inverted: false, is_clock_inverted: false, is_reset_low }
+    for r in ranked {
+        let .Storage(s) = m.library.cells[r.2].role else { continue }
+        // Sizing swaps these for each other, so they have to be wired up the same way.
+        if r.0 != ranked[0].0 || s.outputs[0].is_inverted != out.is_inverted { continue }
+        let pins: Vec<u64> = [s.clock.pin, s.data[0]]
+        if reset_pin(s, need) is .Some(c) {
+            if c.active_low != is_reset_low { continue }
+            pins.push(c.pin)
+        }
+        out.choices.push(synth.tech.Match { cell: r.2, output: s.outputs[0].pin, pins })
+        out.ties.push(ties(s, need))
+    }
+    .Some(out)
+}
+
+/// The control that loads the reset value, as seen at the output.
+priv fn reset_pin(s: synth.tech.Storage, need: FlopNeed) -> Option<synth.tech.Control> {
+    let value = need.async_reset?
+    if value != s.outputs[0].is_inverted { s.set } else { s.clear }
+}
+
+priv fn fits(c: synth.tech.Cell, s: synth.tech.Storage, need: FlopNeed) -> bool {
+    if c.dont_use || s.is_latch || s.data.len() != 1 || s.enable is .Some(_) || s.scan is .Some(_) { return false }
+    s.clock.active_low == need.negedge && (need.async_reset is .None || reset_pin(s, need) is .Some(_))
+}
+
+/// The controls that this register doesn't use, with the level that turns each one off.
+priv fn ties(s: synth.tech.Storage, need: FlopNeed) -> Vec<(u64, bool)> {
+    let used = reset_pin(s, need)
+    let out: Vec<(u64, bool)> = []
+    for c in [s.clear, s.set] { if c is .Some(x) && !(used is .Some(u) && u.pin == x.pin) { out.push((x.pin, x.active_low)) } }
+    out
+}

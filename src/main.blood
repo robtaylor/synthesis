@@ -6,6 +6,14 @@ const USAGE: str = """
            synth format FILE              print an IR file in canonical form
            synth cells LIBERTY...         list the cells of a library and what they do
            synth delays QUERIES LIBERTY...  look up delays; each query is a line 'CELL FROM TO SLEW LOAD'
+           synth map [OPTIONS] FILE OUTPUT LIBERTY...  map an IR file to a Verilog netlist
+
+    options for map:
+           --abc PROGRAM    the ABC to run (default: abc)
+           --period PS      the clock period to aim for (default: as fast as possible)
+           --dont-use NAMES  cells to avoid, separated by commas. A '*' stands for any text
+           --work DIR       keep the files exchanged with ABC in this directory
+           --recipe TEXT    ABC commands to restructure and map the logic, such as '&dch; &nf' (default: try several)
     """
 
 priv fn load(path: str) -> synth.ir.Design needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, synth.ir.SyntaxError } {
@@ -19,72 +27,127 @@ priv fn read_library(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoEr
     std.text.from_utf8(std.compress.gzip.decompress(bytes, std.u64.MAX)?)?
 }
 
-/// Reads Liberty files from argument `first` on, then lists the cells or answers a file of queries.
-/// Returns the exit code.
-priv fn run_library(queries: Option<str>, first: u64) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
+/// Why a command failed, ready to print.
+priv struct Problem { text: str }
+
+/// Reads the Liberty files from argument `first` on.
+priv fn load_model(paths: Vec<str>, avoided: str) -> synth.tech.Model needs { std.sys.Fs } fails { Problem } {
     let library = synth.tech.Library.new()
-    let path = ""
-    let at = first
-    let problem = try {
-        while std.sys.Env.arg(at) is .Some(p) {
-            path = p
-            library.add(read_library(path)?)?
-            at += 1
+    for path in paths {
+        try { library.add(read_library(path)?)? } catch {
+            synth.tech.LibertyError { line, message } => fail Problem { text: if line == 0 { "$path: error: $message" } else { "$path:$line: error: $message" } }
+            std.Malformed { .. } => fail Problem { text: "$path: error: not UTF-8 text" }
+            std.compress.gzip.Error.BadMagic | std.compress.gzip.Error.Corrupt | std.compress.gzip.Error.Truncated
+            | std.compress.gzip.Error.ChecksumMismatch | std.compress.gzip.Error.OutputTooLarge => fail Problem { text: "$path: error: the compressed file is damaged" }
+            std.sys.IoError { kind, .. } => fail Problem { text: "$path: error: $kind" }
         }
-        let model = synth.tech.Model.new(move library)
-        let out = if queries is .Some(q) {
-            path = q.clone()
-            synth.tech.answer(model, std.sys.Fs.read_text(path)?)?
-        } else {
-            synth.tech.list_cells(model)
-        }
-        std.sys.Stdio.write_out(out)?
-        return 0
-    } catch {
-        synth.tech.LibertyError { line, message } => if line == 0 { " error: $message" } else { "$line: error: $message" }
-        std.Malformed { .. } => " error: not UTF-8 text"
-        std.compress.gzip.Error.BadMagic | std.compress.gzip.Error.Corrupt | std.compress.gzip.Error.Truncated
-        | std.compress.gzip.Error.ChecksumMismatch | std.compress.gzip.Error.OutputTooLarge => " error: the compressed file is damaged"
-        std.sys.IoError { kind, .. } => " error: $kind"
     }
-    std.sys.Stdio.eprintln("$path:$problem")
-    1
+    if avoided != "" { library.avoid(avoided.split(",")) }
+    synth.tech.Model.new(move library)
 }
 
-/// Exits with 0 if the file is valid, 1 if it isn't and 2 if the command is wrong.
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio } {
-    let command = std.sys.Env.arg(0) ?? ""
-    let path = std.sys.Env.arg(1) ?? ""
-    let has_third = std.sys.Env.arg(2) is .Some(_)
-    if command == "cells" && path != "" { return run_library(.None, 1) }
-    if command == "delays" && has_third { return run_library(.Some(path), 2) }
-    if path == "" || has_third || (command != "check" && command != "format") {
+/// Lists the cells, or answers a file of queries.
+priv fn run_library(queries: Option<str>, paths: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let model = load_model(paths, "")?
+    let .Some(path) = queries else { return std.sys.Stdio.write_out(synth.tech.list_cells(model))? }
+    let out = try { synth.tech.answer(model, std.sys.Fs.read_text(path)?)? } catch {
+        synth.tech.LibertyError { line, message } => fail Problem { text: "$path:$line: error: $message" }
+        std.Malformed { .. } => fail Problem { text: "$path: error: not UTF-8 text" }
+        _ => ?
+    }
+    std.sys.Stdio.write_out(out)?
+}
+
+/// Reads and checks a design. Prints what the checker found.
+priv fn load_design(path: str) -> synth.ir.Design needs { std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let design = try { load(path)? } catch {
+        synth.ir.SyntaxError { line, message } => fail Problem { text: "$path:$line: error: $message" }
+        std.Malformed { .. } => fail Problem { text: "$path: error: not UTF-8 text" }
+        _ => ?
+    }
+    let findings = synth.ir.check(mut design)
+    for f in findings { std.sys.Stdio.eprintln(f.text()) }
+    if synth.ir.has_errors(findings) { fail Problem { text: "" } }
+    design
+}
+
+/// Words that aren't options, and the value of each option.
+priv struct Arguments {
+    words: Vec<str>
+    options: Map<str, str>
+}
+
+priv fn Arguments.read() -> Arguments needs { std.sys.Env } fails { Problem } {
+    let out = Arguments { words: [], options: Map.new() }
+    let at: u64 = 0
+    while std.sys.Env.arg(at) is .Some(a) {
+        at += 1
+        if !a.starts_with("--") {
+            out.words.push(a)
+            continue
+        }
+        let value = std.sys.Env.arg(at) ?? (fail Problem { text: "$a needs a value" })
+        if a != "--abc" && a != "--dont-use" && a != "--period" && a != "--work" && a != "--recipe" { fail Problem { text: "unknown option $a" } }
+        out.options.insert(a, value)
+        at += 1
+    }
+    out
+}
+
+priv fn run_map(a: Arguments) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { Problem, std.sys.IoError } {
+    let design = load_design(a.words[1])?
+    let model = load_model(a.words.slice(3, a.words.len()), a.options.lookup("--dont-use") ?? "")?
+    if design.modules.len() != 1 { fail Problem { text: "${a.words[1]}: error: only files with one module can be mapped" } }
+    let kept = a.options.lookup("--work")
+    let period = std.num.parse_f64(a.options.lookup("--period") ?? "0") catch { _ => fail Problem { text: "--period needs a number" } }
+    let work = kept.clone() ?? "${std.sys.temp_dir()}/synth-${std.sys.Process.pid()}"
+    std.sys.Fs.make_dir_all(work)?
+    let options = synth.gate.Options { abc: a.options.lookup("--abc") ?? "abc", work: work.clone(), period, recipe: a.options.lookup("--recipe") }
+    let out = try { synth.gate.map(design, move model, move options)? } catch {
+        synth.gate.MapError { node, message } => {
+            let place = if node is .Some(n) { design.place_of(design.modules[0], n) } else { a.words[1].clone() }
+            fail Problem { text: "$place: error: $message" }
+        }
+        synth.gate.FormatError { message } => fail Problem { text: "error: $message" }
+        synth.ir.Loop { .. } => fail Problem { text: "${a.words[1]}: error: combinational loop" }
+        _ => ?
+    }
+    if kept is .None { std.sys.Fs.remove_tree(work)? }
+    std.sys.Fs.write(a.words[2], std.bytes.of_str(out.verilog))?
+    for w in out.warnings { std.sys.Stdio.eprintln(w) }
+    std.sys.Stdio.write_out(out.report)?
+}
+
+priv fn run() -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { Problem, std.sys.IoError } {
+    let a = Arguments.read()?
+    let count = a.words.len()
+    let command = if count > 0 { a.words[0].clone() } else { "" }
+    if command == "cells" && count > 1 { run_library(.None, a.words.slice(1, count))? }
+    else if command == "delays" && count > 2 { run_library(.Some(a.words[1].clone()), a.words.slice(2, count))? }
+    else if command == "map" && count > 3 { run_map(a)? }
+    else if (command == "check" || command == "format") && count == 2 {
+        let design = load_design(a.words[1])?
+        if command == "format" {
+            let text = synth.ir.write(design) catch { synth.ir.Loop { .. } => fail Problem { text: "${a.words[1]}: error: combinational loop" } }
+            std.sys.Stdio.write_out(text)?
+        }
+    } else {
         std.sys.Stdio.eprintln(USAGE.trim())
         return 2
     }
-    try {
-        let design = load(path)?
-        let findings = synth.ir.check(mut design)
-        for f in findings { std.sys.Stdio.eprintln(f.text()) }
-        if synth.ir.has_errors(findings) { return 1 }
-        if command == "format" { std.sys.Stdio.write_out(synth.ir.write(design)?)? }
-        0
-    } catch {
-        synth.ir.SyntaxError { line, message } => {
-            std.sys.Stdio.eprintln("$path:$line: error: $message")
+    0
+}
+
+/// Exits with 0 if it worked, 1 if it didn't and 2 if the command is wrong.
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    provide { std.tasks.PoolTasks } { try { run()? } catch {
+        Problem { text } => {
+            if text != "" { std.sys.Stdio.eprintln(text) }
             1
         }
-        synth.ir.Loop { .. } => {
-            std.sys.Stdio.eprintln("$path: error: combinational loop")
-            1
-        }
-        std.Malformed { .. } => {
-            std.sys.Stdio.eprintln("$path: error: not UTF-8 text")
-            1
-        }
-        std.sys.IoError { kind, .. } => {
+        std.sys.IoError { path, kind, .. } => {
             std.sys.Stdio.eprintln("$path: error: $kind")
             1
         }
-    }
+    } }
 }

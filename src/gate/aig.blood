@@ -1,0 +1,167 @@
+/// An and-inverter graph that remembers which word-level nodes each gate came from.
+///
+/// A literal is a variable times two, plus one if it's inverted. Variable 0 is false.
+namespace synth.gate
+
+pub const FALSE: u64 = 0
+pub const TRUE: u64 = 1
+
+/// Marks a variable that isn't an AND.
+const NO_FANIN: u64 = 0xffff_ffff_ffff_ffff
+/// A gate shared by more word-level nodes than this keeps only the first ones.
+pub const MOST_ORIGINS: u64 = 8
+
+pub struct Aig {
+    /// The operands of each AND, by variable.
+    pub left: Vec<u64>
+    pub right: Vec<u64>
+    /// ANDs between an input and this variable.
+    pub level: Vec<u64>
+    pub inputs: Vec<u64>
+    /// The word-level node that first asked for each variable.
+    pub from: Vec<u64>
+    /// Others that asked for it later.
+    pub also: Map<u64, Vec<u64>>
+    /// The word-level node that new gates belong to.
+    pub current: u64
+    priv known: Map<u64, u64>
+}
+
+pub fn not(lit: u64) -> u64 { lit ^ 1 }
+
+pub fn is_constant(lit: u64) -> bool { lit < 2 }
+
+pub fn flip(lit: u64, when: bool) -> u64 { if when { lit ^ 1 } else { lit } }
+
+pub fn Aig.new() -> Aig {
+    Aig { left: [NO_FANIN], right: [NO_FANIN], level: [0], inputs: [], from: [0], also: Map.new(), current: 0, known: Map.new() }
+}
+
+pub fn Aig.len(g: Aig) -> u64 { g.left.len() }
+
+pub fn Aig.is_and(g: Aig, variable: u64) -> bool { g.left[variable] != NO_FANIN }
+
+pub fn Aig.level_of(g: Aig, lit: u64) -> u64 { g.level[lit >> 1] }
+
+priv fn Aig.add(mut g: Aig, left: u64, right: u64, level: u64) -> u64 {
+    let v = g.left.len()
+    g.left.push(left)
+    g.right.push(right)
+    g.level.push(level)
+    g.from.push(g.current)
+    v * 2
+}
+
+pub fn Aig.input(mut g: Aig) -> u64 {
+    let lit = g.add(NO_FANIN, NO_FANIN, 0)
+    g.inputs.push(lit >> 1)
+    lit
+}
+
+/// Notes that the current word-level node uses an existing gate too.
+priv fn Aig.share(mut g: Aig, variable: u64) {
+    if g.from[variable] == g.current { return }
+    let others = g.also.get_cloned(variable) ?? []
+    if others.len() + 1 >= MOST_ORIGINS || others.contains(g.current) { return }
+    g.also.push_entry(variable, g.current)
+}
+
+pub fn Aig.and(mut g: Aig, x: u64, y: u64) -> u64 {
+    let a = std.num.min(x, y)
+    let b = std.num.max(x, y)
+    if a == FALSE || a == not(b) { return FALSE }
+    if a == TRUE || a == b { return b }
+    let key = (a << 32) | b
+    if g.known.lookup(key) is .Some(v) {
+        g.share(v)
+        return v * 2
+    }
+    let level = std.num.max(g.level[a >> 1], g.level[b >> 1]) + 1
+    let lit = g.add(a, b, level)
+    g.known.insert(key, lit >> 1)
+    lit
+}
+
+pub fn Aig.or(mut g: Aig, x: u64, y: u64) -> u64 { not(g.and(not(x), not(y))) }
+
+pub fn Aig.xor(mut g: Aig, x: u64, y: u64) -> u64 {
+    // Work on uninverted operands, so that x ^ y and x ^ !y share their gates.
+    let a = x & ~1u64
+    let b = y & ~1u64
+    let both = g.and(a, b)
+    let neither = g.and(not(a), not(b))
+    flip(g.and(not(both), not(neither)), ((x ^ y) & 1) == 1)
+}
+
+/// `x` if `c` is true, otherwise `y`.
+pub fn Aig.mux(mut g: Aig, c: u64, x: u64, y: u64) -> u64 {
+    if x == y { return x }
+    if x == not(y) { return g.xor(c, y) }
+    let first = g.and(c, x)
+    let second = g.and(not(c), y)
+    g.or(first, second)
+}
+
+/// The AND of all of them, joining the earliest first.
+pub fn Aig.and_all(mut g: Aig, lits: Vec<u64>) -> u64 {
+    if lits.is_empty() { return TRUE }
+    let left = lits.clone()
+    while left.len() > 1 {
+        // Few operands is the common case, so a linear search for the two earliest is fine there.
+        if left.len() > 16 {
+            left = g.and_pairs(left)
+            continue
+        }
+        let a = g.take_earliest(mut left)
+        let b = g.take_earliest(mut left)
+        left.push(g.and(a, b))
+    }
+    left[0]
+}
+
+/// Joins neighbours after sorting by level.
+priv fn Aig.and_pairs(mut g: Aig, lits: Vec<u64>) -> Vec<u64> {
+    let ranked = [(g.level_of(l), l) for l in lits]
+    ranked.sort()
+    let out: Vec<u64> = []
+    let i: u64 = 0
+    while i < ranked.len() {
+        if i + 1 < ranked.len() { out.push(g.and(ranked[i].1, ranked[i + 1].1)) } else { out.push(ranked[i].1) }
+        i += 2
+    }
+    out
+}
+
+pub fn Aig.or_all(mut g: Aig, lits: Vec<u64>) -> u64 { not(g.and_all([not(l) for l in lits])) }
+
+/// Removes and returns the literal with the lowest level. The list can't be empty.
+pub fn Aig.take_earliest(g: Aig, mut lits: Vec<u64>) -> u64 {
+    let best: u64 = 0
+    for i in 1..lits.len() { if g.level_of(lits[i]) < g.level_of(lits[best]) { best = i } }
+    let out = lits[best]
+    lits[best] = lits[lits.len() - 1]
+    lits.truncate(lits.len() - 1)
+    out
+}
+
+/// Every word-level node that uses this variable.
+pub fn Aig.origins(g: Aig, variable: u64) -> Vec<u64> {
+    let out = [g.from[variable]]
+    if g.also.get_view(variable) is .Some(others) { for o in others { out.push(o) } }
+    out
+}
+
+/// The variables that the outputs depend on.
+pub fn Aig.reached(g: Aig, outputs: Vec<u64>) -> Vec<bool> {
+    let out = Vec.filled(g.len(), false)
+    for l in outputs { out[l >> 1] = true }
+    let v = g.len()
+    while v > 0 {
+        v -= 1
+        if out[v] && g.is_and(v) {
+            out[g.left[v] >> 1] = true
+            out[g.right[v] >> 1] = true
+        }
+    }
+    out
+}
