@@ -1,0 +1,187 @@
+/// Clock domains, crossings and reset release.
+namespace synth.ir
+
+/// Data launched in a clock domain, with one register or clock in it as an example.
+@derive(Copy, Eq)
+pub struct Launch {
+    pub domain: u64
+    pub example: u64
+}
+
+/// A register or gate that captures data launched in a domain not known to be synchronous.
+@derive(Copy, Eq)
+pub struct Crossing {
+    pub node: u64
+    pub domain: u64
+    pub from: Launch
+}
+
+/// A register with an asynchronous reset that isn't known to be released on its clock.
+@derive(Copy, Eq)
+pub struct Unreleased {
+    pub register: u64
+    pub domain: u64
+}
+
+/// Domains are named by the node that starts them.
+pub struct Timing {
+    /// The domain of each clock node.
+    pub domain: Vec<u64>
+    pub crossings: Vec<Crossing>
+    pub unreleased: Vec<Unreleased>
+}
+
+/// What the module's facts say about clocks and resets, indexed for lookup.
+priv struct Constraints {
+    domain: Vec<u64>
+    /// The `clocks sync` facts that cover each domain. Two domains are synchronous if they
+    /// share one. This isn't transitive across facts.
+    sync_facts: Map<u64, Vec<u64>>
+    /// The domains that `release` facts give for each reset.
+    releases: Map<u64, Vec<u64>>
+    /// Answers already worked out, by reset and domain.
+    released: Map<(u64, u64), bool>
+}
+
+priv fn Constraints.new(m: Module, order: Order) -> Constraints {
+    let domain: Vec<u64> = [i for i in 0..m.nodes.len()]
+    for i in order.nodes {
+        if m.nodes[i].op is .Plain(op) && op is .Gate { domain[i] = domain[m.nodes[i].args[0]] }
+    }
+    let c = Constraints { domain, sync_facts: Map.new(), releases: Map.new(), released: Map.new() }
+    for k in 0..m.facts.len() {
+        let args = m.facts[k].args.clone()
+        match m.facts[k].claim {
+            .Clocks(relation) => {
+                if relation is .Sync { for a in args { c.sync_facts.push_entry(c.domain[a], k) } }
+            }
+            .Release => c.releases.push_entry(args[0], c.domain[args[1]])
+            _ => {}
+        }
+    }
+    c
+}
+
+priv fn Constraints.synchronous(c: Constraints, a: u64, b: u64) -> bool {
+    if a == b { return true }
+    let .Some(of_a) = c.sync_facts.get_view(a) else { return false }
+    let .Some(of_b) = c.sync_facts.get_view(b) else { return false }
+    for f in of_a { if of_b.contains(f) { return true } }
+    false
+}
+
+priv fn Constraints.is_released(mut c: Constraints, m: Module, reset: u64, domain: u64) -> bool {
+    if c.released.get_cloned((reset, domain)) is .Some(known) { return known }
+    let answer = c.work_out_release(m, reset, domain)
+    c.released.insert((reset, domain), answer)
+    answer
+}
+
+priv fn Constraints.work_out_release(mut c: Constraints, m: Module, reset: u64, domain: u64) -> bool {
+    let stated = c.releases.get_cloned(reset) ?? []
+    for d in stated { if c.synchronous(d, domain) { return true } }
+    let .Plain(op) = m.nodes[reset].op else { return false }
+    let args = m.nodes[reset].args.clone()
+    match op {
+        // A register's output only changes on its own clock.
+        .AsReset => m.nodes[args[0]].op.is_reg() && c.synchronous(c.domain[m.nodes[args[0]].clock()], domain)
+        .ResetAny => {
+            for a in args { if !c.is_released(m, a, domain) { return false } }
+            true
+        }
+        _ => false
+    }
+}
+
+/// Sets of launches, stored once each because most nodes share theirs with an operand.
+/// Set 0 is empty.
+priv struct LaunchSets {
+    sets: Vec<Vec<Launch>>
+    /// The set for each node.
+    of: Vec<u64>
+    merged: Map<(u64, u64), u64>
+}
+
+priv fn LaunchSets.add(mut s: LaunchSets, move set: Vec<Launch>) -> u64 {
+    s.sets.push(move set)
+    s.sets.len() - 1
+}
+
+/// Keeps one launch per domain, the first one found.
+priv fn LaunchSets.merge(mut s: LaunchSets, a: u64, b: u64) -> u64 {
+    if a == b || b == 0 { return a }
+    if a == 0 { return b }
+    if s.merged.get_cloned((a, b)) is .Some(known) { return known }
+    let set = s.sets[a].clone()
+    for l in s.sets[b] {
+        if !set.any({ x => x.domain == l.domain }) { set.push(l) }
+    }
+    let id = if set.len() == s.sets[a].len() { a } else { s.add(move set) }
+    s.merged.insert((a, b), id)
+    id
+}
+
+/// Where the data on each node was launched. Input ports have no known domain, so they don't count.
+priv fn LaunchSets.new(m: Module, order: Order, domain: Vec<u64>) -> LaunchSets {
+    let s = LaunchSets { sets: [[]], of: Vec.filled<u64>(m.nodes.len(), 0), merged: Map.new() }
+    for i in order.nodes {
+        if m.nodes[i].op.is_reg() {
+            s.of[i] = s.add([Launch { domain: domain[m.nodes[i].clock()], example: i }])
+        } else if m.nodes[i].op is .Plain(op) && op is .ClockLevel {
+            let clock = m.nodes[i].args[0]
+            s.of[i] = s.add([Launch { domain: domain[clock], example: clock }])
+        } else {
+            let set: u64 = 0
+            for a in m.nodes[i].args { set = s.merge(set, s.of[a]) }
+            s.of[i] = set
+        }
+    }
+    s
+}
+
+/// The operands that a node's clock samples.
+priv fn Node.sampled(node: Node) -> Vec<u64> {
+    match node.op {
+        .Reg(_) => {
+            let out: Vec<u64> = [node.next()]
+            if node.enable() is .Some(enable) { out.push(enable) }
+            if node.async_reset() is .None && node.reset() is .Some(reset) { out.push(reset) }
+            out
+        }
+        .Plain(op) => if op is .Gate { [node.args[1]] } else { [] }
+        _ => []
+    }
+}
+
+pub fn Timing.new(m: Module, order: Order) -> Timing {
+    let c = Constraints.new(m, order)
+    let launches = LaunchSets.new(m, order, c.domain)
+    let crossings: Vec<Crossing> = []
+    let unreleased: Vec<Unreleased> = []
+    for i in 0..m.nodes.len() {
+        let sampled = m.nodes[i].sampled()
+        if sampled.len() == 0 { continue }
+        let home = c.domain[m.nodes[i].args[0]]
+        if m.nodes[i].async_reset() is .Some(reset) && !c.is_released(m, reset, home) {
+            unreleased.push(Unreleased { register: i, domain: home })
+        }
+        let set: u64 = 0
+        for a in sampled { set = launches.merge(set, launches.of[a]) }
+        for from in launches.sets[set] {
+            if !c.synchronous(from.domain, home) { crossings.push(Crossing { node: i, domain: home, from }) }
+        }
+    }
+    Timing { domain: c.domain.clone(), crossings, unreleased }
+}
+
+pub fn Timing.warn(t: Timing, m: Module, places: Vec<str>, mut out: Vec<Finding>) {
+    for u in t.unreleased {
+        let clock = m.name_of(u.domain)
+        out.push(m.warning(u.register, places, "${m.name_of(u.register)} has an asynchronous reset, and nothing says it's released on $clock"))
+    }
+    for c in t.crossings {
+        let example = "${m.name_of(c.from.example)} at ${places[m.nodes[c.from.example].from.primary]}"
+        let clocks = "on clock ${m.name_of(c.domain)} captures data from clock ${m.name_of(c.from.domain)}"
+        out.push(m.warning(c.node, places, "${m.name_of(c.node)} $clocks, such as $example"))
+    }
+}

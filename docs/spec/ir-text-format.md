@@ -1,6 +1,6 @@
 # IR specification, version 0
 
-**Status:** Draft for review. Nothing implements it yet.
+**Status:** Approved on 2026-12-28. The reader, writer and checker are in `src/ir/`.
 
 This spec defines the word-level IR and its text format for the [first prototype](../plans/first-prototype.md). It doesn't depend on an implementation language. The gate level isn't covered here, because the prototype hands logic to ABC as XAIGER.
 
@@ -26,9 +26,9 @@ src 1 = 0:1.29-1.33
 src 2 = 0:1.36-1.37
 src 3 = 0:2.37-2.37
 src 4 = 0:2.40-2.40
-src 5 = 0:6.25-6.35
+src 5 = 0:3.39-3.41
 src 6 = 0:6.18-6.35
-src 7 = 0:3.39-3.41
+src 7 = 0:6.25-6.35
 
 module "mac" {
   %0 = input "clk" clock !0
@@ -36,14 +36,15 @@ module "mac" {
   %2 = input "en" u1 !2
   %3 = input "a" s8 !3
   %4 = input "b" s8 !4
-  %5 = reg "acc" s20 clock posedge %0 next %7 enable %2 reset async %1 to 0 init any !7 (6)
-  %6 = sum s21 [+ %5, + %3 * %4] !5
+  %5 = reg "acc" s20 clock posedge %0 next %7 enable %2 reset async %1 to 0 init any !5 (6)
+  %6 = sum s21 [+ %5, + %3 * %4] !7
   %7 = wrap s20 %6 !6
-  output "acc" %5 !7
+  fact #0 = release %1 %0 from designer !1
+  output "acc" %5 !5
 }
 ```
 
-The whole expression is one `sum`, so nothing has to rediscover the multiply-add. The cut from 21 bits to 20 is its own `wrap` node, so a report can say exactly where precision was dropped. The enable and reset stay on the register.
+The whole expression is one `sum`, so nothing has to rediscover the multiply-add. The cut from 21 bits to 20 is its own `wrap` node, so a report can say exactly where precision was dropped. The enable and reset stay on the register. The `release` fact is a designer constraint, not something the RTL says.
 
 ## Values and types
 
@@ -54,15 +55,15 @@ The whole expression is one `sum`, so nothing has to rediscover the multiply-add
 | `clock` | A clock. See [Clocks](#clocks) |
 | `reset low`, `reset high` | A reset signal and the level that asserts it. See [Resets](#resets) |
 
-N is at least 1. Every value has exactly one definition. Apart from registers, a definition can't depend on itself, so a combinational loop is an error.
+N runs from 1 to 65536. Every value has exactly one definition. Apart from registers, a definition can't depend on itself, so a combinational loop is an error.
 
 ## Arithmetic is exact
 
-Arithmetic works on integers, not on bit patterns. Operands can mix widths and signedness, and nothing is extended first. The result type must be able to hold every possible result, or the checker rejects the node. SystemVerilog's context-width rules are resolved by the importer, and appear as explicit `wrap` nodes.
+Arithmetic works on integers, not on bit patterns. Operands can mix widths and signedness, and nothing is extended first. The result type must be able to hold every possible result, or the checker rejects the node. The checker works out the possible results from the operand types, using the exact value of any `const`. It doesn't use facts, or notice that an operand appears twice. SystemVerilog's context-width rules are resolved by the importer, and appear as explicit `wrap` nodes.
 
 | Operation | Meaning |
 |---|---|
-| `sum T [± t, ...]` | Adds and subtracts any number of terms. A term is a value, a constant, or a product `x * y` |
+| `sum T [± t, ...]` | Adds and subtracts any number of terms. A term is a factor or a product of two factors. A factor is a value or an integer |
 | `wrap T x` | Keeps the low bits of `x` and reads them as type `T`. The only operation that can lose bits |
 | `eq`, `ne`, `lt`, `le` | Compare as integers and return `u1` |
 | `shl T x, n`, `shr T x, n` | Multiply by 2^n, or divide by 2^n and round down. `n` is unsigned |
@@ -71,15 +72,15 @@ Arithmetic works on integers, not on bit patterns. Operands can mix widths and s
 
 | Operation | Meaning |
 |---|---|
-| `and`, `or`, `xor`, `not` | Bitwise, on `uN` operands of equal width |
+| `and`, `or`, `xor`, `not` | Bitwise, on `uN` operands of equal width. All but `not` take two or more |
 | `concat`, `slice T x, low` | Join bits, most significant first, or take a range |
 | `const T n` | A constant |
-| `mux c, x, y` | `x` if `c` is 1, otherwise `y` |
+| `mux c, x, y` | `x` if `c` is 1, otherwise `y`. All choices of a select have the same type |
 | `index i [x0, x1, ...] else y` | Pick by position |
 | `priority [c0: x0, c1: x1, ...] else y` | The first true condition wins |
 | `onehot [c0: x0, ...] by #F` | Exactly one condition is true, as stated by fact `#F` |
 
-`onehot` can't exist without its fact. That stops a pass from assuming exclusivity that nobody promised.
+`onehot` can't exist without a `onehot` fact about the same conditions. That stops a pass from assuming exclusivity that nobody promised.
 
 ## Don't-care
 
@@ -117,7 +118,7 @@ fact #3 = clocks sync [%0, %9] from designer !4
 
 ### Crossings
 
-A register that captures data launched in another domain is a crossing, unless a fact says the two clocks are synchronous. The checker lists every crossing. Passes can't move registers or merge logic across one, and can't restructure the logic that feeds one, because a new glitch could be captured.
+A register or `gate` that captures data launched in another domain is a crossing, unless a fact says the two clocks are synchronous. The checker lists every crossing, but it can't tell which domain an input port belongs to, so it doesn't report those. Passes can't move registers or merge logic across one, and can't restructure the logic that feeds one, because a new glitch could be captured.
 
 A register marked `sync` belongs to a synchronizer. Passes can't move, merge, duplicate or remove it, or place logic between it and the next `sync` register.
 
@@ -139,7 +140,7 @@ Logic that drives an asynchronous reset is protected like logic that feeds a cro
 fact #4 = release %1 %0 from designer !2
 ```
 
-The checker lists asynchronous resets that have no `release` fact for the clock of a register they reset.
+The checker lists asynchronous resets that have no `release` fact for the clock of a register they reset. Two cases need no fact. A reset taken straight from a register is released on that register's clock, and a `reset_any` is released on a clock if all its inputs are.
 
 ## Registers
 
@@ -158,7 +159,17 @@ The checker lists asynchronous resets that have no `release` fact for the clock 
 
 An asserted reset wins over the enable, for both kinds of reset. The importer turns RTL where the enable wins over a synchronous reset into explicit logic. A register with two asynchronous controls, such as set and clear, is an error in version 0.
 
+Register names are unique within a module, and so are port names.
+
 ## Facts
+
+| Fact | Meaning |
+|---|---|
+| `exclusive [%a, ...]` | At most one is true |
+| `onehot [%a, ...]` | Exactly one is true |
+| `range %a low high` | `%a` stays within these limits, which are included |
+| `clocks relation [%a, ...]` | How clocks relate. See [Clock domains](#clock-domains) |
+| `release %r %c` | Reset `%r` is released on clock `%c`. See [Resets](#resets) |
 
 ```
 fact #0 = exclusive [%4, %5, %6] from language !9
@@ -171,13 +182,15 @@ Passes ignore a `designer` fact about data, such as `exclusive` or `range`, unle
 
 ## Source locations
 
-Each definition ends with `!N`, its primary source range. Contributors follow in parentheses. A pass that merges nodes must keep the union of their sources. The checker rejects a node without a primary source.
+A source range is `file:line.column-line.column`. Lines and columns start at 1, and the end is included. Each definition ends with `!N`, its primary source range. Contributors follow in parentheses. A pass that merges nodes must keep the union of their sources. The checker rejects a node without a primary source.
 
 Nodes that a pass invents, such as a compressor in an adder tree, take the sources of the nodes they replace.
 
 ## Canonical form
 
-A writer numbers values in file order: input ports in declaration order, then registers, then everything else so that operands come first. Ties are broken by primary source range, then by operation and operands. Only a register may refer to a later value. Source and fact tables are sorted. Reading a canonical file and writing it again gives identical bytes. A reader accepts any order.
+A writer numbers values in file order: input ports in declaration order, then registers, then everything else by levels of logic. Within registers, within each level and within facts, the order is primary source range, then text. A value's text for this purpose shows every fact as `#0`, because facts are numbered last. Facts and then outputs follow the values. Modules are sorted by name, and outputs keep their declaration order. Only a register may refer to a later value.
+
+File and source tables are sorted, without repeats or unused entries. Reading a canonical file and writing it again gives identical bytes. A reader accepts any order within a module, any numbering and any spacing.
 
 Unknown operations, fields and versions are errors.
 

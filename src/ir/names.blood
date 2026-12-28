@@ -1,0 +1,101 @@
+/// How each plain operation is written. The reader, the writer and the checker all use this.
+namespace synth.ir
+
+/// How the operands are laid out in the text.
+@derive(Copy, Eq)
+pub enum Layout {
+    /// `%1, %2`
+    List
+    /// `[%1, %2]`
+    Bracketed
+    /// `%1 [%2, %3] else %4`
+    Indexed
+    /// `[%1: %2, %3: %4] else %5`
+    Cases
+}
+
+/// Which type the text gives, if any.
+@derive(Copy, Eq)
+pub enum Declares { Nothing, DataType, ResetLevel }
+
+@derive(Copy)
+pub struct Form {
+    pub declares: Declares
+    pub least: u64
+    pub most: u64
+    pub layout: Layout
+}
+
+const MANY: u64 = 0xffff_ffff_ffff
+
+priv fn Form.list(declares: Declares, least: u64, most: u64) -> Form { Form { declares, least, most, layout: .List } }
+
+/// A new operation needs an entry here, in `Plain.text` and in the list in `Plain.parse`.
+pub fn Plain.form(op: Plain) -> Form {
+    match op {
+        .Any => Form.list(.DataType, 0, 0)
+        .Wrap => Form.list(.DataType, 1, 1)
+        .Shl | .Shr => Form.list(.DataType, 2, 2)
+        .AsReset => Form.list(.ResetLevel, 1, 1)
+        .Not | .AsClock | .ClockLevel | .ResetLevel => Form.list(.Nothing, 1, 1)
+        .Eq | .Ne | .Lt | .Le | .Gate => Form.list(.Nothing, 2, 2)
+        .Mux | .ClockMux => Form.list(.Nothing, 3, 3)
+        .And | .Or | .Xor => Form.list(.Nothing, 2, MANY)
+        .Concat => Form.list(.Nothing, 1, MANY)
+        .ResetAny => Form { declares: .Nothing, least: 1, most: MANY, layout: .Bracketed }
+        .Index => Form { declares: .Nothing, least: 3, most: MANY, layout: .Indexed }
+        .Priority => Form { declares: .Nothing, least: 3, most: MANY, layout: .Cases }
+    }
+}
+
+/// Whether `n` operands is a legal number. Cases come in pairs, plus the default.
+pub fn Form.takes(f: Form, n: u64) -> bool {
+    n >= f.least && n <= f.most && (!(f.layout is .Cases) || n % 2 == 1)
+}
+
+pub fn Plain.text(op: Plain) -> str {
+    match op {
+        .Any => "any"
+        .Wrap => "wrap"
+        .Eq => "eq"
+        .Ne => "ne"
+        .Lt => "lt"
+        .Le => "le"
+        .Shl => "shl"
+        .Shr => "shr"
+        .And => "and"
+        .Or => "or"
+        .Xor => "xor"
+        .Not => "not"
+        .Concat => "concat"
+        .Mux => "mux"
+        .Index => "index"
+        .Priority => "priority"
+        .Gate => "gate"
+        .ClockMux => "clkmux"
+        .AsClock => "as_clock"
+        .ClockLevel => "clock_level"
+        .AsReset => "as_reset"
+        .ResetLevel => "reset_level"
+        .ResetAny => "reset_any"
+    }
+}
+
+pub fn Plain.parse(word: str) -> Option<Plain> {
+    let all: Vec<Plain> = [
+        .Any, .Wrap, .Eq, .Ne, .Lt, .Le, .Shl, .Shr, .And, .Or, .Xor, .Not, .Concat, .Mux, .Index, .Priority,
+        .Gate, .ClockMux, .AsClock, .ClockLevel, .AsReset, .ResetLevel, .ResetAny,
+    ]
+    for op in all {
+        if op.text() == word { return .Some(op) }
+    }
+    .None
+}
+
+pub fn Relation.text(r: Relation) -> str {
+    match r { .Async => "async", .Sync => "sync", .Exclusive => "exclusive" }
+}
+
+pub fn Origin.text(o: Origin) -> str {
+    match o { .Proof => "proof", .Language => "language", .Designer => "designer" }
+}

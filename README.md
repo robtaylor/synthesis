@@ -2,7 +2,7 @@
 
 An experimental RTL synthesis tool for ASICs, meant for open-source flows that give RTL engineers feedback.
 
-**There's no synthesizer here yet.** The repository holds the design, the research behind it and two small experiments.
+**There's no synthesizer here yet.** So far there's a design, the research behind it, and a reader, writer and checker for the intermediate representation.
 
 The plan rests on three ideas:
 
@@ -13,11 +13,23 @@ The plan rests on three ideas:
 ## Where to start
 
 - [Decision 0001](docs/architecture/decisions/0001-separate-synthesizer-with-its-own-two-level-ir.md) explains the proposed approach and the alternatives.
-- [IR design](docs/architecture/ir.md) describes the proposed representation.
+- [IR specification](docs/spec/ir-text-format.md) defines the word level and its text format.
+- [IR design](docs/architecture/ir.md) shows what's built and what's still proposed.
 - [First prototype](docs/plans/first-prototype.md) is the current plan.
 - [Research notes](docs/research/README.md) cover Yosys, CIRCT, OpenROAD, prjunnamed, the literature and process data.
 
-The prototype will be written in [Blood](https://blood-lang.org), a pre-alpha language. The IR specification won't depend on it.
+## Build
+
+The prototype is written in [Blood](https://blood-lang.org), a pre-alpha language. The IR specification doesn't depend on it. With Blood 0.0.25:
+
+```sh
+mkdir -p build
+blood test
+blood build synth.main -o build/synth
+build/synth check tests/ir/mac.ir
+```
+
+`synth check` reports invalid IR as errors. Clock-domain crossings, resets with no known release clock and reliance on a designer's claims are warnings. `synth format` prints a file in canonical form.
 
 ## Licence
 

@@ -1,0 +1,430 @@
+/// Reads IR text. The result has valid references, but `check` still has to accept it.
+namespace synth.ir
+
+priv struct Parser {
+    text: str
+    cursor: Cursor
+    /// The token that hasn't been used yet.
+    next: Token
+}
+
+/// File numbers mapped to indices, for one kind of object.
+priv struct Numbering {
+    mark: str
+    index: Map<u64, u64>
+}
+
+priv fn Numbering.new(mark: str) -> Numbering { Numbering { mark: mark.clone(), index: Map.new() } }
+
+priv fn Numbering.define(mut n: Numbering, number: u64, line: u64) fails { SyntaxError } {
+    if n.index.contains(number) {
+        fail SyntaxError { line, message: "${n.mark}$number is defined twice" }
+    }
+    n.index.insert(number, n.index.len())
+}
+
+priv fn Numbering.find(n: Numbering, number: u64, line: u64) -> u64 fails { SyntaxError } {
+    match n.index.get_cloned(number) {
+        .Some(i) => i
+        .None => fail SyntaxError { line, message: "${n.mark}$number isn't defined" }
+    }
+}
+
+priv fn Parser.advance(mut p: Parser) fails { SyntaxError } { p.next = p.cursor.token(p.text)? }
+
+priv fn Parser.line(p: Parser) -> u64 { p.next.line }
+
+priv fn Parser.is(p: Parser, text: str) -> bool { !(p.next.kind is .Text) && p.next.text == text }
+
+priv fn Parser.unexpected<T>(p: Parser, wanted: str) -> T fails { SyntaxError } {
+    fail SyntaxError { line: p.line(), message: "expected $wanted, found '${p.next.text}'" }
+}
+
+priv fn Parser.accept(mut p: Parser, text: str) -> bool fails { SyntaxError } {
+    if p.is(text) {
+        p.advance()?
+        true
+    } else {
+        false
+    }
+}
+
+priv fn Parser.expect(mut p: Parser, text: str) fails { SyntaxError } {
+    if !p.accept(text)? { p.unexpected<()>("'$text'")? }
+}
+
+priv fn Parser.take(mut p: Parser, kind: TokenKind, wanted: str) -> str fails { SyntaxError } {
+    if p.next.kind != kind { return p.unexpected<str>(wanted)? }
+    let text = p.next.text.clone()
+    p.advance()?
+    text
+}
+
+priv fn Parser.number(mut p: Parser) -> u64 fails { SyntaxError } {
+    let line = p.line()
+    let text = p.take(.Number, "a number")?
+    std.num.parse_u64(text) catch { _ => fail SyntaxError { line, message: "$text is too large" } }
+}
+
+priv fn Parser.integer(mut p: Parser) -> std.bigint.BigInt fails { SyntaxError } {
+    let line = p.line()
+    let negative = p.accept("-")?
+    let text = p.take(.Number, "an integer")?
+    // Four bits per digit is always enough, so this keeps the value within range.
+    if text.len() * 4 > MAX_WIDTH * 2 { fail SyntaxError { line, message: "an integer is too long" } }
+    let value = std.bigint.BigInt.parse(text) catch { _ => fail SyntaxError { line, message: "$text isn't an integer" } }
+    if negative { value.neg() } else { value }
+}
+
+priv fn Parser.marked(mut p: Parser, mark: str) -> u64 fails { SyntaxError } {
+    p.expect(mark)?
+    p.number()?
+}
+
+priv fn Parser.value(mut p: Parser) -> u64 fails { SyntaxError } { p.marked("%")? }
+
+/// `%1, %2, ...`
+priv fn Parser.values(mut p: Parser) -> Vec<u64> fails { SyntaxError } {
+    let out: Vec<u64> = [p.value()?]
+    while p.accept(",")? { out.push(p.value()?) }
+    out
+}
+
+/// `[%1, %2, ...]`
+priv fn Parser.value_list(mut p: Parser) -> Vec<u64> fails { SyntaxError } {
+    p.expect("[")?
+    let out = p.values()?
+    p.expect("]")?
+    out
+}
+
+/// `[%condition: %value, ...]`, flattened.
+priv fn Parser.cases(mut p: Parser) -> Vec<u64> fails { SyntaxError } {
+    let out: Vec<u64> = []
+    p.expect("[")?
+    loop {
+        out.push(p.value()?)
+        p.expect(":")?
+        out.push(p.value()?)
+        if !p.accept(",")? { break }
+    }
+    p.expect("]")?
+    out
+}
+
+priv fn Parser.reset_level(mut p: Parser) -> Type fails { SyntaxError } {
+    if p.accept("low")? { return .Reset { active_low: true } }
+    if p.accept("high")? { return .Reset { active_low: false } }
+    p.unexpected<Type>("'low' or 'high'")?
+}
+
+priv fn Parser.data_type(mut p: Parser) -> Type fails { SyntaxError } {
+    let line = p.line()
+    let word = p.take(.Word, "a type")?
+    let signed = word.starts_with("s")
+    let digits = word[1..word.len()]
+    let width = std.num.parse_u64(digits) ?? 0
+    if !(signed || word.starts_with("u")) || width == 0 || width > MAX_WIDTH || "$width" != digits {
+        fail SyntaxError { line, message: "'$word' isn't a data type. Widths run from 1 to $MAX_WIDTH" }
+    }
+    .Data { signed, width }
+}
+
+priv fn Parser.any_type(mut p: Parser) -> Type fails { SyntaxError } {
+    if p.accept("clock")? { return .Clock }
+    if p.accept("reset")? { return p.reset_level()? }
+    p.data_type()?
+}
+
+/// `!1 (2, 3)`
+priv fn Parser.provenance(mut p: Parser) -> Provenance fails { SyntaxError } {
+    if !p.is("!") {
+        fail SyntaxError { line: p.line(), message: "missing source location. Every object needs one, written !N" }
+    }
+    let primary = p.marked("!")?
+    let others: Vec<u64> = []
+    if p.accept("(")? {
+        loop {
+            others.push(p.number()?)
+            if !p.accept(",")? { break }
+        }
+        p.expect(")")?
+    }
+    Provenance { primary, others }
+}
+
+priv fn Parser.factor(mut p: Parser, mut args: Vec<u64>) -> Factor fails { SyntaxError } {
+    if p.is("%") {
+        args.push(p.value()?)
+        return .Arg(args.len() - 1)
+    }
+    .Lit(p.integer()?)
+}
+
+priv fn Parser.sum(mut p: Parser, mut args: Vec<u64>) -> Vec<Term> fails { SyntaxError } {
+    let terms: Vec<Term> = []
+    p.expect("[")?
+    loop {
+        let negative = p.accept("-")?
+        if !negative { p.expect("+")? }
+        let left = p.factor(mut args)?
+        let right: Option<Factor> = if p.accept("*")? { .Some(p.factor(mut args)?) } else { .None }
+        terms.push(Term { negative, left, right })
+        if !p.accept(",")? { break }
+    }
+    p.expect("]")?
+    terms
+}
+
+/// Everything after the register's type.
+priv fn Parser.register(mut p: Parser, name: str, mut args: Vec<u64>) -> Register fails { SyntaxError } {
+    p.expect("clock")?
+    let negedge = p.accept("negedge")?
+    if !negedge { p.expect("posedge")? }
+    args.push(p.value()?)
+    p.expect("next")?
+    args.push(p.value()?)
+    let has_enable = p.accept("enable")?
+    if has_enable { args.push(p.value()?) }
+    let reset: Option<ResetUse> = .None
+    if p.accept("reset")? {
+        let is_async = p.accept("async")?
+        if !is_async { p.expect("sync")? }
+        args.push(p.value()?)
+        p.expect("to")?
+        reset = .Some(ResetUse { is_async, value: p.integer()? })
+    }
+    p.expect("init")?
+    let init: Option<std.bigint.BigInt> = if p.accept("any")? { .None } else { .Some(p.integer()?) }
+    let is_sync = p.accept("sync")?
+    Register { name: name.clone(), negedge, has_enable, reset, init, is_sync }
+}
+
+priv fn Parser.plain(mut p: Parser, op: Plain, mut args: Vec<u64>) -> Type fails { SyntaxError } {
+    let line = p.line()
+    let form = op.form()
+    let ty: Type = match form.declares {
+        .Nothing => .Unknown
+        .DataType => p.data_type()?
+        .ResetLevel => p.reset_level()?
+    }
+    match form.layout {
+        .List => if form.most > 0 { args = p.values()? }
+        .Bracketed => args = p.value_list()?
+        .Indexed => {
+            args.push(p.value()?)
+            for v in p.value_list()? { args.push(v) }
+            p.expect("else")?
+            args.push(p.value()?)
+        }
+        .Cases => {
+            args = p.cases()?
+            p.expect("else")?
+            args.push(p.value()?)
+        }
+    }
+    if !form.takes(args.len()) {
+        fail SyntaxError { line, message: "wrong number of operands for ${op.text()}" }
+    }
+    ty
+}
+
+priv fn Parser.node(mut p: Parser) -> Node fails { SyntaxError } {
+    let line = p.line()
+    let word = p.take(.Word, "an operation")?
+    let args: Vec<u64> = []
+    let ty: Type = .Unknown
+    let op: Op = match word {
+        "input" => {
+            let name = p.take(.Text, "a port name")?
+            ty = p.any_type()?
+            .Input(name)
+        }
+        "const" => {
+            ty = p.data_type()?
+            .Const(p.integer()?)
+        }
+        "sum" => {
+            ty = p.data_type()?
+            .Sum(p.sum(mut args)?)
+        }
+        "slice" => {
+            ty = p.data_type()?
+            args.push(p.value()?)
+            p.expect(",")?
+            .Slice(p.number()?)
+        }
+        "onehot" => {
+            args = p.cases()?
+            p.expect("by")?
+            .Onehot(p.marked("#")?)
+        }
+        "reg" => {
+            let name = p.take(.Text, "a register name")?
+            ty = p.data_type()?
+            .Reg(p.register(name, mut args)?)
+        }
+        _ => {
+            let .Some(plain) = Plain.parse(word) else {
+                fail SyntaxError { line, message: "unknown operation '$word'" }
+            }
+            ty = p.plain(plain, mut args)?
+            .Plain(plain)
+        }
+    }
+    let from = p.provenance()?
+    Node { op, ty, args, from }
+}
+
+priv fn Parser.fact(mut p: Parser) -> Fact fails { SyntaxError } {
+    let line = p.line()
+    let word = p.take(.Word, "a fact")?
+    let args: Vec<u64> = []
+    let claim: Claim = match word {
+        "exclusive" => {
+            args = p.value_list()?
+            .Exclusive
+        }
+        "onehot" => {
+            args = p.value_list()?
+            .Onehot
+        }
+        "range" => {
+            args.push(p.value()?)
+            let low = p.integer()?
+            let high = p.integer()?
+            .Range { low, high }
+        }
+        "clocks" => {
+            let relation: Relation = if p.accept("async")? { .Async } else if p.accept("sync")? { .Sync } else {
+                p.expect("exclusive")?
+                .Exclusive
+            }
+            args = p.value_list()?
+            .Clocks(relation)
+        }
+        "release" => {
+            args.push(p.value()?)
+            args.push(p.value()?)
+            .Release
+        }
+        _ => fail SyntaxError { line, message: "unknown fact '$word'" }
+    }
+    p.expect("from")?
+    let origin: Origin = if p.accept("proof")? { .Proof } else if p.accept("language")? { .Language } else {
+        p.expect("designer")?
+        .Designer
+    }
+    Fact { claim, args, origin, from: p.provenance()? }
+}
+
+/// The line each object of a module starts on, for errors about references.
+priv struct Lines {
+    nodes: Vec<u64>
+    facts: Vec<u64>
+    outputs: Vec<u64>
+}
+
+priv fn resolve_sources(mut from: Provenance, sources: Numbering, line: u64) fails { SyntaxError } {
+    from.primary = sources.find(from.primary, line)?
+    for i in 0..from.others.len() { from.others[i] = sources.find(from.others[i], line)? }
+}
+
+priv fn resolve_args(mut args: Vec<u64>, values: Numbering, line: u64) fails { SyntaxError } {
+    for i in 0..args.len() { args[i] = values.find(args[i], line)? }
+}
+
+/// References are read as the file's own numbers, then resolved to indices at the end.
+priv fn Parser.module(mut p: Parser, sources: Numbering) -> Module fails { SyntaxError } {
+    let m = Module { name: p.take(.Text, "a module name")?, nodes: [], facts: [], outputs: [] }
+    let values = Numbering.new("%")
+    let facts = Numbering.new("#")
+    let lines = Lines { nodes: [], facts: [], outputs: [] }
+    p.expect("{")?
+    while !p.accept("}")? {
+        let line = p.line()
+        if p.accept("%")? {
+            values.define(p.number()?, line)?
+            p.expect("=")?
+            m.nodes.push(p.node()?)
+            lines.nodes.push(line)
+        } else if p.accept("fact")? {
+            facts.define(p.marked("#")?, line)?
+            p.expect("=")?
+            m.facts.push(p.fact()?)
+            lines.facts.push(line)
+        } else if p.accept("output")? {
+            let name = p.take(.Text, "a port name")?
+            let value = p.value()?
+            m.outputs.push(Output { name, value, from: p.provenance()? })
+            lines.outputs.push(line)
+        } else {
+            p.unexpected<()>("a value, a fact, an output or '}'")?
+        }
+    }
+    for i in 0..m.nodes.len() {
+        let line = lines.nodes[i]
+        resolve_args(mut m.nodes[i].args, values, line)?
+        resolve_sources(mut m.nodes[i].from, sources, line)?
+        if m.nodes[i].op is .Onehot(number) { m.nodes[i].op = .Onehot(facts.find(number, line)?) }
+    }
+    for i in 0..m.facts.len() {
+        resolve_args(mut m.facts[i].args, values, lines.facts[i])?
+        resolve_sources(mut m.facts[i].from, sources, lines.facts[i])?
+    }
+    for i in 0..m.outputs.len() {
+        m.outputs[i].value = values.find(m.outputs[i].value, lines.outputs[i])?
+        resolve_sources(mut m.outputs[i].from, sources, lines.outputs[i])?
+    }
+    m
+}
+
+/// `0:1.24-1.26`. The file number isn't resolved yet.
+priv fn Parser.source(mut p: Parser) -> Source fails { SyntaxError } {
+    let at = p.line()
+    let file = p.number()?
+    p.expect(":")?
+    let line = p.number()?
+    p.expect(".")?
+    let column = p.number()?
+    p.expect("-")?
+    let end_line = p.number()?
+    p.expect(".")?
+    let end_column = p.number()?
+    if line == 0 || column == 0 || end_column == 0 || (end_line, end_column) < (line, column) {
+        fail SyntaxError { line: at, message: "a source range is empty or starts at 0" }
+    }
+    Source { file, line, column, end_line, end_column }
+}
+
+pub fn read(text: str) -> Design fails { SyntaxError } {
+    let cursor = Cursor { at: 0, line: 1 }
+    let first = cursor.token(text)?
+    let p = Parser { text: text.clone(), cursor, next: first }
+    let d = Design { files: [], sources: [], modules: [] }
+    let files = Numbering.new("file ")
+    let sources = Numbering.new("!")
+    p.expect("ir")?
+    let line = p.line()
+    if p.number()? != 0 { fail SyntaxError { line, message: "only version 0 is supported" } }
+    while p.is("file") || p.is("src") {
+        let line = p.line()
+        if p.accept("file")? {
+            files.define(p.number()?, line)?
+            d.files.push(p.take(.Text, "a file name")?)
+        } else {
+            p.expect("src")?
+            sources.define(p.number()?, line)?
+            p.expect("=")?
+            let source = p.source()?
+            source.file = files.find(source.file, line)?
+            d.sources.push(source)
+        }
+    }
+    while !(p.next.kind is .End) {
+        p.expect("module")?
+        d.modules.push(p.module(sources)?)
+    }
+    if d.modules.len() == 0 { fail SyntaxError { line: p.line(), message: "the file has no module" } }
+    d
+}

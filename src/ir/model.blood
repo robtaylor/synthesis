@@ -1,0 +1,185 @@
+/// The word-level IR. docs/spec/ir-text-format.md defines what everything here means.
+namespace synth.ir
+
+/// The widest value allowed. It keeps every intermediate range well inside what `BigInt` holds.
+pub const MAX_WIDTH: u64 = 65536
+
+@derive(Copy, Eq)
+pub enum Type {
+    Data { signed: bool, width: u64 }
+    Clock
+    Reset { active_low: bool }
+    /// Not inferred yet, or can't be because the node is malformed.
+    Unknown
+}
+
+@derive(Copy, Eq)
+pub enum Relation { Async, Sync, Exclusive }
+
+/// Who vouches for a fact.
+@derive(Copy, Eq)
+pub enum Origin { Proof, Language, Designer }
+
+/// One side of a product: a position in the node's `args`, or a constant.
+pub enum Factor {
+    Arg(u64)
+    Lit(std.bigint.BigInt)
+}
+
+pub struct Term {
+    pub negative: bool
+    pub left: Factor
+    pub right: Option<Factor>
+}
+
+pub struct ResetUse {
+    pub is_async: bool
+    pub value: std.bigint.BigInt
+}
+
+/// The node's `args` hold the clock and next value, then the enable and the reset if present.
+/// Read them with `Node.clock` and the functions beside it.
+pub struct Register {
+    pub name: str
+    pub negedge: bool
+    pub has_enable: bool
+    pub reset: Option<ResetUse>
+    /// `.None` is `init any`.
+    pub init: Option<std.bigint.BigInt>
+    pub is_sync: bool
+}
+
+/// Operations whose only content is their operands.
+@derive(Copy, Eq)
+pub enum Plain {
+    Any
+    Wrap
+    Eq, Ne, Lt, Le
+    Shl, Shr
+    And, Or, Xor, Not
+    Concat
+    Mux
+    /// Selector, choices, then the default.
+    Index
+    /// Condition and value pairs, then the default.
+    Priority
+    Gate, ClockMux, AsClock, ClockLevel
+    AsReset, ResetLevel, ResetAny
+}
+
+pub enum Op {
+    Input { name: str }
+    Const { value: std.bigint.BigInt }
+    Sum { terms: Vec<Term> }
+    Slice { low: u64 }
+    /// Condition and value pairs. `fact` indexes the module's facts.
+    Onehot { fact: u64 }
+    Reg { reg: Register }
+    Plain { op: Plain }
+}
+
+/// Where an object came from: an index into the source table, plus other contributors.
+pub struct Provenance {
+    pub primary: u64
+    pub others: Vec<u64>
+}
+
+pub struct Node {
+    pub op: Op
+    pub ty: Type
+    /// Indices into the module's nodes.
+    pub args: Vec<u64>
+    pub from: Provenance
+}
+
+pub enum Claim {
+    /// At most one is true.
+    Exclusive
+    /// Exactly one is true.
+    Onehot
+    Range { low: std.bigint.BigInt, high: std.bigint.BigInt }
+    Clocks { relation: Relation }
+    /// A reset, then the clock that its release is timed to.
+    Release
+}
+
+pub struct Fact {
+    pub claim: Claim
+    pub args: Vec<u64>
+    pub origin: Origin
+    pub from: Provenance
+}
+
+pub struct Output {
+    pub name: str
+    pub value: u64
+    pub from: Provenance
+}
+
+pub struct Module {
+    pub name: str
+    pub nodes: Vec<Node>
+    pub facts: Vec<Fact>
+    pub outputs: Vec<Output>
+}
+
+/// A source range. Lines and columns start at 1 and the end is included.
+@derive(Copy, Eq, Ord)
+pub struct Source {
+    pub file: u64
+    pub line: u64
+    pub column: u64
+    pub end_line: u64
+    pub end_column: u64
+}
+
+pub struct Design {
+    pub files: Vec<str>
+    pub sources: Vec<Source>
+    pub modules: Vec<Module>
+}
+
+pub fn Type.bit() -> Type { .Data { signed: false, width: 1 } }
+
+pub fn Type.text(t: Type) -> str {
+    match t {
+        .Data { signed, width } => if signed { "s$width" } else { "u$width" }
+        .Clock => "clock"
+        .Reset { active_low } => if active_low { "reset low" } else { "reset high" }
+        .Unknown => "unknown"
+    }
+}
+
+pub fn Type.is_data(t: Type) -> bool { t is .Data { .. } }
+
+pub fn Type.width(t: Type) -> u64 {
+    match t { .Data { width, .. } => width, _ => 1 }
+}
+
+pub fn Op.is_reg(op: Op) -> bool { op is .Reg { .. } }
+
+pub fn Op.is_input(op: Op) -> bool { op is .Input { .. } }
+
+/// These read a register's operands.
+pub fn Node.clock(n: Node) -> u64 { n.args[0] }
+
+pub fn Node.next(n: Node) -> u64 { n.args[1] }
+
+pub fn Node.enable(n: Node) -> Option<u64> {
+    if n.op is .Reg(reg) && reg.has_enable { .Some(n.args[2]) } else { .None }
+}
+
+/// The reset signal, for either kind of reset.
+pub fn Node.reset(n: Node) -> Option<u64> {
+    if n.op is .Reg(reg) && reg.reset is .Some(_) { .Some(n.args[n.args.len() - 1]) } else { .None }
+}
+
+pub fn Node.async_reset(n: Node) -> Option<u64> {
+    if n.op is .Reg(reg) && reg.reset is .Some(reset) && reset.is_async { n.reset() } else { .None }
+}
+
+/// Whether the user has to allow this fact before a pass can rely on it. That covers what a
+/// designer claims about data. Clock and reset facts always apply.
+pub fn Fact.needs_permission(f: Fact) -> bool {
+    f.origin is .Designer && !(f.claim is .Clocks(_) | .Release)
+}

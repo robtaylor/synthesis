@@ -1,0 +1,280 @@
+/// Run from the repository root, because the tests read tests/ir.
+namespace synth.ir
+
+priv fn canonical(text: str) -> str fails { SyntaxError, Loop } { write(read(text)?)? }
+
+/// Everything `check` or `read` says about a module body. It can use sources !0 to !2.
+priv fn findings(body: str) -> str fails { SyntaxError } {
+    let d = read("ir 0\nfile 0 \"t.sv\"\nsrc 0 = 0:1.1-1.1\nsrc 1 = 0:2.1-2.1\nsrc 2 = 0:3.1-3.1\nmodule \"t\" {\n$body\n}")?
+    std.text.join([f.text() for f in check(mut d)], "\n")
+}
+
+/// Ports that the cases below share.
+const PORTS: str = "%0 = input \"c\" clock !0 %1 = input \"d\" clock !0 %2 = input \"r\" reset low !0 %3 = input \"b\" u1 !0 %4 = input \"x\" u8 !0 %5 = input \"y\" s8 !0\n"
+
+priv fn problem(body: str) -> str {
+    try { findings("$PORTS$body")? } catch { SyntaxError { line, message } => "syntax, line $line: $message" }
+}
+
+/// Moves every node, fact and source to a random place, keeping ports in order.
+priv fn shuffle(d: Design, mut t: std.rand.Rng) -> Design {
+    let out = Design { files: d.files.clone(), sources: [], modules: [] }
+    let source_at = permutation(d.sources.len(), mut t)
+    let source_to = inverse(source_at)
+    out.sources = [d.sources[i] for i in source_at]
+    for m in d.modules {
+        let nodes = permutation(m.nodes.len(), mut t)
+        // Inputs keep their order because it's part of the design.
+        let inputs: Vec<u64> = [i for i in 0..m.nodes.len() if m.nodes[i].op.is_input()]
+        let next: u64 = 0
+        for k in 0..nodes.len() {
+            if m.nodes[nodes[k]].op.is_input() {
+                nodes[k] = inputs[next]
+                next += 1
+            }
+        }
+        let node_to = inverse(nodes)
+        let facts = permutation(m.facts.len(), mut t)
+        let fact_to = inverse(facts)
+        let moved = Module { name: m.name.clone(), nodes: [], facts: [], outputs: m.outputs.clone() }
+        for i in nodes {
+            let node = m.nodes[i].clone()
+            for k in 0..node.args.len() { node.args[k] = node_to[node.args[k]] }
+            if node.op is .Onehot(fact) { node.op = .Onehot(fact_to[fact]) }
+            move_source(mut node.from, source_to)
+            moved.nodes.push(move node)
+        }
+        for i in facts {
+            let fact = m.facts[i].clone()
+            for k in 0..fact.args.len() { fact.args[k] = node_to[fact.args[k]] }
+            move_source(mut fact.from, source_to)
+            moved.facts.push(move fact)
+        }
+        for i in 0..moved.outputs.len() {
+            moved.outputs[i].value = node_to[moved.outputs[i].value]
+            move_source(mut moved.outputs[i].from, source_to)
+        }
+        out.modules.push(move moved)
+    }
+    out
+}
+
+priv fn move_source(mut from: Provenance, to: Vec<u64>) {
+    from.primary = to[from.primary]
+    for i in 0..from.others.len() { from.others[i] = to[from.others[i]] }
+}
+
+priv fn permutation(n: u64, mut t: std.rand.Rng) -> Vec<u64> {
+    let out: Vec<u64> = [i for i in 0..n]
+    t.shuffle(mut out)
+    out
+}
+
+priv fn inverse(p: Vec<u64>) -> Vec<u64> {
+    let out = Vec.filled<u64>(p.len(), 0)
+    for i in 0..p.len() { out[p[i]] = i }
+    out
+}
+
+const FILES: [str; 2] = ["tests/ir/mac.ir", "tests/ir/everything.ir"]
+
+test "canonical files survive a read and write unchanged" {
+    provide { std.sys.SystemFs } {
+        for path in FILES {
+            let text = std.sys.Fs.read_text(path)?
+            let d = read(text)?
+            assert !has_errors(check(mut d))
+            std.test.assert_eq(path, write(d)?, text)
+        }
+    }
+}
+
+test "the order of the input doesn't change the output" (seed: u64) {
+    let t = std.rand.seeded(seed)
+    provide { std.sys.SystemFs } {
+        for path in FILES {
+            let text = std.sys.Fs.read_text(path)?
+            std.test.assert_eq(path, write(shuffle(read(text)?, mut t))?, text)
+        }
+    }
+}
+
+test "unused and repeated sources are dropped" {
+    let text = "ir 0 file 4 \"b\" file 2 \"a\" src 9 = 4:1.1-1.1 src 8 = 4:1.1-1.1 src 7 = 2:5.1-5.1 module \"t\" { %7 = input \"i\" u1 !9 (8, 9) output \"o\" %7 !8 }"
+    std.test.assert_eq("text", canonical(text)?,
+        "ir 0\nfile 0 \"b\"\nsrc 0 = 0:1.1-1.1\n\nmodule \"t\" {\n  %0 = input \"i\" u1 !0\n  output \"o\" %0 !0\n}\n")
+}
+
+/// A module body, and part of what has to be reported about it.
+priv struct Case { body: str, wanted: str }
+
+test "malformed graphs are rejected" {
+    let cases: Vec<Case> = [
+        // Text
+        Case { body: "%6 = not %3", wanted: "missing source location" },
+        Case { body: "%6 = not %3 !9", wanted: "!9 isn't defined" },
+        Case { body: "%6 = not %3 !0 (9)", wanted: "!9 isn't defined" },
+        Case { body: "%6 = not %9 !0", wanted: "%9 isn't defined" },
+        Case { body: "%3 = not %3 !0", wanted: "%3 is defined twice" },
+        Case { body: "%6 = nand %3, %3 !0", wanted: "unknown operation 'nand'" },
+        Case { body: "%6 = eq %3 !0", wanted: "wrong number of operands" },
+        Case { body: "%6 = not %3, %3 !0", wanted: "wrong number of operands" },
+        Case { body: "%6 = wrap u0 %4 !0", wanted: "isn't a data type" },
+        Case { body: "%6 = wrap u08 %4 !0", wanted: "isn't a data type" },
+        Case { body: "%6 = wrap u65537 %4 !0", wanted: "isn't a data type" },
+        Case { body: "%6 = wrap clock %4 !0", wanted: "isn't a data type" },
+        Case { body: "fact #0 = likely [%3] from proof !0", wanted: "unknown fact 'likely'" },
+        Case { body: "fact #0 = exclusive [%3] from hope !0", wanted: "expected 'designer'" },
+        Case { body: "%6 = onehot [%3: %4] by #0 !0", wanted: "#0 isn't defined" },
+        Case { body: "%6 = input \"z", wanted: "raw control character" },
+        // Exact arithmetic
+        Case { body: "%6 = sum u8 [+ %4, + 1] !1", wanted: "t.sv:2.1: error: sum: the result can be anything from 1 to 256, which u8 can't hold" },
+        Case { body: "%6 = sum u9 [+ %4, + %5] !1", wanted: "from -128 to 382" },
+        Case { body: "%6 = sum u16 [+ %4 * %5] !1", wanted: "from -32640 to 32385" },
+        Case { body: "%6 = sum u8 [- %4] !1", wanted: "from -255 to 0" },
+        Case { body: "%6 = shl u8 %4, %3 !1", wanted: "from 0 to 510" },
+        Case { body: "%6 = input \"n\" u32 !0 %7 = shl u99 %4, %6 !1", wanted: "wider than 65536 bits" },
+        Case { body: "%6 = shr s6 %5, %3 !1", wanted: "from -128 to 127" },
+        Case { body: "%6 = const u8 256 !1", wanted: "constant 256 doesn't fit in u8" },
+        // Types
+        Case { body: "%6 = xor %4, %3 !1", wanted: "different types, u8 and u1" },
+        Case { body: "%6 = not %5 !1", wanted: "operand 1 is s8, but this needs unsigned data" },
+        Case { body: "%6 = and %0, %0 !1", wanted: "operand 1 is clock" },
+        Case { body: "%6 = wrap u1 %0 !1", wanted: "operand 1 is clock" },
+        Case { body: "%6 = eq %0, %1 !1", wanted: "operand 1 is clock" },
+        Case { body: "%6 = concat %2, %3 !1", wanted: "operand 1 is reset low" },
+        Case { body: "%6 = mux %3, %0, %1 !1", wanted: "a choice is clock" },
+        Case { body: "%6 = mux %4, %4, %4 !1", wanted: "needs a u1 condition" },
+        Case { body: "%6 = mux %3, %4, %5 !1", wanted: "different types, u8 and s8" },
+        Case { body: "%6 = index %5 [%4] else %4 !1", wanted: "needs an unsigned position" },
+        Case { body: "%6 = index %4 [%4, %5] else %4 !1", wanted: "different types" },
+        Case { body: "%6 = priority [%4: %4] else %4 !1", wanted: "needs a u1 condition" },
+        Case { body: "%6 = priority [%3: %4] else %5 !1", wanted: "different types" },
+        Case { body: "%6 = slice u4 %4, 5 !1", wanted: "reaches past the end of a u8" },
+        Case { body: "%6 = gate %3, %3 !1", wanted: "needs a clock" },
+        Case { body: "%6 = gate %0, %4 !1", wanted: "needs a u1 enable" },
+        Case { body: "%6 = clkmux %3, %0, %3 !1", wanted: "operand 3 is u1, but this needs a clock" },
+        Case { body: "%6 = as_clock %4 !1", wanted: "needs a u1" },
+        Case { body: "%6 = clock_level %3 !1", wanted: "needs a clock" },
+        Case { body: "%6 = as_reset low %4 !1", wanted: "needs a u1" },
+        Case { body: "%6 = reset_level %3 !1", wanted: "needs a reset" },
+        Case { body: "%6 = reset_any [%2, %3] !1", wanted: "operand 2 is u1, but this needs a reset" },
+        // Registers
+        Case { body: "%6 = reg \"q\" u8 clock posedge %3 next %4 init any !1", wanted: "q: operand 1 is u1, but this needs a clock" },
+        Case { body: "%6 = reg \"q\" u8 clock posedge %0 next %5 init any !1", wanted: "next value is s8, but the register is u8" },
+        Case { body: "%6 = reg \"q\" u8 clock posedge %0 next %4 enable %4 init any !1", wanted: "needs a u1 enable" },
+        Case { body: "%6 = reg \"q\" u8 clock posedge %0 next %4 reset sync %3 to 0 init any !1", wanted: "needs a reset" },
+        Case { body: "%6 = reg \"q\" u8 clock posedge %0 next %4 reset sync %2 to -1 init any !1", wanted: "reset value -1 doesn't fit" },
+        Case { body: "%6 = reg \"q\" u8 clock posedge %0 next %4 init 256 !1", wanted: "initial value 256 doesn't fit" },
+        Case { body: "%6 = reg \"q\" u8 clock posedge %0 next %4 !1", wanted: "expected 'init'" },
+        // Facts
+        Case { body: "fact #0 = exclusive [%3] from proof !0 %6 = onehot [%3: %4] by #0 !1", wanted: "doesn't say that exactly one" },
+        Case { body: "%7 = not %3 !0 fact #0 = onehot [%3, %7] from proof !0 %6 = onehot [%3: %4] by #0 !1", wanted: "doesn't say that exactly one" },
+        Case { body: "fact #0 = range %4 0 256 from proof !1", wanted: "fact: the range goes beyond u8" },
+        Case { body: "fact #0 = range %4 2 1 from proof !1", wanted: "fact: the range is empty" },
+        Case { body: "fact #0 = clocks sync [%0] from designer !1", wanted: "at least two clocks" },
+        Case { body: "fact #0 = clocks sync [%0, %3] from designer !1", wanted: "operand 2 is u1, but this needs a clock" },
+        Case { body: "fact #0 = release %0 %2 from designer !1", wanted: "operand 1 is clock, but this needs a reset" },
+        Case { body: "fact #0 = exclusive [%4] from proof !1", wanted: "operand 1 is u8" },
+        // Structure
+        Case { body: "%6 = not %7 !1 %7 = not %6 !2", wanted: "combinational loop: not at t.sv" },
+        Case { body: "%6 = as_clock %7 !1 %7 = clock_level %6 !2", wanted: "combinational loop" },
+        Case { body: "%6 = input \"x\" u1 !1", wanted: "t.sv:2.1: error: this name is already used" },
+        Case { body: "output \"x\" %3 !1", wanted: "port x is already used" },
+        Case { body: "%6 = reg \"q\" u8 clock posedge %0 next %4 init 0 !1 %7 = reg \"q\" u8 clock posedge %0 next %4 init 0 !1", wanted: "already used" },
+    ]
+    for c in cases {
+        let got = problem(c.body)
+        if !std.text.contains(got, c.wanted) || !(std.text.contains(got, "error") || got.starts_with("syntax")) {
+            std.test.assert_eq(c.body, got, c.wanted)
+        }
+    }
+}
+
+test "valid edge cases are accepted" {
+    let bodies: Vec<str> = [
+        "%6 = sum u9 [+ %4, + 1] !1",
+        "%6 = sum s9 [- %4] !1",
+        "%6 = sum s1 [- %3] !1",
+        "%6 = const u8 3 !1 %7 = shl u11 %4, %6 !1",
+        "%6 = input \"n\" u64 !0 %7 = shr s8 %5, %6 !1",
+        "%6 = slice u1 %4, 7 !1",
+        "%6 = const s1 -1 !1",
+        "%6 = wrap u65536 %4 !1",
+        // A register breaks a loop, and its operands can come later.
+        "%6 = reg \"q\" u1 clock posedge %0 next %7 init 0 !1 %7 = not %6 !1",
+    ]
+    for body in bodies { std.test.assert_eq(body, problem(body), "") }
+}
+
+test "crossings, resets and claims are reported" {
+    let launch = "%6 = reg \"p\" u1 clock posedge %0 next %3 init 0 !1\n"
+    let capture = "%7 = not %6 !1 %8 = reg \"q\" u1 clock posedge %1 next %7 init 0 !2\n"
+    let crossing = "t.sv:3.1: warning: q on clock d captures data from clock c, such as p at t.sv:2.1"
+    let cases: Vec<Case> = [
+        Case { body: "$launch$capture", wanted: crossing.clone() },
+        Case { body: "${launch}${capture}fact #0 = clocks sync [%0, %1] from designer !0", wanted: "" },
+        Case { body: "${launch}${capture}fact #0 = clocks async [%0, %1] from designer !0", wanted: crossing.clone() },
+        // An enable and a synchronous reset are captured too.
+        Case { body: "$launch%8 = reg \"q\" u1 clock posedge %1 next %3 enable %6 init 0 !2", wanted: crossing.clone() },
+        Case { body: "$launch%7 = as_reset low %6 !1 %8 = reg \"q\" u1 clock posedge %1 next %3 reset sync %7 to 0 init 0 !2", wanted: crossing.clone() },
+        Case { body: "$launch%8 = gate %1, %6 !2", wanted: "gate on clock d captures data from clock c" },
+        // A gated clock stays in its source's domain.
+        Case { body: "$launch%7 = gate %0, %3 !1 %8 = reg \"q\" u1 clock posedge %7 next %6 init 0 !2", wanted: "" },
+        Case { body: "$launch%7 = clkmux %3, %0, %1 !1 %8 = reg \"q\" u1 clock posedge %7 next %6 init 0 !2", wanted: "q on clock clkmux" },
+        Case { body: "%6 = clock_level %0 !1", wanted: "clock c is used as data" },
+        // Reset release
+        Case { body: "%6 = reg \"q\" u1 clock posedge %0 next %3 reset async %2 to 0 init 0 !1", wanted: "nothing says it's released on c" },
+        Case { body: "%6 = reg \"q\" u1 clock posedge %0 next %3 reset async %2 to 0 init 0 !1 fact #0 = release %2 %1 from designer !0", wanted: "nothing says it's released on c" },
+        Case { body: "%6 = reg \"q\" u1 clock posedge %0 next %3 reset async %2 to 0 init 0 !1 fact #0 = release %2 %0 from designer !0", wanted: "" },
+        Case { body: "%7 = input \"r2\" reset low !0 %6 = reg \"q\" u1 clock posedge %0 next %3 reset async %2 to 0 init 0 !1 fact #0 = release %7 %0 from designer !0", wanted: "nothing says it's released on c" },
+        Case { body: "%6 = reg \"q\" u1 clock posedge %0 next %3 reset sync %2 to 0 init 0 !1", wanted: "" },
+        Case { body: "$launch%7 = as_reset low %6 !1 %8 = reg \"q\" u1 clock posedge %0 next %3 reset async %7 to 0 init 0 !2", wanted: "" },
+        Case { body: "$launch%7 = as_reset low %6 !1 %8 = reg \"q\" u1 clock posedge %1 next %3 reset async %7 to 0 init 0 !2", wanted: "nothing says it's released on d" },
+        Case { body: "%6 = reset_any [%2] !1 %7 = reg \"q\" u1 clock posedge %0 next %3 reset async %6 to 0 init 0 !1 fact #0 = release %2 %0 from designer !0", wanted: "" },
+        // Claims
+        Case { body: "fact #0 = onehot [%3] from designer !0 %6 = onehot [%3: %4] by #0 !1", wanted: "relies on a designer's claim" },
+        Case { body: "fact #0 = onehot [%3] from language !0 %6 = onehot [%3: %4] by #0 !1", wanted: "" },
+    ]
+    for c in cases {
+        let got = problem(c.body)
+        if !std.text.contains(got, c.wanted) || (c.wanted == "") != (got == "") || std.text.contains(got, "error") {
+            std.test.assert_eq(c.body, got, c.wanted)
+        }
+    }
+}
+
+/// Breaks one thing in a valid graph, the way a faulty pass could.
+priv fn broken(edit: (mut Module) -> ()) -> str fails { SyntaxError } {
+    let text = "ir 0 file 0 \"t\" src 0 = 0:1.1-1.1 module \"t\" { %0 = input \"c\" clock !0 %1 = input \"x\" u8 !0 %2 = reg \"q\" u8 clock posedge %0 next %3 init 0 !0 %3 = wrap u8 %4 !0 %4 = sum u9 [+ %1, + 1] !0 %5 = eq %1, %1 !0 fact #0 = onehot [%5] from proof !0 %6 = onehot [%5: %1] by #0 !0 %7 = priority [%5: %1] else %1 !0 output \"o\" %2 !0 }"
+    let d = read(text)?
+    edit(mut d.modules[0])
+    std.text.join([f.text() for f in check(mut d)], "\n")
+}
+
+test "a graph broken by a pass gives an error, not a crash" {
+    assert broken({ _ => {} })? == ""
+    let results: Vec<str> = [
+        broken({ m => m.nodes[3].args.clear() })?,
+        broken({ m => m.nodes[3].args[0] = 99 })?,
+        broken({ m => m.nodes[3].ty = .Clock })?,
+        broken({ m => m.nodes[4].args.clear() })?,
+        broken({ m => m.nodes[2].args.push(0) })?,
+        broken({ m => m.nodes[6].args.push(0) })?,
+        broken({ m => m.nodes[6].op = .Onehot(4) })?,
+        broken({ m => m.nodes[7].args.push(1) })?,
+        broken({ m => m.nodes[1].from.primary = 7 })?,
+        broken({ m => m.nodes[1].from.others.push(7) })?,
+        broken({ m => m.facts[0].args.push(50) })?,
+        broken({ m => m.facts[0].claim = .Release })?,
+        broken({ m => m.outputs[0].value = 50 })?,
+    ]
+    for k in 0..results.len() { if !std.text.contains(results[k], "t: error: ") { std.test.assert_eq("case $k", results[k], "an error") } }
+}
+
+test "the spec's example is the test file" {
+    provide { std.sys.SystemFs } {
+        let spec = std.sys.Fs.read_text("docs/spec/ir-text-format.md")?
+        assert std.text.contains(spec, std.sys.Fs.read_text("tests/ir/mac.ir")?)
+    }
+}

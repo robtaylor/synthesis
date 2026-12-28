@@ -1,0 +1,294 @@
+/// Writes canonical IR text.
+namespace synth.ir
+
+priv fn quote(mut out: str, text: str) {
+    out.push("\"")
+    let from: u64 = 0
+    for i in 0..text.len() {
+        let escaped = match std.text.byte(text, i) {
+            '\\' => "\\\\"
+            '"' => "\\\""
+            '\n' => "\\n"
+            '\t' => "\\t"
+            _ => continue
+        }
+        out.push(text[from..i])
+        out.push(escaped)
+        from = i + 1
+    }
+    out.push(text[from..text.len()])
+    out.push("\"")
+}
+
+/// `%1, %2`, with a separator after each value: alternating between `odd` and `, ` for pairs.
+priv fn push_values(mut out: str, args: Vec<u64>, from: u64, to: u64, id: Vec<u64>, odd: str) {
+    for k in from..to {
+        out.push("%${id[args[k]]}")
+        if k + 1 < to { out.push(if (k - from) % 2 == 0 { odd } else { ", " }) }
+    }
+}
+
+/// ` [%1, %2]`
+priv fn push_list(mut out: str, args: Vec<u64>, from: u64, to: u64, id: Vec<u64>, odd: str) {
+    out.push(" [")
+    push_values(mut out, args, from, to, id, odd)
+    out.push("]")
+}
+
+priv fn push_factor(mut out: str, f: Factor, args: Vec<u64>, id: Vec<u64>) {
+    match f {
+        .Arg(k) => out.push("%${id[args[k]]}")
+        .Lit(value) => out.push(value.to_str())
+    }
+}
+
+priv fn push_register(mut out: str, node: Node, r: Register, id: Vec<u64>) {
+    out.push("reg ")
+    quote(mut out, r.name)
+    let edge = if r.negedge { "negedge" } else { "posedge" }
+    out.push(" ${node.ty.text()} clock $edge %${id[node.clock()]} next %${id[node.next()]}")
+    if node.enable() is .Some(enable) { out.push(" enable %${id[enable]}") }
+    if r.reset is .Some(use) && node.reset() is .Some(signal) {
+        let kind = if use.is_async { "async" } else { "sync" }
+        out.push(" reset $kind %${id[signal]} to ${use.value.to_str()}")
+    }
+    match r.init {
+        .Some(value) => out.push(" init ${value.to_str()}")
+        .None => out.push(" init any")
+    }
+    if r.is_sync { out.push(" sync") }
+}
+
+/// The definition without its number or source. `id` and `fact_id` give the numbers to print.
+priv fn node_text(node: Node, id: Vec<u64>, fact_id: Vec<u64>) -> str {
+    let out = ""
+    let n = node.args.len()
+    match node.op {
+        .Input { name } => {
+            out.push("input ")
+            quote(mut out, name)
+            out.push(" ${node.ty.text()}")
+        }
+        .Const { value } => out.push("const ${node.ty.text()} ${value.to_str()}")
+        .Sum { terms } => {
+            out.push("sum ${node.ty.text()} [")
+            for k in 0..terms.len() {
+                if k > 0 { out.push(", ") }
+                out.push(if terms[k].negative { "- " } else { "+ " })
+                push_factor(mut out, terms[k].left, node.args, id)
+                if terms[k].right is .Some(right) {
+                    out.push(" * ")
+                    push_factor(mut out, right, node.args, id)
+                }
+            }
+            out.push("]")
+        }
+        .Slice { low } => out.push("slice ${node.ty.text()} %${id[node.args[0]]}, $low")
+        .Onehot { fact } => {
+            out.push("onehot")
+            push_list(mut out, node.args, 0, n, id, ": ")
+            out.push(" by #${fact_id[fact]}")
+        }
+        .Reg { reg } => push_register(mut out, node, reg, id)
+        .Plain { op } => {
+            out.push(op.text())
+            let form = op.form()
+            match form.declares {
+                .Nothing => {}
+                .DataType => out.push(" ${node.ty.text()}")
+                .ResetLevel => out.push(if node.ty is .Reset { active_low: true } { " low" } else { " high" })
+            }
+            match form.layout {
+                .List => {
+                    if n > 0 { out.push(" ") }
+                    push_values(mut out, node.args, 0, n, id, ", ")
+                }
+                .Bracketed => push_list(mut out, node.args, 0, n, id, ", ")
+                .Indexed => {
+                    out.push(" %${id[node.args[0]]}")
+                    push_list(mut out, node.args, 1, n - 1, id, ", ")
+                    out.push(" else %${id[node.args[n - 1]]}")
+                }
+                .Cases => {
+                    push_list(mut out, node.args, 0, n - 1, id, ": ")
+                    out.push(" else %${id[node.args[n - 1]]}")
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn fact_text(f: Fact, id: Vec<u64>) -> str {
+    let out = ""
+    let n = f.args.len()
+    match f.claim {
+        .Exclusive => {
+            out.push("exclusive")
+            push_list(mut out, f.args, 0, n, id, ", ")
+        }
+        .Onehot => {
+            out.push("onehot")
+            push_list(mut out, f.args, 0, n, id, ", ")
+        }
+        .Clocks { relation } => {
+            out.push("clocks ${relation.text()}")
+            push_list(mut out, f.args, 0, n, id, ", ")
+        }
+        .Range { low, high } => out.push("range %${id[f.args[0]]} ${low.to_str()} ${high.to_str()}")
+        .Release => out.push("release %${id[f.args[0]]} %${id[f.args[1]]}")
+    }
+    out.push(" from ${f.origin.text()}")
+    out
+}
+
+/// New numbers for the sources and files that something refers to, in sorted order.
+priv struct SourceTable {
+    files: Vec<str>
+    sources: Vec<Source>
+    id: Vec<u64>
+}
+
+priv fn mark_used(mut used: Vec<bool>, from: Provenance) {
+    used[from.primary] = true
+    for o in from.others { used[o] = true }
+}
+
+priv fn SourceTable.new(d: Design) -> SourceTable {
+    let used = Vec.filled<bool>(d.sources.len(), false)
+    for m in d.modules {
+        for x in m.nodes { mark_used(mut used, x.from) }
+        for x in m.facts { mark_used(mut used, x.from) }
+        for x in m.outputs { mark_used(mut used, x.from) }
+    }
+    let file_used = Vec.filled<bool>(d.files.len(), false)
+    for i in 0..d.sources.len() { if used[i] { file_used[d.sources[i].file] = true } }
+    let files: Vec<str> = [d.files[i].clone() for i in 0..d.files.len() if file_used[i]]
+    files.sort()
+    files.dedup()
+    let file_id: Map<str, u64> = Map.new()
+    for i in 0..files.len() { file_id.insert(files[i].clone(), i) }
+    let new_file: Vec<u64> = [file_id.get_cloned(name) ?? 0 for name in d.files]
+    let rows: Vec<(Source, u64)> = []
+    for i in 0..d.sources.len() {
+        if used[i] {
+            let s = d.sources[i]
+            rows.push((Source { file: new_file[s.file], ..s }, i))
+        }
+    }
+    rows.sort()
+    let sources: Vec<Source> = []
+    let id = Vec.filled<u64>(d.sources.len(), 0)
+    for row in rows {
+        if sources.len() == 0 || sources[sources.len() - 1] != row.0 { sources.push(row.0) }
+        id[row.1] = sources.len() - 1
+    }
+    SourceTable { files, sources, id }
+}
+
+priv fn push_provenance(mut out: str, from: Provenance, id: Vec<u64>) {
+    out.push(" !${id[from.primary]}")
+    let others: Vec<u64> = [id[o] for o in from.others if id[o] != id[from.primary]]
+    others.sort()
+    others.dedup()
+    for k in 0..others.len() { out.push(if k == 0 { " (${others[k]}" } else { ", ${others[k]}" }) }
+    if others.len() > 0 { out.push(")") }
+    out.push("\n")
+}
+
+/// One object waiting to be numbered. Objects are written in the order of these fields.
+@derive(Eq, Ord)
+priv struct Key {
+    source: u64
+    text: str
+    index: u64
+}
+
+priv fn write_module(mut out: str, m: Module, table: SourceTable) fails { Loop } {
+    let order = m.order()?
+    let n = m.nodes.len()
+    let id = Vec.filled<u64>(n, 0)
+    let sequence: Vec<u64> = [i for i in 0..n if m.nodes[i].op.is_input()]
+    let registers: Vec<Key> = []
+    let deepest: u64 = 0
+    for i in 0..n {
+        deepest = std.num.max(deepest, order.depth[i])
+        if m.nodes[i].op is .Reg(reg) {
+            registers.push(Key { source: table.id[m.nodes[i].from.primary], text: reg.name.clone(), index: i })
+        }
+    }
+    registers.sort()
+    for key in registers { sequence.push(key.index) }
+    for k in 0..sequence.len() { id[sequence[k]] = k }
+
+    // Facts are numbered after values, so the text that values are sorted by can't name them.
+    let no_facts = Vec.filled<u64>(m.facts.len(), 0)
+    let text = Vec.filled<str>(n, "")
+    let levels: Vec<Vec<u64>> = [[] for _ in 0..deepest + 1]
+    for i in 0..n {
+        let op = m.nodes[i].op
+        if !op.is_input() && !op.is_reg() { levels[order.depth[i]].push(i) }
+    }
+    for level in levels {
+        let keys: Vec<Key> = []
+        for i in level {
+            let source = table.id[m.nodes[i].from.primary]
+            keys.push(Key { source, text: node_text(m.nodes[i], id, no_facts), index: i })
+        }
+        keys.sort()
+        for key in keys {
+            id[key.index] = sequence.len()
+            sequence.push(key.index)
+            if !(m.nodes[key.index].op is .Onehot(_)) { text[key.index] = key.text.clone() }
+        }
+    }
+
+    let facts: Vec<Key> = []
+    for i in 0..m.facts.len() {
+        facts.push(Key { source: table.id[m.facts[i].from.primary], text: fact_text(m.facts[i], id), index: i })
+    }
+    facts.sort()
+    let fact_id = Vec.filled<u64>(m.facts.len(), 0)
+    for k in 0..facts.len() { fact_id[facts[k].index] = k }
+
+    out.push("\nmodule ")
+    quote(mut out, m.name)
+    out.push(" {\n")
+    for i in sequence {
+        out.push("  %${id[i]} = ")
+        out.push(if text[i] == "" { node_text(m.nodes[i], id, fact_id) } else { text[i].clone() })
+        push_provenance(mut out, m.nodes[i].from, table.id)
+    }
+    for k in 0..facts.len() {
+        out.push("  fact #$k = ")
+        out.push(facts[k].text)
+        push_provenance(mut out, m.facts[facts[k].index].from, table.id)
+    }
+    for o in m.outputs {
+        out.push("  output ")
+        quote(mut out, o.name)
+        out.push(" %${id[o.value]}")
+        push_provenance(mut out, o.from, table.id)
+    }
+    out.push("}\n")
+}
+
+/// Canonical text. Fails if the logic has a loop, which `check` reports with its sources.
+pub fn write(d: Design) -> str fails { Loop } {
+    let table = SourceTable.new(d)
+    let out = "ir 0\n"
+    for i in 0..table.files.len() {
+        out.push("file $i ")
+        quote(mut out, table.files[i])
+        out.push("\n")
+    }
+    for i in 0..table.sources.len() {
+        let s = table.sources[i]
+        out.push("src $i = ${s.file}:${s.line}.${s.column}-${s.end_line}.${s.end_column}\n")
+    }
+    let names: Vec<(str, u64)> = []
+    for i in 0..d.modules.len() { names.push((d.modules[i].name.clone(), i)) }
+    names.sort()
+    for entry in names { write_module(mut out, d.modules[entry.1], table)? }
+    out
+}
