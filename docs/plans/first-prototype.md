@@ -15,7 +15,8 @@ Take small arithmetic-heavy SystemVerilog modules to a mapped ASAP7 netlist in w
 
 - Research is done. The notes are in `docs/research/`, except ABC and mockturtle, whose notes file wasn't saved.
 - WS1 is done. Blood 0.0.25 matched Rust on the graph benchmark.
-- WS2 to WS6 haven't started. No synthesizer code exists.
+- WS2 has a draft specification waiting for review.
+- WS3 to WS6 haven't started. No synthesizer code exists.
 
 ## Workstreams
 
@@ -42,14 +43,15 @@ The build time includes generating random operands. The source and commands are 
 
 ### WS2 — IR and text format
 
-**Status:** Not started.
+**Status:** In flight. The [draft specification](../spec/ir-text-format.md) is waiting for review.
 
-Write the language-neutral spec, reader, writer and checker for the subset the prototype needs: values, arithmetic, sum of products, selects, registers and provenance.
+Write the language-neutral spec, reader, writer and checker for the subset the prototype needs: values, arithmetic, sum of products, selects, clocks, resets, registers and provenance.
 
 **Exit criteria:**
 
 - Every test file survives a read and write unchanged.
 - The checker rejects malformed graphs and objects without provenance.
+- The checker lists clock-domain crossings and asynchronous resets with no known release clock.
 
 ### WS3 — Importer
 
