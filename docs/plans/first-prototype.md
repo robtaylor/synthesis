@@ -15,8 +15,8 @@ Take small arithmetic-heavy SystemVerilog modules to a mapped ASAP7 netlist in w
 
 - Research is done. The notes are in `docs/research/`, except ABC and mockturtle, whose notes file wasn't saved.
 - WS1 is done. Blood 0.0.25 matched Rust on the graph benchmark.
-- WS2 is done.
-- WS3 to WS6 haven't started. No synthesizer code exists.
+- WS2 and WS3 are done.
+- WS4 to WS6 haven't started. No synthesizer code exists.
 
 ## Workstreams
 
@@ -55,14 +55,16 @@ Write the language-neutral spec, reader, writer and checker for the subset the p
 
 ### WS3 — Importer
 
-**Status:** Not started.
+**Status:** Done on 2026-12-28. The [importer](../architecture/importer.md) is in `importer/`.
 
 A C++ process that uses slang, preferably through `sv-elab`, and writes our text format.
 
 **Exit criteria:**
 
-- The `mock-alu` benchmark, one multiply-accumulate element and one Ibex module import with enables, resets and signedness intact.
-- Anything unsupported stops with an RTL line.
+- Met: the `mock-alu` benchmark, one multiply-accumulate element and one Ibex module import with enables, resets and signedness intact. In fact 20 Ibex modules import, including the whole core.
+- Met: anything unsupported stops with an RTL line. The tests cover seven cases.
+
+Yosys proved 18 of those 21 designs equivalent to their RTL. The proofs for `ibex_core`, `ibex_ex_block` and `ibex_multdiv_fast` ran out of time, so those three were only simulated. `mock-alu` ships its multiplier as mapped gates, so the test uses `a * b` instead.
 
 ### WS4 — Technology model
 

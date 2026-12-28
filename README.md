@@ -2,7 +2,7 @@
 
 An experimental RTL synthesis tool for ASICs, meant for open-source flows that give RTL engineers feedback.
 
-**There's no synthesizer here yet.** So far there's a design, the research behind it, and a reader, writer and checker for the intermediate representation.
+**There's no synthesizer here yet.** So far there's a design, the research behind it, a SystemVerilog importer, and a reader, writer and checker for the intermediate representation.
 
 The plan rests on three ideas:
 
@@ -15,6 +15,7 @@ The plan rests on three ideas:
 - [Decision 0001](docs/architecture/decisions/0001-separate-synthesizer-with-its-own-two-level-ir.md) explains the proposed approach and the alternatives.
 - [IR specification](docs/spec/ir-text-format.md) defines the word level and its text format.
 - [IR design](docs/architecture/ir.md) shows what's built and what's still proposed.
+- [Importer](docs/architecture/importer.md) covers how SystemVerilog becomes IR.
 - [First prototype](docs/plans/first-prototype.md) is the current plan.
 - [Research notes](docs/research/README.md) cover Yosys, CIRCT, OpenROAD, prjunnamed, the literature and process data.
 
@@ -30,6 +31,21 @@ build/synth check tests/ir/mac.ir
 ```
 
 `synth check` reports invalid IR as errors. Clock-domain crossings, resets with no known release clock and reliance on a designer's claims are warnings. `synth format` prints a file in canonical form.
+
+The importer is a C++ program. It needs CMake 3.28, Ninja and a C++20 compiler, and downloads slang and sv-elab:
+
+```sh
+cmake -S importer -B build/importer -G Ninja
+cmake --build build/importer --target synth-import
+build/importer/synth-import design.sv --top my_module --ir-output my_module.ir
+build/synth check my_module.ir
+```
+
+Its tests need Yosys and Icarus Verilog:
+
+```sh
+python3 importer/tests/check.py build/importer/synth-import build/synth
+```
 
 ## Licence
 
