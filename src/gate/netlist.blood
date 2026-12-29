@@ -35,6 +35,16 @@ pub fn Instance.unnamed(family: u64, size: u64, move inputs: Vec<u64>, output: u
     Instance { family, size, inputs, output, from, tied: [], name: "", is_inverted: false }
 }
 
+/// An instance that came from the RTL, such as a RAM. Its cell and size are fixed.
+pub struct Macro {
+    pub cell: u64
+    pub name: str
+    /// The word-level node.
+    pub node: u64
+    /// The net on each pin of the cell, if there is one.
+    pub nets: Vec<Option<u64>>
+}
+
 pub struct NetPort {
     pub name: str
     pub is_input: bool
@@ -51,6 +61,7 @@ pub struct Netlist {
     pub name: str
     pub families: Vec<Family>
     pub instances: Vec<Instance>
+    pub macros: Vec<Macro>
     /// How many nets there are.
     pub nets: u64
     pub ports: Vec<NetPort>
@@ -72,6 +83,7 @@ pub fn Netlist.is_gate(n: Netlist, i: u64) -> bool { n.families[n.instances[i].f
 pub fn Netlist.area(n: Netlist, m: synth.tech.Model) -> f64 {
     let total: f64 = 0.0
     for i in 0..n.instances.len() { total += m.library.cells[n.chosen(i).cell].area }
+    for x in n.macros { total += m.library.cells[x.cell].area }
     total
 }
 
@@ -93,6 +105,11 @@ pub fn Netlist.tie_off(mut n: Netlist, m: synth.tech.Model) {
         for t in n.families[x.family].ties[x.size].clone() {
             let net = n.tie(families, if t.1 { ONE } else { ZERO }, x.from)
             n.instances[i].tied.push((t.0, net))
+        }
+    }
+    for k in 0..n.macros.len() {
+        for p in 0..n.macros[k].nets.len() {
+            if n.macros[k].nets[p] is .Some(net) { n.macros[k].nets[p] = .Some(n.tie(families, net, [n.macros[k].node])) }
         }
     }
     for p in 0..n.ports.len() {
@@ -121,7 +138,7 @@ priv fn clock_for(clocks: Map<u64, u64>, node: u64) -> u64 fails { MapError } {
 
 /// Builds the netlist from the mapped logic and the registers around it.
 pub fn assemble(module: synth.ir.Module, low: Lowered, gates: Gates, mapped: Mapped, model: synth.tech.Model) -> Netlist fails { MapError } {
-    let out = Netlist { name: module.name.clone(), families: [f.clone() for f in gates.families], instances: [], nets: 2, ports: [] }
+    let out = Netlist { name: module.name.clone(), families: [f.clone() for f in gates.families], instances: [], macros: [], nets: 2, ports: [] }
     // The net of each literal, and of each clock.
     let net_of: Map<u64, u64> = Map.new()
     net_of.insert(FALSE, ZERO)
@@ -135,6 +152,9 @@ pub fn assemble(module: synth.ir.Module, low: Lowered, gates: Gates, mapped: Map
         if module.nodes[i].ty is .Clock { clocks.insert(i, nets[0]) }
         out.ports.push(NetPort { name: name.clone(), is_input: true, node: i, nets: nets.clone() })
         bits.insert(i, nets)
+    }
+    for i in 0..module.nodes.len() {
+        if module.nodes[i].op is .Pin(_) { bits.insert(i, [out.add_net() for _ in 0..module.nodes[i].ty.width()]) }
     }
     let flop_output = Vec.filled(low.registers.len(), 0u64)
     let late: Vec<(u64, u64)> = []
@@ -226,6 +246,18 @@ pub fn assemble(module: synth.ir.Module, low: Lowered, gates: Gates, mapped: Map
         let inputs: Vec<u64> = [clock_for(clocks, g.clock)?, net_for(net_of, mapped.outputs[g.enable])?]
         out.instances.push(Instance.unnamed(out.families.len(), 0, move inputs, gated[k], [g.node]))
         out.families.push(move family)
+    }
+    for x in low.instances {
+        let nets: Vec<Option<u64>> = []
+        for p in x.pins {
+            nets.push(match p {
+                .None => .None
+                .Some(.Clock { node }) => .Some(clock_for(clocks, node)?)
+                .Some(.Data { output }) => .Some(net_for(net_of, mapped.outputs[output])?)
+                .Some(.Drives { node, bit }) => .Some((bits.get_cloned(node) ?? [])[bit])
+            })
+        }
+        out.macros.push(Macro { cell: x.cell, name: module.name_of(x.node), node: x.node, nets })
     }
     for p in low.ports {
         let nets: Vec<u64> = []

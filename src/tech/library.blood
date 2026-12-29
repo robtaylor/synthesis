@@ -39,7 +39,10 @@ pub enum ScanUse { None, Data, Select }
 /// Pins that the library's functions can refer to by one name.
 pub struct Bundle {
     pub name: str
+    /// In the order of the declaration, so the most significant bit usually comes first.
     pub members: Vec<u64>
+    /// Whether Verilog sees one port, and not a port for each member.
+    pub is_bus: bool
 }
 
 /// A lookup table. For a delay, `rows` is the input slew and `columns` is the load.
@@ -72,6 +75,8 @@ pub struct Pin {
     pub gate_use: GateUse
     pub scan_use: ScanUse
     pub arcs: Vec<Arc>
+    /// The edge that other pins use this one as a clock on, if any do. If both are used, it's the rising one.
+    pub clock_edge: Option<Edge>
     pub line: u64
 }
 
@@ -205,6 +210,56 @@ pub fn Cell.resistance(c: Cell, output: u64) -> f64 {
 
 pub fn Cell.pin(c: Cell, name: str) -> Option<u64> { c.pins.find_index { p => p.name == name } }
 
+/// A port as Verilog declares it: a bus, or a single pin.
+pub struct Port {
+    pub name: str
+    pub is_bus: bool
+    /// In the order of the declaration, so the lowest bit is last.
+    pub pins: Vec<u64>
+}
+
+/// The ports, with buses first.
+pub fn Cell.ports(c: Cell) -> Vec<Port> {
+    let out: Vec<Port> = [Port { name: b.name.clone(), is_bus: true, pins: b.members.clone() } for b in c.bundles if b.is_bus]
+    let is_inside = Vec.filled(c.pins.len(), false)
+    for p in out { for k in p.pins { is_inside[k] = true } }
+    for k in 0..c.pins.len() { if !is_inside[k] { out.push(Port { name: c.pins[k].name.clone(), is_bus: false, pins: [k] }) } }
+    out
+}
+
+/// The pins of a port, with the lowest bit first.
+pub fn Cell.port(c: Cell, name: str) -> Option<Vec<u64>> {
+    for b in c.bundles {
+        if !b.is_bus || b.name != name { continue }
+        let pins = b.members.clone()
+        pins.reverse()
+        return .Some(pins)
+    }
+    if c.pin(name) is .Some(p) { .Some([p]) } else { .None }
+}
+
+/// Whether the library says how long data must be ready at this pin.
+pub fn Pin.has_setup(p: Pin) -> bool { p.arcs.any { a => a.kind is .Setup(_) } }
+
+/// Whether the library says when this output changes after a clock.
+pub fn Pin.has_launch(p: Pin) -> bool {
+    p.arcs.any { a => (a.kind is .Launch(_)) && ((a.rise is .Some(_) && a.rise_slew is .Some(_)) || (a.fall is .Some(_) && a.fall_slew is .Some(_))) }
+}
+
+/// Fills in the edge that each clock pin works on.
+priv fn find_clock_edges(mut pins: Vec<Pin>) {
+    for p in 0..pins.len() {
+        for a in pins[p].arcs.clone() {
+            let edge = match a.kind {
+                .Launch(e) => e
+                .Setup(e) => e
+                _ => continue
+            }
+            if !(pins[a.from].clock_edge is .Some(.Rise)) { pins[a.from].clock_edge = .Some(edge) }
+        }
+    }
+}
+
 /// A unit such as `"1ns"` or `"10ps"`, counted from the unit whose prefix is `base` places above 1e-15.
 priv fn unit(text: str, base: i64, line: u64) -> Unit fails { LibertyError } {
     let end = std.text.skip_bytes(text, 0) { c => std.text.is_ascii_digit(c) || c == '.' }
@@ -256,7 +311,11 @@ priv fn Scales.new(library: Group) -> Scales fails { LibertyError } {
 /// The table templates of a library, by name.
 priv struct Context {
     scales: Scales
+    /// What to multiply slews by, to measure them as the first file does.
+    slew_scale: f64
     templates: Map<str, Group>
+    /// The bits of each bus type, in order.
+    buses: Map<str, Vec<u64>>
 }
 
 priv struct Axis {
@@ -279,6 +338,8 @@ priv fn Context.axis(c: Context, table: Group, template: Group, k: u64, line: u6
             .None => fail LibertyError { line, message: "a table has no index_$k" }
         }
     }
+    // Every time that a table is looked up by is a slew.
+    if variable != "total_output_net_capacitance" { points = [x * c.slew_scale for x in points] }
     for i in 1..std.num.max(points.len(), 1) {
         if points[i] <= points[i - 1] { fail LibertyError { line, message: "a table's index doesn't increase" } }
     }
@@ -294,6 +355,7 @@ priv fn Context.grid(c: Context, timing: Group, name: str) -> Option<Grid> fails
         .Some(a) => a.numbers(c.scales.time)?
         .None => fail LibertyError { line, message: "$name has no values" }
     }
+    if name.ends_with("_transition") { values = [x * c.slew_scale for x in values] }
     let rows: Vec<f64> = [0.0]
     let columns: Vec<f64> = [0.0]
     let template_name = if table.args.len() > 0 { table.args[0].clone() } else { "scalar" }
@@ -340,7 +402,7 @@ priv fn arc_kind(text: str) -> ArcKind {
 pub fn ArcKind.is_check(k: ArcKind) -> bool { k is .Setup(_) | .Hold(_) }
 
 /// The arcs into one pin. `names` are the pins of the cell.
-priv fn Context.arcs(c: Context, pin: Group, names: Vec<str>) -> Vec<Arc> fails { LibertyError } {
+priv fn Context.arcs(c: Context, pin: Group, names: Vec<str>, bundles: Vec<Bundle>) -> Vec<Arc> fails { LibertyError } {
     let out: Vec<Arc> = []
     for t in pin.groups {
         if t.name != "timing" { continue }
@@ -364,34 +426,88 @@ priv fn Context.arcs(c: Context, pin: Group, names: Vec<str>) -> Vec<Arc> fails 
         // With both a clear and a preset, releasing one can let the other show. That isn't a path worth timing.
         if kind is .Clear { arc.rise = .None }
         if kind is .Preset { arc.fall = .None }
-        for related in t.text("related_pin").split_whitespace() {
-            arc.from = names.find_index { n => n == related } ?? (fail LibertyError { line: t.line, message: "there's no pin '$related'" })
-            out.push(arc.clone())
+        for related in "${t.text("related_pin")} ${t.text("related_bus_pins")}".split_whitespace() {
+            let from = if names.find_index({ n => n == related }) is .Some(k) { [k].to_vec() } else {
+                let k = bundles.find_index { b => b.name == related } ?? (fail LibertyError { line: t.line, message: "there's no pin '$related'" })
+                bundles[k].members.clone()
+            }
+            for k in from {
+                arc.from = k
+                out.push(arc.clone())
+            }
         }
     }
     out
 }
 
-/// The pin groups of a cell, with those inside a `bus` or `bundle` taking what they don't say from it.
-priv fn pin_groups(cell: Group) -> Vec<Group> {
+/// The names in `name[7:0]`, or just the name if it isn't a range.
+priv fn range_names(name: str) -> Vec<str> {
+    let open = name.find("[") ?? (return [name.clone()])
+    let parts = "${name[open + 1..name.len()]}".replace("]", "").split(":")
+    if parts.len() != 2 { return [name.clone()] }
+    let from = std.num.parse_u64(parts[0].trim()) ?? (return [name.clone()])
+    let to = std.num.parse_u64(parts[1].trim()) ?? (return [name.clone()])
+    ["${name[0..open]}[$b]" for b in bits_between(from, to)]
+}
+
+/// From one bit to the other, whichever is higher.
+priv fn bits_between(from: u64, to: u64) -> Vec<u64> {
+    let out: Vec<u64> = [b for b in std.num.min(from, to)..std.num.max(from, to) + 1]
+    if from > to { out.reverse() }
+    out
+}
+
+/// The pins of a `bus` or `bundle` as the file has them. A bus also has bits that its file doesn't list.
+priv fn Context.members(c: Context, g: Group) -> Vec<Group> fails { LibertyError } {
+    let (listed, _) = c.pin_groups(g)?
+    if g.name != "bus" || g.args.len() != 1 { return listed }
+    let .Some(bits) = c.buses.get_cloned(g.text("bus_type")) else {
+        if listed.is_empty() { fail LibertyError { line: g.line, message: "nothing says which bits bus '${g.args[0]}' has" } }
+        return listed
+    }
+    let place: Map<str, u64> = Map.new()
+    for k in 0..listed.len() { place.insert(listed[k].args[0].clone(), k) }
     let out: Vec<Group> = []
+    let used: u64 = 0
+    for b in bits {
+        let name = "${g.args[0]}[$b]"
+        if place.lookup(name) is .Some(k) {
+            used += 1
+            out.push(listed[k].clone())
+        } else {
+            out.push(Group { name: "pin", args: [name.clone()], attributes: [], groups: [], line: g.line })
+        }
+    }
+    if used != listed.len() { fail LibertyError { line: g.line, message: "bus '${g.args[0]}' has pins that aren't bits of its type" } }
+    out
+}
+
+/// The pin groups of a cell, with those inside a `bus` or `bundle` taking what they don't say from it. Also returns
+/// which ones each `bus` or `bundle` has.
+priv fn Context.pin_groups(c: Context, cell: Group) -> (Vec<Group>, Vec<Bundle>) fails { LibertyError } {
+    let out: Vec<Group> = []
+    let bundles: Vec<Bundle> = []
     for g in cell.groups {
         if g.name == "pin" {
-            for name in g.args {
-                let pin = g.clone()
-                pin.args = [name.clone()]
-                out.push(move pin)
+            for arg in g.args {
+                for name in range_names(arg) {
+                    let pin = g.clone()
+                    pin.args = [name.clone()]
+                    out.push(move pin)
+                }
             }
         } else if g.name == "bus" || g.name == "bundle" {
-            for inner in pin_groups(g) {
+            let start = out.len()
+            for inner in c.members(g)? {
                 let pin = inner.clone()
                 for a in g.attributes { if pin.find(a.name) is .None { pin.attributes.push(a.clone()) } }
                 for t in g.groups { if t.name == "timing" { pin.groups.push(t.clone()) } }
                 out.push(move pin)
             }
+            if g.args.len() == 1 { bundles.push(Bundle { name: g.args[0].clone(), members: [k for k in start..out.len()], is_bus: g.name == "bus" }) }
         }
     }
-    out
+    (out, bundles)
 }
 
 priv fn direction(text: str) -> Direction {
@@ -430,18 +546,6 @@ priv fn leakage(cell: Group, unit: Unit) -> f64 fails { LibertyError } {
     if conditions.len() == 0 { 0.0 } else { total / conditions.len().to_f64() }
 }
 
-priv fn read_bundles(cell: Group, names: Vec<str>) -> Vec<Bundle> {
-    let out: Vec<Bundle> = []
-    for g in cell.groups {
-        if (g.name == "bus" || g.name == "bundle") && g.args.len() == 1 {
-            let members: Vec<u64> = []
-            for p in pin_groups(g) { if (names.find_index { n => n == p.args[0] }) is .Some(k) { members.push(k) } }
-            out.push(Bundle { name: g.args[0].clone(), members })
-        }
-    }
-    out
-}
-
 /// What a pin of a clock gate does.
 priv fn gate_use(p: Group) -> GateUse {
     if p.text("clock_gate_clock_pin") == "true" {
@@ -471,11 +575,28 @@ priv fn scan_use(cell: Group, p: Group) -> ScanUse {
     }
 }
 
+/// Adds the bits of each bus type in a library or a cell.
+priv fn read_types(g: Group, mut buses: Map<str, Vec<u64>>) fails { LibertyError } {
+    for t in g.groups {
+        if t.name != "type" || t.args.len() != 1 || t.find("bit_from") is .None || t.find("bit_to") is .None { continue }
+        buses.insert(t.args[0].clone(), bits_between(t.number("bit_from", 0.0)?.to_u64(), t.number("bit_to", 0.0)?.to_u64()))
+    }
+}
+
 priv fn Context.cell(c: Context, g: Group) -> Cell fails { LibertyError } {
-    let groups = pin_groups(g)
+    if g.groups.any({ t => t.name == "type" }) {
+        // These types only count inside this cell.
+        let own = c.clone()
+        read_types(g, mut own.buses)?
+        let rest = g.clone()
+        rest.groups = [t.clone() for t in g.groups if t.name != "type"]
+        return own.cell(rest)?
+    }
+    let (groups, bundles) = c.pin_groups(g)?
     let names = [p.args[0].clone() for p in groups]
     let pins: Vec<Pin> = []
     for p in groups {
+        if p.text("direction") == "" { fail LibertyError { line: p.line, message: "pin '${p.args[0]}' has no direction" } }
         // Some libraries only give the capacitance of each edge.
         let edges = (p.quantity("rise_capacitance", c.scales.load)? + p.quantity("fall_capacitance", c.scales.load)?) / 2.0
         pins.push(Pin {
@@ -486,10 +607,12 @@ priv fn Context.cell(c: Context, g: Group) -> Cell fails { LibertyError } {
             is_three_state: p.text("three_state") != ""
             gate_use: gate_use(p)
             scan_use: scan_use(g, p)
-            arcs: c.arcs(p, names)?
+            arcs: c.arcs(p, names, bundles)?
+            clock_edge: .None
             line: p.line
         })
     }
+    find_clock_edges(mut pins)
     let states: Vec<State> = []
     for s in g.groups {
         if s.name == "ff" || s.name == "latch" || s.name == "ff_bank" || s.name == "latch_bank" { states.push(read_state(s)?) }
@@ -502,7 +625,7 @@ priv fn Context.cell(c: Context, g: Group) -> Cell fails { LibertyError } {
         is_memory: g.groups.any({ x => x.name == "memory" })
         clock_gate: g.text("clock_gating_integrated_cell")
         pins
-        bundles: read_bundles(g, names)
+        bundles
         states
         has_table: g.groups.any({ x => x.name == "statetable" })
         role: .Unknown("")
@@ -521,11 +644,22 @@ priv fn measure(g: Group) -> Vec<f64> fails { LibertyError } {
     out
 }
 
+/// What to multiply slews measured one way by, so that they fit with those measured another way. A slew is taken as part of a
+/// straight ramp. Returns `.None` if the two also measure delays differently, or if the edges need different factors.
+priv fn slew_scale(from: Vec<f64>, to: Vec<f64>) -> Option<f64> {
+    let factors: Vec<f64> = []
+    for k in [1u64, 5] {
+        if from[k] != to[k] || from[k + 1] != to[k + 1] { return .None }
+        factors.push((from[0] / (from[k + 3] - from[k + 2])) * ((to[k + 3] - to[k + 2]) / to[0]))
+    }
+    if (factors[0] - factors[1]).abs() > 1.0e-9 { .None } else { .Some(factors[0]) }
+}
+
 /// The groups of a Liberty file that are read.
 priv fn kept_groups() -> Set<str> {
     let out: Set<str> = Set.new()
     for name in [
-        "library", "lu_table_template", "cell", "pin", "bus", "bundle", "ff", "latch", "ff_bank", "latch_bank",
+        "library", "type", "lu_table_template", "cell", "pin", "bus", "bundle", "ff", "latch", "ff_bank", "latch_bank",
         "statetable", "memory", "test_cell", "leakage_power", "timing", "cell_rise", "cell_fall", "rise_transition",
         "fall_transition", "rise_constraint", "fall_constraint",
     ] { let _ = out.insert(name.clone()) }
@@ -560,15 +694,16 @@ pub fn Library.new() -> Library { Library { cells: [], measure: [] } }
 /// Adds the cells of one Liberty file. A library is often split over several files.
 pub fn Library.add(mut l: Library, text: str) fails { LibertyError } {
     let g = parse(text, kept_groups())?
-    let c = Context { scales: Scales.new(g)?, templates: Map.new() }
+    let m = measure(g)?
+    if l.measure.is_empty() { l.measure = m.clone() }
+    let scale = if l.measure == m { 1.0 } else {
+        slew_scale(m, l.measure) ?? (fail LibertyError { line: g.line, message: "this file measures delays or slews in a way that can't be converted to that of the ones before it" })
+    }
+    let c = Context { scales: Scales.new(g)?, slew_scale: scale, templates: Map.new(), buses: Map.new() }
     for t in g.groups {
         if t.name == "lu_table_template" && t.args.len() == 1 { c.templates.insert(t.args[0].clone(), t.clone()) }
     }
-    let m = measure(g)?
-    if l.measure.is_empty() { l.measure = m.clone() }
-    if l.measure != m {
-        fail LibertyError { line: g.line, message: "this file measures slews or delays differently from the ones before it" }
-    }
+    read_types(g, mut c.buses)?
     for x in g.groups {
         if x.name != "cell" { continue }
         if x.args.len() != 1 { fail LibertyError { line: x.line, message: "a cell needs one name" } }

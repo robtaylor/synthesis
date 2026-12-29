@@ -6,6 +6,8 @@ build/
 
 # Process design kits and anything derived from them stay out of the repo.
 *.lib
+# Made up for the tests, not from any kit.
+!tests/gate/test_ram.lib
 *.lib.gz
 *.lef
 *.tlef

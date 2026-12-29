@@ -113,6 +113,8 @@ priv fn is_data(t: Type) -> bool { t.is_data() }
 priv fn is_unsigned(t: Type) -> bool { t is .Data { signed: false, .. } }
 priv fn is_clock(t: Type) -> bool { t is .Clock }
 priv fn is_memory(t: Type) -> bool { t is .Memory { .. } }
+priv fn is_instance(t: Type) -> bool { t is .Instance }
+priv fn is_signal(t: Type) -> bool { t is .Data { .. } | .Clock | .Reset { .. } }
 priv fn is_reset(t: Type) -> bool { t is .Reset { .. } }
 
 /// Problems with the node being checked.
@@ -245,6 +247,16 @@ priv fn Module.check_node(m: Module, i: u64, mut p: Problems) -> Type {
             p.memory(mem, node.ty, types)
             node.ty
         }
+        .Inst(inst) => {
+            p.operands(types, 0, n, "a signal", is_signal)
+            for k in 0..n { p.unless(!inst.inputs.slice(0, k).contains(inst.inputs[k]), "input ${inst.inputs[k]} is given twice") }
+            node.ty
+        }
+        .Pin(name) => {
+            p.operands(types, 0, 1, "an instance", is_instance)
+            if m.nodes[node.args[0]].op is .Inst(inst) { p.unless(!inst.inputs.contains(name), "$name is an input of this instance") }
+            node.ty
+        }
         .Plain(op) => m.check_plain(i, op, types, mut p)
     }
 }
@@ -363,15 +375,19 @@ priv fn Module.check_fact(m: Module, f: Fact, mut p: Problems) {
     }
 }
 
-/// Port names are unique, and so are the names of registers and memories. Reports rely on both.
+/// Port names are unique, and so are the names of everything that holds state. Reports rely on both.
+/// An output of an instance has one `pin`.
 priv fn Module.check_names(m: Module, places: Vec<str>, mut out: Vec<Finding>) {
     let ports: Set<str> = Set.new()
     let states: Set<str> = Set.new()
+    let pins: Set<(u64, str)> = Set.new()
     for node in m.nodes {
         let fresh = match node.op {
             .Input(name) => ports.insert(name.clone())
             .Reg(reg) => states.insert(reg.name.clone())
             .Mem(mem) => states.insert(mem.name.clone())
+            .Inst(inst) => states.insert(inst.name.clone())
+            .Pin(name) => pins.insert((node.args[0], name.clone()))
             _ => true
         }
         if !fresh { out.push(error(places[node.from.primary], "this name is already used")) }
@@ -387,6 +403,8 @@ pub fn Module.name_of(m: Module, i: u64) -> str {
         .Input(name) => name.clone()
         .Reg(reg) => reg.name.clone()
         .Mem(mem) => mem.name.clone()
+        .Inst(inst) => inst.name.clone()
+        .Pin(name) => "${m.name_of(m.nodes[i].args[0])}.$name"
         .Const(_) => "const"
         .Sum(_) => "sum"
         .Slice(_) => "slice"
@@ -419,6 +437,8 @@ priv fn Node.is_well_formed(node: Node, facts: u64) -> bool {
             n == wanted && has_data
         }
         .Mem(mem) => n == 4 * mem.negedges.len() && node.ty is .Memory { width, words } && width >= 1 && width <= MAX_WIDTH && words >= 1
+        .Inst(inst) => n == inst.inputs.len() && node.ty is .Instance
+        .Pin(_) => n == 1 && has_data
         .Plain(op) => {
             let form = op.form()
             form.takes(n) && match form.declares {
@@ -502,7 +522,8 @@ priv fn check_module(mut m: Module, places: Vec<str>, mut out: Vec<Finding>) {
         for message in p.found { out.push(error(places[f.from.primary], "fact: $message")) }
     }
     for o in m.outputs {
-        if is_memory(m.nodes[o.value].ty) { out.push(error(places[o.from.primary], "output ${o.name} is a memory, and only a read can use one")) }
+        let ty = m.nodes[o.value].ty
+        if !is_signal(ty) && !(ty is .Unknown) { out.push(error(places[o.from.primary], "output ${o.name} is ${ty.text()}, which isn't a signal")) }
     }
     if out.len() > before { return }
     for i in 0..m.nodes.len() {

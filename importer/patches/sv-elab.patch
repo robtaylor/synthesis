@@ -97,7 +97,7 @@ index 9942321..b5c05a4 100644
  	virtual void handle_comb_like_process(
  			const ast::ProceduralBlockSymbol &, const ast::Statement &body)
 diff --git a/src/slang_frontend.cc b/src/slang_frontend.cc
-index 8a3cc51..1491b7f 100644
+index 8a3cc51..30abd6c 100644
 --- a/src/slang_frontend.cc
 +++ b/src/slang_frontend.cc
 @@ -504,6 +504,21 @@ ir::Value inside_comparison(EvalContext &eval, ir::Value left,
@@ -149,7 +149,20 @@ index 8a3cc51..1491b7f 100644
  				netlist.backend->add_read_port(memory, address, ret);
  				break;
  			}
-@@ -2840,7 +2855,14 @@ public:
+@@ -2487,6 +2502,12 @@ public:
+ 						ports.push_back(BackendGraphBuilderBase::PortConnection{conn->port.name,
+ 								BackendGraphBuilderBase::PortConnection::kInput,
+ 								netlist.eval(expr)});
++						// Without an ANSI header, the attributes are on the signal behind the port.
++						for (const ast::Symbol *marked : {(const ast::Symbol *) &port, port.internalSymbol})
++							if (marked)
++								for (auto attr : netlist.compilation.getAttributes(*marked))
++									if (attr->name == "clock"sv && !attr->getValue().isFalse())
++										ports.back().is_clock = true;
+ 						break;
+ 					}
+ 					case ast::ArgumentDirection::Ref: {
+@@ -2840,7 +2861,14 @@ public:
  	void detect_memories(const ast::InstanceBodySymbol &body)
  	{
  		mem_detect.process(body);
@@ -165,7 +178,7 @@ index 8a3cc51..1491b7f 100644
  	}
  
  	void add_internal_wires(const ast::InstanceBodySymbol &body)
-@@ -2923,13 +2945,9 @@ public:
+@@ -2923,13 +2951,9 @@ public:
  	void handle(const ast::InstanceBodySymbol &body)
  	{
  		if (&body == &netlist.realm) {
@@ -181,7 +194,7 @@ index 8a3cc51..1491b7f 100644
  			add_internal_wires(body);
  			// Evaluate inline initializers on variables
 diff --git a/src/slang_frontend.h b/src/slang_frontend.h
-index c7d8845..0e83169 100644
+index c7d8845..7a6d6d0 100644
 --- a/src/slang_frontend.h
 +++ b/src/slang_frontend.h
 @@ -473,6 +473,8 @@ struct EvalContext {
@@ -193,6 +206,14 @@ index c7d8845..0e83169 100644
  
  	// Evaluates the given expression using SVA rules.
  	// See IEEE Std 1800-2017 section 16.14.6
+@@ -766,6 +768,7 @@ struct BackendGraphBuilderBase {
+ 		std::string_view name;
+ 		enum Direction { kInput, kOutput, kInOut } direction;
+ 		ir::Value value;
++		bool is_clock = false; // the port has a `clock` attribute
+ 	};
+ 
+ 	struct ParameterValue {
 diff --git a/src/statements.h b/src/statements.h
 index d85dac6..d0b5d76 100644
 --- a/src/statements.h

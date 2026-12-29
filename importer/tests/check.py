@@ -89,6 +89,21 @@ def equivalence(top: str, gold: str, gate: str, status: str = "equiv_status -ass
         f"equiv_induct -seq 4; {status}"), seconds=PROOF_SECONDS)
 
 
+def black_boxes(rtl: str) -> str:
+    """The modules that are marked as black boxes. Yosys leaves them out when it writes a design."""
+    return "".join(re.findall(r"^\(\* blackbox \*\)\n(?:module .*?^endmodule\n)", rtl, re.MULTILINE | re.DOTALL))
+
+
+def instance_cells(ir: str) -> set[str]:
+    return set(re.findall(r'= inst "[^"]*" of "([^"]*)"', ir))
+
+
+def cut_instances(ir: str) -> str:
+    """Yosys commands that make the pins of every black box into ports, so that only the logic around it is compared."""
+    cells = sorted(instance_cells(ir))
+    return f"; expose -evert {' '.join(f't:{c}' for c in cells)}" if cells else ""
+
+
 def prove(rtl: Path, top: str, ir: str, directory: Path) -> str:
     """Prove that both do the same with every undefined value 0, and again with it 1.
 
@@ -103,13 +118,14 @@ def prove(rtl: Path, top: str, ir: str, directory: Path) -> str:
                f"opt_clean; write_verilog -noattr {flat}")
     if done.returncode:
         return done.stderr
-    flat.write_text(re.sub(r"\bgenblk\d+\.", "", flat.read_text()))
+    boxes = black_boxes(rtl.read_text())
+    flat.write_text(boxes + re.sub(r"\bgenblk\d+\.", "", flat.read_text()))
 
     writes = [set(re.findall(r" write (\w+ %\d+)", line)) for line in ir.splitlines() if " = mem " in line]
     two_clocks = any(len(clocks) > 1 for clocks in writes)
 
     def one(fill: str) -> str:
-        prepare = PREPARE.format(top=top) + f"; setundef -{fill}"
+        prepare = PREPARE.format(top=top) + cut_instances(ir) + f"; setundef -{fill}"
         proof = equivalence(top, f"read_verilog -sv {flat} ; {prepare}", f"read_verilog -sv {gate} ; {prepare}")
         if proof.returncode == TIMED_OUT:
             return TOO_SLOW
@@ -121,7 +137,7 @@ def prove(rtl: Path, top: str, ir: str, directory: Path) -> str:
     # A wrong order can only make the proof fail, so trying both is safe.
     for descending in (True, False):
         arrays = whole_arrays(ir, descending)
-        gate.write_text(convert(ir).replace("endmodule", arrays + "endmodule"))
+        gate.write_text(boxes + convert(ir).replace("endmodule", arrays + "endmodule"))
         with ThreadPoolExecutor(2) as pool:
             problem = "\n".join(sorted(set(pool.map(one, ("zero", "one"))) - {""}))
         if not problem or problem in ONLY_SIMULATED or not arrays:

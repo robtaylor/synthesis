@@ -22,52 +22,55 @@ module "everything" {
   %6 = input "s" s8 !1
   %7 = input "go" u1 !1
   %8 = input "amount" u3 !1
-  %9 = reg "div" u1 clock negedge %0 next %28 init 0 !2
-  %10 = reg "held" u8 clock posedge %23 next %35 enable %7 reset sync %2 to 255 init 7 !2 (0, 3)
-  %11 = reg "meta" u1 clock posedge %1 next %9 reset async %44 to 1 init any sync !2
-  %12 = mem "ram" u8 words 4 to 7 write posedge %0 at %8 data %4 enable %36 write negedge %1 at %4 data %5 enable %7 init [1, 0, 255, 7] !2 (3)
-  %13 = mem "rom" u8 words 0 to 1 init any !2
-  %14 = any u8 !3
-  %15 = const s8 -128 !3
-  %16 = and %4, %5, %14 !3
-  %17 = as_clock %9 !3
-  %18 = as_reset low %11 !3
-  %19 = clkmux %7, %0, %1 !3
-  %20 = clock_level %1 !3
-  %21 = concat %4, %6 !3
-  %22 = eq %4, %6 !3
-  %23 = gate %0, %7 !3
-  %24 = index %8 [%4, %5] else %14 !3
-  %25 = le %4, %5 !3
-  %26 = lt %4, %5 !3
-  %27 = ne %4, %5 !3
-  %28 = not %9 !3
-  %29 = or %4, %5 !3
-  %30 = read %12, %8 !3
-  %31 = read %13, %7 !3
-  %32 = reset_any [%2, %3] !3
-  %33 = reset_level %3 !3
-  %34 = shl u15 %4, %8 !3
-  %35 = shr u8 %4, %8 !3
-  %36 = slice u2 %5, 1 !3
-  %37 = slice u4 %4, 4 !3
-  %38 = sum s18 [- %4 * %5, + %6 * -3, + 12] !3
-  %39 = xor %4, %5 !3
-  %40 = mux %26, %4, %5 !3
-  %41 = onehot [%22: %4, %27: %5] by #1 !3
-  %42 = priority [%25: %4, %26: %5] else %16 !3
-  %43 = wrap s4 %38 !3
-  %44 = reset_any [%32, %3] !4
-  fact #0 = exclusive [%22, %25] from designer !3
-  fact #1 = onehot [%22, %27] from proof !3
+  %9 = reg "div" u1 clock negedge %0 next %31 init 0 !2
+  %10 = inst "empty" of "nothing" [] !2
+  %11 = reg "held" u8 clock posedge %26 next %38 enable %7 reset sync %2 to 255 init 7 !2 (0, 3)
+  %12 = reg "meta" u1 clock posedge %1 next %9 reset async %47 to 1 init any sync !2
+  %13 = mem "ram" u8 words 4 to 7 write posedge %0 at %8 data %4 enable %39 write negedge %1 at %4 data %5 enable %7 init [1, 0, 255, 7] !2 (3)
+  %14 = inst "ram \"macro\"" of "ram_4x8" ["address": %8, "clk": %0, "rst": %2] !2 (3)
+  %15 = mem "rom" u8 words 0 to 1 init any !2
+  %16 = any u8 !3
+  %17 = const s8 -128 !3
+  %18 = pin s8 %14 "q" !2
+  %19 = and %4, %5, %16 !3
+  %20 = as_clock %9 !3
+  %21 = as_reset low %12 !3
+  %22 = clkmux %7, %0, %1 !3
+  %23 = clock_level %1 !3
+  %24 = concat %4, %6 !3
+  %25 = eq %4, %6 !3
+  %26 = gate %0, %7 !3
+  %27 = index %8 [%4, %5] else %16 !3
+  %28 = le %4, %5 !3
+  %29 = lt %4, %5 !3
+  %30 = ne %4, %5 !3
+  %31 = not %9 !3
+  %32 = or %4, %5 !3
+  %33 = read %13, %8 !3
+  %34 = read %15, %7 !3
+  %35 = reset_any [%2, %3] !3
+  %36 = reset_level %3 !3
+  %37 = shl u15 %4, %8 !3
+  %38 = shr u8 %4, %8 !3
+  %39 = slice u2 %5, 1 !3
+  %40 = slice u4 %4, 4 !3
+  %41 = sum s18 [- %4 * %5, + %6 * -3, + 12] !3
+  %42 = xor %4, %5 !3
+  %43 = mux %29, %4, %5 !3
+  %44 = onehot [%25: %4, %30: %5] by #1 !3
+  %45 = priority [%28: %4, %29: %5] else %19 !3
+  %46 = wrap s4 %41 !3
+  %47 = reset_any [%35, %3] !4
+  fact #0 = exclusive [%25, %28] from designer !3
+  fact #1 = onehot [%25, %30] from proof !3
   fact #2 = clocks async [%0, %1] from designer !4
-  fact #3 = clocks exclusive [%17, %1] from designer !4
-  fact #4 = clocks sync [%0, %17] from designer !4
+  fact #3 = clocks exclusive [%20, %1] from designer !4
+  fact #4 = clocks sync [%0, %20] from designer !4
   fact #5 = range %4 0 200 from language !4
   fact #6 = release %3 %1 from designer !4
-  output "x" %41 !4
-  output "y" %43 !4
-  output "gated" %23 !4
-  output "ram" %30 !4
-  output "rom" %31 !4
+  output "x" %44 !4
+  output "y" %46 !4
+  output "gated" %26 !4
+  output "ram" %33 !4
+  output "rom" %34 !4
 }

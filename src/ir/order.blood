@@ -1,14 +1,14 @@
-/// Evaluation order for the logic between registers and memories.
+/// Evaluation order for the logic between registers, memories and instances.
 namespace synth.ir
 
 pub struct Order {
-    /// Node indices with operands first. Registers and memories don't wait for their operands.
+    /// Node indices with operands first. Those that hold state don't wait for their operands.
     pub nodes: Vec<u64>
-    /// Levels of logic from an input, constant, register or memory, by node index.
+    /// Levels of logic from an input, a constant or a node that holds state, by node index.
     pub depth: Vec<u64>
 }
 
-/// Nodes that depend on each other without a register or memory in between.
+/// Nodes that depend on each other without one that holds state in between.
 pub struct Loop { pub nodes: Vec<u64> }
 
 pub fn Module.order(m: Module) -> Order fails { Loop } {

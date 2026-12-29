@@ -181,6 +181,15 @@ test "malformed graphs are rejected" {
         Case { body: "%6 = mem \"m\" u8 words 0 to 1 init any !1 %7 = read %6, %5 !1", wanted: "needs an unsigned address" },
         Case { body: "%6 = mem \"m\" u8 words 0 to 1 init any !1 %7 = not %6 !1", wanted: "operand 1 is a memory of 2 words of 8 bits" },
         Case { body: "%6 = mem \"m\" u8 words 0 to 1 init any !1 output \"o\" %6 !1", wanted: "output o is a memory" },
+        Case { body: "%6 = inst \"u\" of \"ram\" [\"a\": %4, \"a\": %3] !1", wanted: "input a is given twice" },
+        Case { body: "%6 = inst \"u\" of \"ram\" [\"a\" %4] !1", wanted: "expected ':'" },
+        Case { body: "%6 = inst \"u\" of \"ram\" [] !1 %7 = inst \"u\" of \"rom\" [\"a\": %6] !1", wanted: "operand 1 is an instance, but this needs a signal" },
+        Case { body: "%6 = inst \"u\" of \"ram\" [] !1 %7 = reg \"u\" u1 clock posedge %0 next %3 init 0 !1", wanted: "this name is already used" },
+        Case { body: "%6 = inst \"u\" of \"ram\" [] !1 %7 = not %6 !1", wanted: "operand 1 is an instance" },
+        Case { body: "%6 = inst \"u\" of \"ram\" [] !1 output \"o\" %6 !1", wanted: "output o is an instance" },
+        Case { body: "%6 = pin u8 %4 \"q\" !1", wanted: "operand 1 is u8, but this needs an instance" },
+        Case { body: "%6 = inst \"u\" of \"ram\" [\"a\": %4] !1 %7 = pin u8 %6 \"a\" !1", wanted: "a is an input of this instance" },
+        Case { body: "%6 = inst \"u\" of \"ram\" [] !1 %7 = pin u8 %6 \"q\" !1 %8 = pin u4 %6 \"q\" !1", wanted: "this name is already used" },
         // Facts
         Case { body: "fact #0 = exclusive [%3] from proof !0 %6 = onehot [%3: %4] by #0 !1", wanted: "doesn't say that exactly one" },
         Case { body: "%7 = not %3 !0 fact #0 = onehot [%3, %7] from proof !0 %6 = onehot [%3: %4] by #0 !1", wanted: "doesn't say that exactly one" },
@@ -216,6 +225,7 @@ test "valid edge cases are accepted" {
         "%6 = const s1 -1 !1",
         "%6 = wrap u65536 %4 !1",
         "%6 = mem \"m\" u8 words 0 to 1 write posedge %0 at %3 data %7 enable %3 init any !1 %7 = read %6, %3 !1",
+        "%6 = inst \"u\" of \"ram\" [\"a\": %7, \"c\": %0, \"r\": %2] !1 %7 = pin s8 %6 \"q\" !1",
         // A register breaks a loop, and its operands can come later.
         "%6 = reg \"q\" u1 clock posedge %0 next %7 init 0 !1 %7 = not %6 !1",
     ]
@@ -242,6 +252,10 @@ test "crossings, resets and claims are reported" {
         Case { body: "$launch%8 = mem \"q\" u1 words 0 to 1 write posedge %1 at %6 data %3 enable %3 init any !2", wanted: crossing.clone() },
         Case { body: "$launch%8 = mem \"q\" u1 words 0 to 1 write posedge %0 at %6 data %6 enable %6 init any !2", wanted: "" },
         Case { body: "%7 = mem \"m\" u1 words 0 to 1 write posedge %0 at %3 data %3 enable %3 init any !1 %6 = read %7, %3 !1 %8 = reg \"q\" u1 clock posedge %1 next %6 init 0 !2", wanted: "q on clock d captures data from clock c, such as m at" },
+        // An instance launches and captures on every clock that it gets.
+        Case { body: "$launch%8 = inst \"q\" of \"ram\" [\"d\": %6, \"c\": %1] !2", wanted: crossing.clone() },
+        Case { body: "$launch%8 = inst \"q\" of \"ram\" [\"d\": %6, \"c\": %0] !2", wanted: "" },
+        Case { body: "%7 = inst \"m\" of \"ram\" [\"c\": %0] !1 %6 = pin u1 %7 \"q\" !1 %8 = reg \"q\" u1 clock posedge %1 next %6 init 0 !2", wanted: "q on clock d captures data from clock c, such as m at" },
         // Reset release
         Case { body: "%6 = reg \"q\" u1 clock posedge %0 next %3 reset async %2 to 0 init 0 !1", wanted: "nothing says it's released on c" },
         Case { body: "%6 = reg \"q\" u1 clock posedge %0 next %3 reset async %2 to 0 init 0 !1 fact #0 = release %2 %1 from designer !0", wanted: "nothing says it's released on c" },

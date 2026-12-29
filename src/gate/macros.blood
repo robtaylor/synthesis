@@ -1,0 +1,95 @@
+/// Matches the instances of a design with cells of the library.
+namespace synth.gate
+
+/// An instance with its library cell.
+pub struct Matched {
+    pub node: u64
+    pub cell: u64
+    /// What belongs on each pin of the cell: the node of an operand or of a `pin`, and the bit.
+    pub pins: Vec<Option<(u64, u64)>>
+}
+
+/// Finds the cell of every instance and connects its ports, or says what doesn't fit.
+pub fn match_instances(m: synth.ir.Module, model: synth.tech.Model) -> Vec<Matched> fails { MapError } {
+    let out: Vec<Matched> = []
+    // The place of each instance in `out`.
+    let found: Map<u64, u64> = Map.new()
+    let ports: Set<str> = Set.new()
+    for n in m.nodes { if n.op is .Input(name) { ports.insert(name.clone()) } }
+    for o in m.outputs { ports.insert(o.name.clone()) }
+    for i in 0..m.nodes.len() {
+        let .Inst(inst) = m.nodes[i].op else { continue }
+        // A new name would lose what constraints and floorplans say about the instance.
+        if ports.contains(inst.name) { fail MapError { node: .Some(i), message: "${inst.name} is also the name of a port" } }
+        let x = find_cell(model, inst.of, i)?
+        for k in 0..inst.inputs.len() { x.connect(m, model, i, inst.inputs[k], .Input, m.nodes[i].args[k])? }
+        found.insert(i, out.len())
+        out.push(move x)
+    }
+    for i in 0..m.nodes.len() {
+        let .Pin(name) = m.nodes[i].op else { continue }
+        let k = found.lookup(m.nodes[i].args[0]) ?? (fail MapError { node: .Some(i), message: "internal error: a pin has no instance" })
+        out[k].connect(m, model, i, name, .Output, i)?
+    }
+    for x in out {
+        let c = model.library.cells[x.cell]
+        for k in 0..c.pins.len() {
+            if x.pins[k] is .None && (c.pins[k].direction is .Input | .Inout) {
+                fail MapError { node: .Some(x.node), message: "nothing is connected to ${c.pins[k].name} of ${m.name_of(x.node)}" }
+            }
+        }
+    }
+    out
+}
+
+priv fn find_cell(model: synth.tech.Model, name: str, node: u64) -> Matched fails { MapError } {
+    let cell = model.library.cells.find_index { c => c.name == name } ?? (fail MapError { node: .Some(node), message: "the library has no cell $name" })
+    let c = model.library.cells[cell]
+    if c.role is .Unknown(why) && c.pins.is_empty() { fail MapError { node: .Some(node), message: "$name can't be read from the library: $why" } }
+    for p in c.pins {
+        if p.is_three_state { fail MapError { node: .Some(node), message: "$name can switch ${p.name} off, and that isn't supported yet" } }
+        if p.arcs.any({ a => a.kind is .Combinational }) {
+            fail MapError { node: .Some(node), message: "$name has a path from an input to ${p.name} without a clock, and that isn't supported yet" }
+        }
+    }
+    Matched { node, cell, pins: Vec.filled(c.pins.len(), .None) }
+}
+
+/// Connects one port to the bits of `value`. `node` is what to blame if they don't fit.
+priv fn Matched.connect(mut x: Matched, m: synth.ir.Module, model: synth.tech.Model, node: u64, name: str, wanted: synth.tech.Direction, value: u64) fails { MapError } {
+    let c = model.library.cells[x.cell]
+    let pins = c.port(name) ?? (fail MapError { node: .Some(node), message: "${c.name} has no port $name" })
+    let is_clock = m.nodes[value].ty is .Clock
+    let width = std.num.max(m.nodes[value].ty.width(), 1)
+    if pins.len() != width { fail MapError { node: .Some(node), message: "port $name of ${c.name} has ${pins.len()} bits, and the design has $width" } }
+    for k in 0..pins.len() {
+        let pin = c.pins[pins[k]]
+        if pin.direction != wanted { fail MapError { node: .Some(node), message: "port $name of ${c.name} has another direction in the design" } }
+        // A clock that's tied off is how an unused port is switched off.
+        if pin.clock_edge is .Some(_) && !is_clock && !(m.nodes[value].op is .Const { .. }) {
+            fail MapError { node: .Some(node), message: "$name is a clock of ${c.name}, but nothing in the design says so. Mark that port with (* clock *) in the module's declaration" }
+        }
+        if is_clock && pin.clock_edge is .None && pin.has_setup() {
+            fail MapError { node: .Some(node), message: "$name is a clock in the design, but ${c.name} samples it as data" }
+        }
+        // Without this, everything after the output would count as having no delay at all.
+        if wanted is .Output && !pin.has_launch() {
+            fail MapError { node: .Some(node), message: "the library doesn't say when ${pin.name} of ${c.name} changes after a clock" }
+        }
+        x.pins[pins[k]] = .Some((value, k))
+    }
+}
+
+/// Warnings for ports that data goes into without a setup time, because the report can't cover those paths.
+pub fn Matched.untimed(x: Matched, d: synth.ir.Design, m: synth.ir.Module, model: synth.tech.Model) -> Vec<str> {
+    let c = model.library.cells[x.cell]
+    let out: Vec<str> = []
+    for port in c.ports() {
+        let is_untimed = port.pins.any({ p =>
+            let pin = c.pins[p]
+            pin.direction is .Input && pin.clock_edge is .None && !pin.has_setup() && x.pins[p] is .Some(from) && !(m.nodes[from.0].op is .Const { .. })
+        })
+        if is_untimed { out.push("${d.place_of(m, x.node)}: warning: ${c.name} has no setup time for ${port.name}, so paths to it aren't timed") }
+    }
+    out
+}

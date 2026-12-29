@@ -86,6 +86,7 @@ priv fn Lowered.add_idle(l: Lowered, m: synth.ir.Module, mut out: Idle) {
     let waiting: Vec<u64> = []
     for g in l.gates { waiting.push(l.outputs[g.enable] >> 1) }
     for o in l.made_clocks.values() { waiting.push(l.outputs[o] >> 1) }
+    for x in l.instances { for p in x.pins { if p is .Some(.Data { output }) { waiting.push(l.outputs[output] >> 1) } } }
     for p in l.ports { if !p.is_clock { for b in 0..p.width { waiting.push(l.outputs[p.start + b] >> 1) } } }
     let register_at: Map<u64, u64> = Map.new()
     for k in 0..l.registers.len() {

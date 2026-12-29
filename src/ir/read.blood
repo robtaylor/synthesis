@@ -243,6 +243,25 @@ priv fn Parser.memory(mut p: Parser, name: str, mut args: Vec<u64>) -> (Memory, 
     (Memory { name: name.clone(), first, negedges, init }, Type.Memory { width: word.width(), words })
 }
 
+/// Everything after `inst`.
+priv fn Parser.instance(mut p: Parser, mut args: Vec<u64>) -> Instance fails { SyntaxError } {
+    let name = p.take(.Text, "an instance name")?
+    p.expect("of")?
+    let of = p.take(.Text, "the name of a module or cell")?
+    let inputs: Vec<str> = []
+    p.expect("[")?
+    if !p.accept("]")? {
+        loop {
+            inputs.push(p.take(.Text, "a port name")?)
+            p.expect(":")?
+            args.push(p.value()?)
+            if !p.accept(",")? { break }
+        }
+        p.expect("]")?
+    }
+    Instance { name, of, inputs }
+}
+
 priv fn Parser.plain(mut p: Parser, op: Plain, mut args: Vec<u64>) -> Type fails { SyntaxError } {
     let line = p.line()
     let form = op.form()
@@ -312,6 +331,15 @@ priv fn Parser.node(mut p: Parser) -> Node fails { SyntaxError } {
             let (memory, kind) = p.memory(name, mut args)?
             ty = kind
             .Mem(memory)
+        }
+        "inst" => {
+            ty = .Instance
+            .Inst(p.instance(mut args)?)
+        }
+        "pin" => {
+            ty = p.data_type()?
+            args.push(p.value()?)
+            .Pin(p.take(.Text, "a port name")?)
         }
         _ => {
             let .Some(plain) = Plain.parse(word) else {

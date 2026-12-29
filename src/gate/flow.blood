@@ -213,6 +213,7 @@ pub fn map(d: synth.ir.Design, move model: synth.tech.Model, move options: Optio
         report.push("${if k == best { "chosen" } else { "candidate" }} ${s.logics[x.way.logic].style.name()} delay ${x.delay} area ${x.area} files ${x.way.work} recipe '${x.way.recipe}'\n")
     }
     let warnings = idle.report(d, s.module)
+    for x in match_instances(s.module, s.model)? { for w in x.untimed(d, s.module, s.model) { warnings.push(w.clone()) } }
     // The module as it was read, so that a memory gives one warning and not one for each word.
     let original = d.modules[0]
     for i in 0..original.nodes.len() {

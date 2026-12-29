@@ -14,15 +14,29 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Iterable, Iterator
-from functools import partial
+from functools import cache, partial
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+# A RAM for the tests, which works with any standard cells.
+TEST_RAM = Path(__file__).parent / "test_ram.lib"
 sys.path.insert(0, str(ROOT / "importer/tests"))
 
-from check import TIMED_OUT, TOO_SLOW, equivalence, report, run, simulate
+from check import TIMED_OUT, TOO_SLOW, black_boxes, cut_instances, equivalence, instance_cells, report, run, simulate
 from check_designs import designs
 from ir_to_verilog import convert
+
+
+@cache
+def read(path: str) -> str:
+    if path.endswith(".gz"):
+        return run("gzip", "-dc", path).stdout
+    return Path(path).read_text()
+
+
+@cache
+def has_macros(liberty: str) -> bool:
+    return bool(re.search(r"^\s*memory\s*\(", read(liberty), re.MULTILINE))
 
 
 def map_design(options: argparse.Namespace, ir: Path, out: Path, *extra: str) -> subprocess.CompletedProcess:
@@ -41,15 +55,17 @@ def map_report(options: argparse.Namespace, ir: Path, out: Path, *extra: str) ->
 
 def cell_models(liberty: list[str], directory: Path) -> str:
     out = directory / "cells.v"
-    reads = "; ".join(f"read_liberty -ignore_miss_func -ignore_miss_dir -overwrite {f}" for f in liberty)
+    # Yosys can't read the cells of macros this way, and they have no function to check.
+    cells = [f for f in liberty if not has_macros(f)]
+    reads = "; ".join(f"read_liberty -ignore_miss_func -ignore_miss_dir -overwrite {f}" for f in cells)
     done = run("yosys", "-q", "-p", f"{reads}; write_rtlil {directory / 'cells.il'}; write_verilog -noattr {out}")
     assert done.returncode == 0, done.stderr
     return out.read_text()
 
 
-def used_models(models: str, netlist: str) -> str:
+def used_models(models: str, netlist: str, others: set[str]) -> str:
     """The models of the cells in the netlist. Reading a whole library for each design is slow."""
-    used = set(re.findall(r"^  (\w+) \\", netlist, re.MULTILINE)) - {"input", "output", "wire", "assign"}
+    used = set(re.findall(r"^  (\w+) \\", netlist, re.MULTILINE)) - {"input", "output", "wire", "assign"} - others
     found = [
         m
         for m in re.findall(r"^module .*?^endmodule\n", models, re.MULTILINE | re.DOTALL)
@@ -140,14 +156,14 @@ def power_up(ir: str, netlist: str, models: str) -> str:
     return out
 
 
-def prove(ir: str, netlist: str, notes: str, models: Path, top: str, directory: Path) -> str:
+def prove(boxes: str, ir: str, netlist: str, notes: str, models: Path, top: str, directory: Path) -> str:
     gold, gate = directory / "gold.v", directory / "gate.v"
-    # The proof pairs signals by name, and both sides number their nets.
-    netlist = re.sub(r"\\n(\d+) ", r"\\net\1 ", netlist)
-    gold.write_text(convert(ir))
-    gate.write_text(netlist.replace("endmodule", register_wires(ir, netlist, notes) + "endmodule"))
+    # The proof pairs signals by name, and both sides number their nets. An instance can be called `n0` too.
+    netlist = re.sub(r"\\n(\d+) (?!\()", r"\\net\1 ", netlist)
+    gold.write_text(boxes + convert(ir))
+    gate.write_text(boxes + netlist.replace("endmodule", register_wires(ir, netlist, notes) + "endmodule"))
     # The mapper picks 0 for every undefined value.
-    prepare = f"hierarchy -check -top {top}; proc; flatten; memory -nordff; opt_clean; async2sync; setundef -zero"
+    prepare = f"hierarchy -check -top {top}; proc; flatten; memory -nordff; opt_clean{cut_instances(ir)}; async2sync; setundef -zero"
     proof = equivalence(
         top,
         f"read_verilog -sv {gold}; {prepare}; splitnets",
@@ -177,11 +193,12 @@ def check(options: argparse.Namespace, models: str, arguments: list[str], rtl: P
         if mapped.returncode:
             return mapped.stderr
         netlist = out.read_text()
-        cells = used_models(models, netlist)
+        # The RTL has a model of each instance. The one from Liberty is empty.
+        cells = used_models(models, netlist, instance_cells(ir))
         renamed = netlist.replace(f"module \\{top} (", "module gate (", 1)
         renamed = renamed.replace("endmodule", power_up(ir, netlist, cells) + "endmodule")
         return simulate(rtl, top, ir, directory, netlist=cells + renamed) or prove(
-            ir, netlist, mapped.stderr, options.cells, top, directory
+            black_boxes(rtl.read_text()), ir, netlist, mapped.stderr, options.cells, top, directory
         )
 
 
@@ -194,13 +211,14 @@ def main() -> int:
     parser.add_argument("--designs", nargs="+")
     parser.add_argument("--map", default="")
     options = parser.parse_args()
+    options.liberty.append(str(TEST_RAM))
     with tempfile.TemporaryDirectory() as directory:
         options.cells = Path(directory, "cells.il")
         examine = partial(check, options, cell_models(options.liberty, Path(directory)))
         if options.designs:
             ibex, mock_alu, *only = options.designs
             return designs(ibex, mock_alu, only, examine)
-        # A memory that's written on two clocks needs a macro, and the mapper can't use those yet.
+        # A memory that's written on two clocks needs a macro, and the mapper can't choose one yet.
         tests = sorted(
             set((ROOT / "importer/tests/rtl").glob("[!b]*.sv")) - {ROOT / "importer/tests/rtl/two_clocks.sv"}
         )

@@ -18,7 +18,7 @@ The IR is the data model every synthesis pass will read and write. Rationale: [D
 | `timing.blood` | Clock domains, crossings and reset release |
 | `write.blood` | Graph to canonical text |
 
-**Deferred:** module instances, the rewrite log and the gate level. The sections below are the wider proposal, so parts of them go beyond the code. Work is tracked in the [first prototype plan](../plans/archive/first-prototype.md).
+**Deferred:** instances of modules in the same file, the rewrite log and the gate level. The sections below are the wider proposal, so parts of them go beyond the code. Work is tracked in the [first prototype plan](../plans/archive/first-prototype.md).
 
 ### Proposed word level
 

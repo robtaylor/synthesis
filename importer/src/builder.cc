@@ -200,9 +200,33 @@ void BackendGraphBuilder::add_instance(std::string_view, std::vector<PortConnect
     unsupported("module instances");
 }
 
-void BackendGraphBuilder::instantiate_blackbox(std::string_view cell_type, std::string_view,
-                                               std::span<PortConnection>, std::span<ParameterValue>) {
-    unsupported("black boxes such as " + std::string(cell_type));
+void BackendGraphBuilder::instantiate_blackbox(std::string_view cell_type, std::string_view name,
+                                               std::span<PortConnection> connections,
+                                               std::span<ParameterValue> parameters) {
+    if (!parameters.empty())
+        unsupported("black boxes with parameters, such as " + std::string(cell_type) + ",");
+    auto r = make(Recorded::Instance, 0, {});
+    r.name = name;
+    r.cell = cell_type;
+    for (const PortConnection &c : connections) {
+        if (c.direction == PortConnection::kInOut)
+            unsupported("inout ports, such as " + std::string(c.name) + " of " + std::string(cell_type) + ",");
+        if (c.direction == PortConnection::kInput) {
+            r.in.push_back(c.value);
+            r.ports.emplace_back(c.name);
+            r.is_clock.push_back(c.is_clock);
+        }
+    }
+    uint32_t instance = uint32_t(ops.size());
+    ops.push_back(std::move(r));
+    for (const PortConnection &c : connections) {
+        if (c.direction != PortConnection::kOutput)
+            continue;
+        auto pin = make(Recorded::Pin, c.value.size(), {});
+        pin.name = c.name;
+        pin.instance = instance;
+        connect(c.value, record(std::move(pin)));
+    }
 }
 
 ir::Memory *BackendGraphBuilder::add_memory(std::string_view name, uint64_t width, slang::ConstantRange range) {

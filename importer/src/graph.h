@@ -62,11 +62,11 @@ struct ClockEdge {
 };
 
 struct Node {
-    enum Kind { Constants, Input, Const, Any, Sum, Wrap, Slice, Concat, Plain, Shift, Select, Reg, Mem } kind;
+    enum Kind { Constants, Input, Const, Any, Sum, Wrap, Slice, Concat, Plain, Shift, Select, Reg, Mem, Inst, Pin } kind;
     Type type;
     // Data operands. Clocks and resets are kept apart, in `clocks` and `reset`.
     std::vector<uint32_t> args = {};
-    std::vector<ClockEdge> clocks = {}; // one for a Reg, and one for each write of a Mem
+    std::vector<ClockEdge> clocks = {}; // one for a Reg, one for each write of a Mem, and any number for an Inst
     std::string text = {}; // an operation or port name
     Int value = {};        // Const
     std::vector<Term> terms = {};
@@ -82,6 +82,10 @@ struct Node {
     // Mem: args are {address, data, enable} for each write, and `type` is that of a word.
     uint32_t words = 0;
     std::vector<Int> contents = {}; // empty if unknown
+
+    // Inst: the name of its cell, and of each port in `args` and then in `clocks`.
+    std::string cell = {};
+    std::vector<std::string> ports = {};
 
     SourceId source = 0;
     std::set<SourceId> others = {};

@@ -11,7 +11,7 @@ pub struct MapError {
 /// What drives an input of the graph.
 @derive(Copy)
 pub enum InputUse {
-    /// A bit of an input port, by node.
+    /// A bit of an input port or of an instance's output, by node.
     Port { node: u64, bit: u64 }
     /// The output pin of a register bit, by index into `Lowered.registers`.
     Register { index: u64 }
@@ -52,6 +52,24 @@ pub struct PortOut {
     pub is_clock: bool
 }
 
+/// What's on one pin of an instance.
+@derive(Copy)
+pub enum PinUse {
+    /// A clock, by node.
+    Clock { node: u64 }
+    /// An output of the graph.
+    Data { output: u64 }
+    /// It drives a bit of this `pin` node.
+    Drives { node: u64, bit: u64 }
+}
+
+pub struct InstanceUse {
+    pub node: u64
+    pub cell: u64
+    /// By pin of the cell.
+    pub pins: Vec<Option<PinUse>>
+}
+
 pub struct Lowered {
     pub graph: Aig
     /// For each input of the graph.
@@ -65,6 +83,7 @@ pub struct Lowered {
     /// Data used as a clock: node, then index into `outputs`.
     pub made_clocks: Map<u64, u64>
     pub ports: Vec<PortOut>
+    pub instances: Vec<InstanceUse>
 }
 
 /// `Selects` builds chains of muxes up to this long. Its conditions get one level deeper with each mux, unless
@@ -130,13 +149,13 @@ priv fn Lowerer.through_wraps(l: Lowerer, i: u64, width: u64) -> u64 {
 priv fn Lowerer.find_needed(mut l: Lowerer, order: Vec<u64>) {
     for o in l.module.outputs { l.need(o.value, std.u64.MAX) }
     for i in 0..l.module.nodes.len() {
-        if l.module.nodes[i].op.is_reg() { for a in l.module.nodes[i].args.clone() { l.need(a, std.u64.MAX) } }
+        if l.module.nodes[i].op.holds_state() { for a in l.module.nodes[i].args.clone() { l.need(a, std.u64.MAX) } }
     }
     for k in 0..order.len() {
         let i = order[order.len() - 1 - k]
         let node = l.module.nodes[i].clone()
         let bits = match node.op {
-            .Reg(_) => continue
+            .Reg(_) | .Inst(_) => continue
             // The low bits of these only depend on the low bits of the operands.
             .Sum(_) | .Plain { op: .Wrap } => l.needed[i]
             .Slice { low } => low + l.needed[i]
@@ -362,12 +381,12 @@ priv fn Lowerer.is_nested_select(l: Lowerer, i: u64) -> bool {
 priv fn Lowerer.find_readers(mut l: Lowerer, order: Vec<u64>) {
     for o in l.module.outputs { l.read_all(o.value) }
     for i in 0..l.module.nodes.len() {
-        if l.module.nodes[i].op.is_reg() { for a in l.module.nodes[i].args.clone() { l.read_all(a) } }
+        if l.module.nodes[i].op.holds_state() { for a in l.module.nodes[i].args.clone() { l.read_all(a) } }
     }
     for j in 0..order.len() {
         let i = order[order.len() - 1 - j]
         let node = l.module.nodes[i].clone()
-        if node.op.is_reg() { continue }
+        if node.op.holds_state() { continue }
         let counts = l.readers[i].clone()
         match node.op {
             .Slice { low } => { for k in 0..counts.len() { l.readers[node.args[0]][low + k] += counts[k] } }
@@ -684,11 +703,17 @@ priv fn Lowerer.finish_register(mut l: Lowerer, first: u64, end: u64) {
     }
 }
 
-/// Works out which edge each clock gate is for, from the registers behind it. Other gates can be in between.
-priv fn Lowerer.find_gate_edges(mut l: Lowerer) fails { MapError } {
+/// Works out which edge each clock gate is for, from the registers and instances behind it. Other gates can be in between.
+priv fn Lowerer.find_gate_edges(mut l: Lowerer, model: synth.tech.Model, instances: Vec<Matched>) fails { MapError } {
     let edges: Map<u64, bool> = Map.new()
     let uses: Vec<(u64, bool)> = []
     for r in l.out.registers { if l.module.nodes[r.node].op is .Reg(reg) { uses.push((r.clock, reg.negedge)) } }
+    for x in instances {
+        for k in 0..x.pins.len() {
+            let .Some(edge) = model.library.cells[x.cell].pins[k].clock_edge else { continue }
+            if x.pins[k] is .Some(from) { uses.push((from.0, edge is .Fall)) }
+        }
+    }
     let at: u64 = 0
     while at < uses.len() {
         let (clock, is_negedge) = uses[at]
@@ -707,6 +732,7 @@ priv fn Lowerer.find_gate_edges(mut l: Lowerer) fails { MapError } {
 /// Lowers a checked module. Its nodes must have types. The register bits in `idle` become constants.
 pub fn lower(m: synth.ir.Module, model: synth.tech.Model, style: Style, idle: Idle) -> Lowered fails { MapError, synth.ir.Loop } {
     let count = m.nodes.len()
+    let instances = match_instances(m, model)?
     let l = Lowerer {
         module: m.clone()
         style
@@ -721,6 +747,7 @@ pub fn lower(m: synth.ir.Module, model: synth.tech.Model, style: Style, idle: Id
             gates: []
             made_clocks: Map.new()
             ports: []
+            instances: []
         }
         values: [[] for _ in 0..count]
         uses: Vec.filled(count, 0u64)
@@ -741,7 +768,7 @@ pub fn lower(m: synth.ir.Module, model: synth.tech.Model, style: Style, idle: Id
     for i in 0..count {
         l.out.graph.current = i
         if m.nodes[i].op.is_reg() { l.start_register(model, i)? }
-        if m.nodes[i].op.is_input() && !(m.nodes[i].ty is .Clock) {
+        if (m.nodes[i].op.is_input() || m.nodes[i].op is .Pin(_)) && !(m.nodes[i].ty is .Clock) {
             let bits: Vec<u64> = []
             for k in 0..l.width(i) {
                 l.out.inputs.push(.Port { node: i, bit: k })
@@ -754,7 +781,7 @@ pub fn lower(m: synth.ir.Module, model: synth.tech.Model, style: Style, idle: Id
         if l.absorbed[i] { continue }
         l.out.graph.current = i
         let value = match m.nodes[i].op {
-            .Input(_) | .Reg(_) => continue
+            .Input(_) | .Reg(_) | .Inst(_) | .Pin(_) => continue
             .Mem(_) => fail MapError { node: .Some(i), message: "internal error: a memory is left" }
             .Const { value } => constant_bits(value, l.width(i))
             .Sum(_) => l.lower_sum(i)
@@ -769,7 +796,7 @@ pub fn lower(m: synth.ir.Module, model: synth.tech.Model, style: Style, idle: Id
         }
         l.values[i] = move value
     }
-    l.find_gate_edges()?
+    l.find_gate_edges(model, instances)?
     let k: u64 = 0
     while k < l.out.registers.len() {
         let node = l.out.registers[k].node
@@ -778,6 +805,22 @@ pub fn lower(m: synth.ir.Module, model: synth.tech.Model, style: Style, idle: Id
         l.out.graph.current = node
         l.finish_register(k, end)
         k = end
+    }
+    for x in instances {
+        let pins: Vec<Option<PinUse>> = Vec.filled(x.pins.len(), .None)
+        for k in 0..x.pins.len() {
+            let .Some((node, bit)) = x.pins[k] else { continue }
+            if model.library.cells[x.cell].pins[k].direction is .Output {
+                pins[k] = .Some(.Drives { node, bit })
+            } else if m.nodes[node].ty is .Clock {
+                pins[k] = .Some(.Clock { node })
+            } else {
+                pins[k] = .Some(.Data { output: l.out.outputs.len() })
+                l.out.outputs.push(l.values[node][bit])
+                l.out.owners.push(node)
+            }
+        }
+        l.out.instances.push(InstanceUse { node: x.node, cell: x.cell, pins })
     }
     for o in m.outputs {
         let start = l.out.outputs.len()
