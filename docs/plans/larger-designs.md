@@ -132,7 +132,7 @@ With a description of the ASAP7 RAM `fakeram7_256x32`, whose area is 344, two si
 **Status:** Not started. Needs WS2 and WS3.
 
 - Pin the generated Verilog of one Gemmini configuration. Then do the small NVDLA configuration, if its licence allows.
-- Compare with Yosys and ABC after routing, as the first prototype did.
+- Compare with Yosys and ABC after routing, as the first prototype did. Do it on GT2N as well as ASAP7, starting with one threshold voltage. See the [notes on GT2N](../research/process-aware.md#11-inventory-of-open-libraries-measured-typical-corner-unless-stated).
 - Check on RTL variants of real modules how often we pick the winner, and whether pairs within 2% are really too close to tell. On ten small functions we predicted 21 of 24 clear differences.
 
 **Exit criteria:**

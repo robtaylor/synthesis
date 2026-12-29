@@ -42,6 +42,16 @@ Quirks that break naive readers:
 - ASAP7 libraries are split by cell group (SIMPLE, AO, OA, INVBUF, SEQ), so one "library" is several files.
 - The FAKE 4-bit flop has exactly 4x the single-bit area and the *same* CLK pin capacitance as one bit (0.4747 fF). It rewards banking on clock load only and shows no area gain. Don't draw banking conclusions from it.
 
+Added on 2026-12-29: [GT2N](https://github.com/azadnaeemi/GT2N), a predictive 2 nm PDK with nanosheets and power on the back, under BSD-3.
+
+- 72 cells, in two sheet widths and five threshold voltages that share one site, so a block can mix them. OpenROAD-flow-scripts has it as the platform `gt2n`, which our Docker image includes.
+- Our model needed no changes. For `w13_svt`, all 195 pin pairs agree with OpenSTA, and ten of the small test designs pass the netlist checks.
+- The fan-out-of-4 delay of `w13_svt` is 13.6 ps, against 19.6 ps for ASAP7 RVT.
+- `and2_x1` has the same area in all of them, but leaks 161 times more as `w31_ulvt` than as `w13_svt`. Our mapper only looks at delay and area, so it would use the leakiest cells everywhere.
+- It has only the typical corner, one kind of flop (with asynchronous set and clear), and no clock gate, latch, full adder or RAM.
+
+[ASAP5](https://github.com/The-OpenROAD-Project/asap5) has transistor models and layouts, but no Liberty or LEF. We can't use it without characterising the cells first.
+
 ### 1.2 Normalised primitives [measured]
 
 NLDM lookup; slew is the self-consistent FO4 slew; rise/fall averaged; worst arc; load 4x the INV input capacitance.
