@@ -9,7 +9,7 @@ Take small arithmetic-heavy SystemVerilog modules to a mapped ASAP7 netlist in w
 ## Prerequisites
 
 - Decision 0001 reviewed by the maintainer.
-- A Linux machine or container with OpenROAD-flow-scripts, for post-route runs. Neither OpenROAD nor OpenSTA is installed on the development Mac.
+- Done: a way to run OpenROAD-flow-scripts. Its amd64 Docker image runs emulated on the development Mac.
 
 ## Where things stand (2026-12-28)
 
@@ -131,7 +131,7 @@ These are single runs, so small gaps may be noise. Reset pins aren't timed, beca
 ## Phase exit criteria
 
 - [ ] All workstream exit criteria are met.
-- [ ] Source locations survive placement in OpenROAD, or the gap is documented.
+- [x] Source locations survive placement in OpenROAD, or the gap is documented. They survive routing too, except on cells that the flow adds. See [mapping](../architecture/mapping.md#tests).
 - [ ] Delay and area are no worse than Yosys and ABC beyond the noise, or we know why.
 - [ ] A follow-up plan covers memories, hierarchy, caching, and Gemmini and NVDLA.
 
@@ -149,3 +149,4 @@ These are single runs, so small gaps may be noise. Reset pins aren't timed, beca
 - [Process-awareness and benchmark notes](../research/process-aware.md)
 - [Literature notes](../research/literature.md)
 - HighTide, a benchmark suite that already runs Gemmini and NVDLA on ASAP7: <https://github.com/VLSIDA/HighTide>
+- LogikBench, 250 Verilog circuits under MIT, with published ASAP7 results for Yosys: <https://github.com/zeroasiccorp/logikbench>. It includes NVDLA. On 2026-12-29 our importer read 147 of them unchanged, 67 of the 71 arithmetic ones among them. The commonest causes of failure were memories (40) and Verilog gate primitives (39).

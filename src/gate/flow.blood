@@ -83,6 +83,7 @@ priv fn Setting.build(s: Setting, c: Candidate) -> Built needs { std.sys.Fs, std
     let n = assemble(s.module, low, s.gates, mapped, s.model)?
     let around = Surroundings { driver: s.driver.clone(), load: s.load, period: s.options.period }
     let t = n.optimize(s.model, move around, s.gates.buffer, s.gates.fo4.delay)
+    n.tie_off(s.model)
     Built { way: c.clone(), delay: s.options.period - t.worst, area: n.area(s.model), netlist: move n, recovery }
 }
 
@@ -161,6 +162,11 @@ pub fn map(d: synth.ir.Design, move model: synth.tech.Model, move options: Optio
         "input_driver ${c.name} ${c.pins[s.driver.pins[0]].name} ${c.pins[s.driver.output].name}\noutput_load $load\n"
         "origins_matched ${b.recovery.matched}\norigins_inherited ${b.recovery.inherited}\n"
     ]
+    for level in [false, true] {
+        let .Some(x) = s.model.tie_cell(level) else { continue }
+        let cell = s.model.library.cells[x.cell]
+        report.push("${if level { "tie_high" } else { "tie_low" }} ${cell.name} ${cell.pins[x.output].name}\n")
+    }
     for k in 0..built.len() {
         let x = built[k]
         report.push("${if k == best { "chosen" } else { "candidate" }} ${x.way.style.name()} delay ${x.delay} area ${x.area} files ${x.way.work} recipe '${x.way.recipe}'\n")

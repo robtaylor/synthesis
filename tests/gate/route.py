@@ -1,0 +1,167 @@
+"""Place and route netlists from compare_yosys.py with OpenROAD-flow-scripts, and compare the results.
+
+    python3 tests/gate/route.py DIRECTORY [--runs 5] [--jobs 3] [--platform asap7] [--utilization 50]
+
+DIRECTORY is what compare_yosys.py got as `--keep`. The flow runs in Docker. Each netlist is routed several
+times with different random seeds, because a single run is noisy. For Yosys, each run takes another of its
+netlists. Both tools get the same clock period, which
+is well below the delay of either netlist before placement. The flow stops working on timing once the clock is
+met, so a run that meets it says nothing about how fast the netlist can be, and counts as an error.
+The delay is the period minus the worst setup slack. Times are in ps.
+"""
+
+import argparse
+import json
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+# The latency that the designs in OpenROAD-flow-scripts assume for a small clock tree. Ports get it too, so that
+# paths from and to them are comparable with the ones between registers.
+LATENCY = 36
+TOOLS = ("ours", "yosys")
+SECONDS = 3000
+
+
+def constraints(summary: dict, period: float) -> str:
+    clocks = summary["clocks"]
+    lines = [f"create_clock -name io -period {period}", f"set_clock_latency {LATENCY} [get_clocks io]"]
+    inputs = "[all_inputs]"
+    if clocks:
+        lines += [
+            f"create_clock -name c -period {period} [get_ports {{{' '.join(clocks)}}}]",
+            f"set_clock_latency {LATENCY} [get_clocks c]",
+        ]
+        inputs = "[all_inputs -no_clocks]"
+    return "\n".join(
+        [
+            *lines,
+            f"set_input_delay 0 -clock io {inputs}",
+            "set_output_delay 0 -clock io [all_outputs]",
+            f"set_driving_cell -lib_cell {summary['driver']} {inputs}",
+            f"set_load {summary['load']} [all_outputs]",
+            f"set_false_path -hold -from {inputs}",
+            "set_false_path -hold -to [all_outputs]\n",
+        ]
+    )
+
+
+def route(options: argparse.Namespace, design: Path, summary: dict, tool: str, seed: int) -> dict:
+    """The metrics of one run, or its error."""
+    work = design / "route" / f"{tool}-{seed}"
+    netlists = summary["netlists"][tool]
+    period = round(options.tightness * min(summary["delays"].values()), 1)
+    inputs = {
+        "config.mk": f"""export PLATFORM = {options.platform}
+export DESIGN_NAME = {summary["top"]}
+export DESIGN_NICKNAME = d
+export VERILOG_FILES = /work/netlist.v
+export SYNTH_NETLIST_FILES = /work/netlist.v
+export CORNER = {options.corner}
+export SDC_FILE = /work/constraint.sdc
+export CORE_UTILIZATION = {options.utilization}
+export CORE_ASPECT_RATIO = 1
+export CORE_MARGIN = 1
+export PLACE_DENSITY_LB_ADDON = 0.20
+export GPL_RANDOM_SEED = {seed}
+export GRT_SEED = {seed}
+export OR_SEED = {seed}
+""",
+        "constraint.sdc": constraints(summary, period),
+        "netlist.v": (design / netlists[seed % len(netlists)]).read_text(),
+    }
+    same = work.exists() and all((work / n).exists() and (work / n).read_text() == t for n, t in inputs.items())
+    if not same:
+        # Only ever remove a directory that this script made.
+        if work.exists():
+            assert (work / "config.mk").exists(), f"{work} isn't a run"
+            shutil.rmtree(work)
+        work.mkdir(parents=True)
+        for name, text in inputs.items():
+            (work / name).write_text(text)
+    found = list(work.glob("run/logs/**/6_report.json"))
+    if not found:
+        flow = "make DESIGN_CONFIG=/work/config.mk WORK_HOME=/work/run NUM_CORES=2 finish"
+        command = ["docker", "run", "--rm", "--platform", "linux/amd64", "-v", f"{work.resolve()}:/work", options.image]
+        with (work / "log").open("w") as log:
+            subprocess.run(
+                [*command, "timeout", str(SECONDS), "bash", "-c", f"cd /OpenROAD-flow-scripts/flow && {flow}"],
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                check=False,
+            )
+        found = list(work.glob("run/logs/**/6_report.json"))
+    if not found:
+        errors = re.findall(r"^\[ERROR.*", (work / "log").read_text(), re.MULTILINE)
+        return {"error": (errors or ["no report"])[0]}
+    metrics = json.loads(found[0].read_text())
+    slack = metrics["finish__timing__setup__ws"]
+    if slack >= 0:
+        return {"error": f"met the clock of {period}, so the delay means nothing"}
+    return {
+        "delay": period - slack,
+        "area": metrics["finish__design__instance__area__stdcell"],
+    }
+
+
+def spread(values: list[float]) -> str:
+    return f"{statistics.median(values):8.1f} ({min(values):.1f}-{max(values):.1f})"
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("directory", type=Path)
+    parser.add_argument("--runs", type=int, default=5)
+    parser.add_argument("--jobs", type=int, default=5)
+    parser.add_argument("--platform", default="asap7")
+    parser.add_argument("--utilization", type=int, default=50)
+    parser.add_argument("--corner", default="TC", help="has to match the libraries that the netlists were made for")
+    parser.add_argument(
+        "--tightness", type=float, default=0.75, help="the clock period, relative to the faster netlist"
+    )
+    parser.add_argument("--image", default="openroad/orfs:latest")
+    parser.add_argument("--only", nargs="*", default=[], help="modules to route, instead of all of them")
+    options = parser.parse_args()
+    designs = {}
+    for path in sorted(options.directory.glob("*/summary.json")):
+        summary = json.loads(path.read_text())
+        if not options.only or summary["top"] in options.only:
+            designs[summary["top"]] = (path.parent, summary)
+    assert designs, "nothing to route"
+    seeds = range(1, options.runs + 1)
+    failed = False
+    with ThreadPoolExecutor(options.jobs) as pool:
+        runs = {
+            (top, tool, seed): pool.submit(route, options, *designs[top], tool, seed)
+            for top in designs
+            for seed in seeds
+            for tool in TOOLS
+        }
+        for top in designs:
+            results = {}
+            for tool in TOOLS:
+                done = [runs[top, tool, seed].result() for seed in seeds]
+                results[tool] = [r for r in done if "error" not in r]
+                for error in sorted({r["error"] for r in done if "error" in r}):
+                    failed = True
+                    print(f"{top} {tool}: {error}")
+            if not all(results.values()):
+                continue
+            delays, areas = ({t: [r[k] for r in rs] for t, rs in results.items()} for k in ("delay", "area"))
+            ratios = [statistics.median(x["ours"]) / statistics.median(x["yosys"]) for x in (delays, areas)]
+            # Runs that don't overlap at all are taken as a real difference.
+            is_clear = max(delays["ours"]) < min(delays["yosys"]) or max(delays["yosys"]) < min(delays["ours"])
+            print(
+                f"{top:24} delay {spread(delays['ours'])} | {spread(delays['yosys'])} | {ratios[0]:.3f}"
+                f"{' ' if is_clear else '~'} area {spread(areas['ours'])} | {spread(areas['yosys'])} | {ratios[1]:.3f}",
+                flush=True,
+            )
+    return int(failed)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

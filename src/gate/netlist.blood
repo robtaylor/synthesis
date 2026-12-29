@@ -22,6 +22,8 @@ pub struct Instance {
     pub output: u64
     /// The word-level nodes it came from, with the main one first.
     pub from: Vec<u64>
+    /// The pins that its family holds at a level, each with its net. Empty until `tie_off`.
+    pub tied: Vec<(u64, u64)>
     /// Empty for gates, which get a number.
     pub name: str
     /// For a flop, whether it holds the inverse of the register bit.
@@ -30,7 +32,7 @@ pub struct Instance {
 
 /// An instance of anything but a flop.
 pub fn Instance.unnamed(family: u64, size: u64, move inputs: Vec<u64>, output: u64, move from: Vec<u64>) -> Instance {
-    Instance { family, size, inputs, output, from, name: "", is_inverted: false }
+    Instance { family, size, inputs, output, from, tied: [], name: "", is_inverted: false }
 }
 
 pub struct NetPort {
@@ -71,6 +73,40 @@ pub fn Netlist.area(n: Netlist, m: synth.tech.Model) -> f64 {
     let total: f64 = 0.0
     for i in 0..n.instances.len() { total += m.library.cells[n.chosen(i).cell].area }
     total
+}
+
+/// Drives every constant pin and port bit with a tie cell of its own, because routers don't take constants.
+/// Which pins those are depends on the sizes. Does nothing for a level that the library has no cell for.
+pub fn Netlist.tie_off(mut n: Netlist, m: synth.tech.Model) {
+    let families: Vec<Option<u64>> = []
+    for level in [false, true] {
+        if m.tie_cell(level) is .Some(found) {
+            families.push(.Some(n.families.len()))
+            n.families.push(Family { part: .Gate, choices: [found], ties: [[]] })
+        } else {
+            families.push(.None)
+        }
+    }
+    for i in 0..n.instances.len() {
+        let x = n.instances[i].clone()
+        for k in 0..x.inputs.len() { n.instances[i].inputs[k] = n.tie(families, x.inputs[k], x.from) }
+        for t in n.families[x.family].ties[x.size].clone() {
+            let net = n.tie(families, if t.1 { ONE } else { ZERO }, x.from)
+            n.instances[i].tied.push((t.0, net))
+        }
+    }
+    for p in 0..n.ports.len() {
+        for b in 0..n.ports[p].nets.len() { n.ports[p].nets[b] = n.tie(families, n.ports[p].nets[b], [n.ports[p].node]) }
+    }
+}
+
+/// Replaces a constant net with one from a new tie cell. `families` has the cells for 0 and 1.
+priv fn Netlist.tie(mut n: Netlist, families: Vec<Option<u64>>, net: u64, from: Vec<u64>) -> u64 {
+    if net > ONE { return net }
+    let .Some(family) = families[net] else { return net }
+    let output = n.add_net()
+    n.instances.push(Instance.unnamed(family, 0, [], output, from.clone()))
+    output
 }
 
 /// The net of a literal in the mapped graph.
@@ -179,6 +215,7 @@ pub fn assemble(module: synth.ir.Module, low: Lowered, gates: Gates, mapped: Map
             inputs
             output: flop_output[k]
             from: [r.node]
+            tied: []
             name
             is_inverted: low.kinds[r.kind].is_inverted
         })

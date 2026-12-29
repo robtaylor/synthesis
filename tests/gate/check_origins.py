@@ -256,9 +256,10 @@ def check(options: argparse.Namespace, models: str, path: Path) -> tuple[str, in
         for p in places:
             nodes_at[p].add(k)
     same = right = new = related = 0
-    for (source, cell, instance, _), net in order:
+    for (source, cell, instance, nets), net in order:
         found = truth.get(k) if (k := key(net_value[net])) is not None else None
-        if not source[0]:
+        # A tie cell has no function to go by. It only has to name a line.
+        if not source[0] or all(p in functions[cell][1] for p in nets):
             continue
         if found:
             same += 1
