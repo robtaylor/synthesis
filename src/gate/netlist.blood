@@ -80,12 +80,17 @@ pub fn Netlist.chosen(n: Netlist, i: u64) -> view synth.tech.Match {
 /// Whether an instance is plain logic, and not a flop or a clock gate.
 pub fn Netlist.is_gate(n: Netlist, i: u64) -> bool { n.families[n.instances[i].family].part is .Gate }
 
-pub fn Netlist.area(n: Netlist, m: synth.tech.Model) -> f64 {
+priv fn Netlist.total(n: Netlist, m: synth.tech.Model, of: synth.tech.Cell -> f64) -> f64 {
     let total: f64 = 0.0
-    for i in 0..n.instances.len() { total += m.library.cells[n.chosen(i).cell].area }
-    for x in n.macros { total += m.library.cells[x.cell].area }
+    for i in 0..n.instances.len() { total += of(m.library.cells[n.chosen(i).cell]) }
+    for x in n.macros { total += of(m.library.cells[x.cell]) }
     total
 }
+
+pub fn Netlist.area(n: Netlist, m: synth.tech.Model) -> f64 { n.total(m) { c => c.area } }
+
+/// The leakage in picowatts.
+pub fn Netlist.leakage(n: Netlist, m: synth.tech.Model) -> f64 { n.total(m) { c => c.leakage } }
 
 /// Drives every constant pin and port bit with a tie cell of its own, because routers don't take constants.
 /// Which pins those are depends on the sizes. Does nothing for a level that the library has no cell for.

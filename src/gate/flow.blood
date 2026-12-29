@@ -16,6 +16,8 @@ pub struct Options {
     pub period: f64
     /// Commands for ABC, instead of the usual choices. The last one has to map.
     pub recipe: Option<str>
+    /// How much a percent of leakage counts, next to a percent of area.
+    pub leakage_weight: f64
 }
 
 /// The recipe to try the arithmetic styles with, by its place in `recipes`. It does well on most modules.
@@ -71,6 +73,7 @@ priv struct Built {
     /// The slowest path.
     delay: f64
     area: f64
+    leakage: f64
     recovery: Recovery
 }
 
@@ -105,9 +108,9 @@ priv fn Setting.build(s: Setting, c: Candidate) -> Built needs { std.sys.Fs, std
     let recovery = mapped.recover(low.graph, low.outputs, low.owners)
     let n = assemble(s.module, low, s.gates, mapped, s.model)?
     let around = Surroundings { driver: s.driver.clone(), load: s.load, period: s.options.period }
-    let t = n.optimize(s.model, move around, s.gates.buffer, s.gates.fo4.delay)
+    let t = n.optimize(s.model, move around, s.gates.buffer, s.gates.fo4.delay, s.options.leakage_weight)
     n.tie_off(s.model)
-    Built { way: c.clone(), delay: s.options.period - t.worst, area: n.area(s.model), netlist: move n, recovery }
+    Built { way: c.clone(), delay: s.options.period - t.worst, area: n.area(s.model), leakage: n.leakage(s.model), netlist: move n, recovery }
 }
 
 /// Work on another thread can't fail across it, so failures travel as values.
@@ -162,15 +165,15 @@ priv fn lower_all(m: synth.ir.Module, model: synth.tech.Model, idle: Idle) -> Ve
     out
 }
 
-/// The smallest of those that meet the period, or that come within 2% of the fastest if none does.
-priv fn best_of(built: Vec<Built>, period: f64) -> u64 {
+/// The one with the least area and leakage of those that meet the period, or that come within 2% of the fastest if none does.
+priv fn best_of(built: Vec<Built>, period: f64, weight: f64) -> u64 {
     let fastest = std.f64.INFINITY
     for b in built { fastest = std.num.min(fastest, b.delay) }
     let limit = std.num.max(period, fastest * 1.02)
     let best: Option<u64> = .None
     for k in 0..built.len() {
         if built[k].delay > limit { continue }
-        if best is .Some(b) && built[b].area <= built[k].area { continue }
+        if best is .Some(b) && price(built[b].area, built[b].leakage, weight) <= price(built[k].area, built[k].leakage, weight) { continue }
         best = .Some(k)
     }
     best ?? 0
@@ -192,17 +195,17 @@ pub fn map(d: synth.ir.Design, move model: synth.tech.Model, move options: Optio
     let ways = if s.options.recipe is .Some(p) { [p.clone()].to_vec() } else { recipes() }
     let trial = std.num.min(TRIAL, ways.len() - 1)
     let built = s.build_all([Candidate { logic: k, recipe: ways[trial].clone(), work: "${s.options.work}/style-${s.logics[k].style.name()}" } for k in 0..s.logics.len()])?
-    let logic = built[best_of(built, s.options.period)].way.logic
+    let logic = built[best_of(built, s.options.period, s.options.leakage_weight)].way.logic
     let others: Vec<Candidate> = []
     for k in 0..ways.len() {
         if k != trial { others.push(Candidate { logic, recipe: ways[k].clone(), work: "${s.options.work}/recipe-$k" }) }
     }
     for b in s.build_all(others)? { built.push(b.clone()) }
-    let best = best_of(built, s.options.period)
+    let best = best_of(built, s.options.period, s.options.leakage_weight)
     let b = built[best]
     let c = s.model.library.cells[s.driver.cell]
     let report: Vec<str> = [
-        "delay ${b.delay}\narea ${b.area}\ncells ${b.netlist.instances.len()}\n"
+        "delay ${b.delay}\narea ${b.area}\nleakage ${b.leakage}\ncells ${b.netlist.instances.len()}\n"
         "input_driver ${c.name} ${c.pins[s.driver.pins[0]].name} ${c.pins[s.driver.output].name}\noutput_load $load\n"
         "origins_matched ${b.recovery.matched}\norigins_inherited ${b.recovery.inherited}\n"
     ]
@@ -213,7 +216,7 @@ pub fn map(d: synth.ir.Design, move model: synth.tech.Model, move options: Optio
     }
     for k in 0..built.len() {
         let x = built[k]
-        report.push("${if k == best { "chosen" } else { "candidate" }} ${s.logics[x.way.logic].style.name()} delay ${x.delay} area ${x.area} files ${x.way.work} recipe '${x.way.recipe}'\n")
+        report.push("${if k == best { "chosen" } else { "candidate" }} ${s.logics[x.way.logic].style.name()} delay ${x.delay} area ${x.area} leakage ${x.leakage} files ${x.way.work} recipe '${x.way.recipe}'\n")
     }
     for line in chosen.report { report.push(line.clone()) }
     let warnings = idle.report(d, s.module)
