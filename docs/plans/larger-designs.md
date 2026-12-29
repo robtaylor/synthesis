@@ -1,6 +1,6 @@
 # Plan — Larger designs: from single modules to an accelerator
 
-**Status:** Proposed.
+**Status:** Active.
 
 ## Goal
 
@@ -8,13 +8,13 @@ Take the prototype from single modules to a design such as Gemmini or the small 
 
 ## Prerequisites
 
-- The [first prototype](first-prototype.md) has met its exit criteria.
-- Decision 0001 is accepted.
+- Done: the [first prototype](archive/first-prototype.md) is finished.
+- Done: Decision 0001 is accepted.
 - A maintainer has reviewed NVDLA's licence. Gemmini doesn't have to wait for that.
 
 ## Where things stand (2026-12-29)
 
-- Nothing here is started.
+- WS1 has started.
 - Of the 250 circuits in LogikBench, 147 import. Of the 103 that fail, 40 need memories: 26 have arrays that are too large to build from registers, and 14 instantiate RAM macros from a library.
 - The importer flattens every design, and nothing is cached.
 
@@ -22,7 +22,7 @@ Take the prototype from single modules to a design such as Gemmini or the small 
 
 ### WS1 — Word-level clean-up
 
-**Status:** Not started. First, because it needs nothing else and improves everything after it.
+**Status:** Started on 2026-12-29. First, because it needs nothing else and improves everything after it.
 
 Nested `case` and `if` logic reaches ABC much larger than it should be. For `ibex_compressed_decoder` we start with 4578 AND gates and Yosys with 1896, and ABC doesn't make up the difference. It's the one module that stays larger after routing when it aims for the speed of Yosys, by 14%.
 
@@ -85,6 +85,19 @@ Nested `case` and `if` logic reaches ABC much larger than it should be. For `ibe
 - Both designs are mapped, pass simulation against their RTL, and are routed.
 - The report covers delay, area, run time and memory use, with at least five runs for each tool.
 
+### WS6 — Proofs of multipliers
+
+**Status:** Not started. Taken over from the first prototype.
+
+Eight designs pass simulation, but Yosys can't finish proving them equivalent to their RTL: `mac`, `sums`, `widths`, `mock-alu`, `ibex_core`, `ibex_ex_block`, `ibex_multdiv_fast` and `ibex_cs_registers`. Most have multipliers.
+
+- Find out for each one which part of the proof doesn't finish.
+- Prove multipliers separately, with a checker that knows about them, and the logic around them as usual.
+
+**Exit criteria:**
+
+- All eight are proved, or the report says which part isn't and why.
+
 ## Phase exit criteria
 
 - [ ] All workstreams are finished or explicitly deferred to another plan.
@@ -97,7 +110,7 @@ Nested `case` and `if` logic reaches ABC much larger than it should be. For `ibe
 
 ## References
 
-- [Evaluation results](first-prototype.md)
+- [Evaluation results](archive/first-prototype.md)
 - [IR design](../architecture/ir.md)
 - [Mapping](../architecture/mapping.md)
 - [Benchmark notes](../research/process-aware.md)

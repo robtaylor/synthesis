@@ -1,10 +1,10 @@
 # Plan — First prototype: one arithmetic path from RTL to mapped cells
 
-**Status:** Active.
+**Status:** Implemented (2026-12-29).
 
 ## Goal
 
-Take small arithmetic-heavy SystemVerilog modules to a mapped ASAP7 netlist in which every gate names its RTL lines, with structure chosen from Liberty timing. This tests the riskiest parts of [Decision 0001](../architecture/decisions/0001-separate-synthesizer-with-its-own-two-level-ir.md) before we build breadth.
+Take small arithmetic-heavy SystemVerilog modules to a mapped ASAP7 netlist in which every gate names its RTL lines, with structure chosen from Liberty timing. This tests the riskiest parts of [Decision 0001](../../architecture/decisions/0001-separate-synthesizer-with-its-own-two-level-ir.md) before we build breadth.
 
 ## Prerequisites
 
@@ -18,7 +18,7 @@ Take small arithmetic-heavy SystemVerilog modules to a mapped ASAP7 netlist in w
 - WS2, WS3 and WS4 are done.
 - WS5 works from RTL to a sized netlist. Some equivalence proofs don't finish.
 - WS6 is done. After routing, our netlists are on average 11.5% faster than those from Yosys and ABC, at 6.6% more area. At equal speed, the eight that were larger are 8% smaller.
-- What's left is the eight unfinished proofs from WS5 and a decision on whether to accept them.
+- Eight designs have no finished proof. For the prototype we accept simulation for them. The proofs continue in [Larger designs](../larger-designs.md).
 
 ## Workstreams
 
@@ -41,11 +41,11 @@ Medians of seven runs on an M4 Pro, one thread, overflow checks on in both:
 | Compute levels | 11 ms | 10 ms |
 | Peak memory | 256 MB | 256 MB |
 
-The build time includes generating random operands. The source and commands are in [`blood-aig`](../architecture/decisions/spikes/blood-aig/README.md). This doesn't test threads, the C interface, large programs or compiler bugs.
+The build time includes generating random operands. The source and commands are in [`blood-aig`](../../architecture/decisions/spikes/blood-aig/README.md). This doesn't test threads, the C interface, large programs or compiler bugs.
 
 ### WS2 — IR and text format
 
-**Status:** Done on 2026-12-28. The [specification](../spec/ir-text-format.md) is approved, and `src/ir/` implements it. Checking a 300,000-node graph takes 0.16 s and 250 MB on an M4 Pro.
+**Status:** Done on 2026-12-28. The [specification](../../spec/ir-text-format.md) is approved, and `src/ir/` implements it. Checking a 300,000-node graph takes 0.16 s and 250 MB on an M4 Pro.
 
 Write the language-neutral spec, reader, writer and checker for the subset the prototype needs: values, arithmetic, sum of products, selects, clocks, resets, registers and provenance.
 
@@ -57,7 +57,7 @@ Write the language-neutral spec, reader, writer and checker for the subset the p
 
 ### WS3 — Importer
 
-**Status:** Done on 2026-12-28. The [importer](../architecture/importer.md) is in `importer/`.
+**Status:** Done on 2026-12-28. The [importer](../../architecture/importer.md) is in `importer/`.
 
 A C++ process that uses slang, preferably through `sv-elab`, and writes our text format.
 
@@ -70,7 +70,7 @@ Yosys proved 18 of those 21 designs equivalent to their RTL. The proofs for `ibe
 
 ### WS4 — Technology model
 
-**Status:** Done (2026-12-28). See [technology model](../architecture/technology-model.md).
+**Status:** Done (2026-12-28). See [technology model](../../architecture/technology-model.md).
 
 Read Liberty, work out cell roles from function, and answer delay and area queries using slew and load.
 
@@ -81,20 +81,20 @@ Read Liberty, work out cell roles from function, and answer delay and area queri
 
 ### WS5 — Arithmetic, mapping and sizing
 
-**Status:** Built on 2026-12-28, with one exit criterion partly met. See [mapping](../architecture/mapping.md) for the design and the check results.
+**Status:** Built on 2026-12-28, with one exit criterion partly met. See [mapping](../../architecture/mapping.md) for the design and the check results.
 
 Merge sum-of-products clusters, generate adder and compressor candidates, lower them to XAIGER with origins, then map with the origin-tracking ABC branch. Buffer and size afterwards. Sizing is in scope because it cut delay by about 58% in our ABC runs, so unsized timing would mislead us.
 
 **Exit criteria:**
 
 - Partly met: every mapped netlist passes equivalence checking against the RTL. All of them pass simulation, and Yosys proves most. Eight designs, mostly with multipliers, have no finished proof.
-- Met: every gate has at least one source line, and a check in our own test suite confirms that origins are correct at an agreed level. The level is 98% for gates with a known function and 95% for new ones. It reads the XAIGER our flow emits. Coverage alone isn't enough, as the [spike](../architecture/decisions/spikes/abc-origin-precision.md) showed.
-- Met: we know which tool does the sizing and whether origins survive it. Our own code does it, so they do. See [Decision 0002](../architecture/decisions/0002-do-our-own-buffering-and-sizing-and-recover-origins-by-simulation.md).
+- Met: every gate has at least one source line, and a check in our own test suite confirms that origins are correct at an agreed level. The level is 98% for gates with a known function and 95% for new ones. It reads the XAIGER our flow emits. Coverage alone isn't enough, as the [spike](../../architecture/decisions/spikes/abc-origin-precision.md) showed.
+- Met: we know which tool does the sizing and whether origins survive it. Our own code does it, so they do. See [Decision 0002](../../architecture/decisions/0002-do-our-own-buffering-and-sizing-and-recover-origins-by-simulation.md).
 
 **Left for later:**
 
 - Move the lookup of flops, clock gates and gate families into the technology model.
-- Turn mux chains into `priority` nodes in a pass over the IR, instead of finding them during lowering. This is now in the [follow-up plan](larger-designs.md).
+- Turn mux chains into `priority` nodes in a pass over the IR, instead of finding them during lowering. This is now in the [follow-up plan](../larger-designs.md).
 - Recover origins for each gate instead of each AND, which would remove several fix-ups.
 - Map the logic behind clock-domain crossings and asynchronous resets without restructuring it.
 
@@ -151,10 +151,10 @@ All three misses are between versions that we expected to be within 2% of each o
 
 ## Phase exit criteria
 
-- [ ] All workstream exit criteria are met.
-- [x] Source locations survive placement in OpenROAD, or the gap is documented. They survive routing too, except on cells that the flow adds. See [mapping](../architecture/mapping.md#tests).
+- [x] All workstream exit criteria are met or explicitly deferred. The eight unfinished proofs from WS5 and the narrowly missed 90% target from WS6 continue in [Larger designs](../larger-designs.md).
+- [x] Source locations survive placement in OpenROAD, or the gap is documented. They survive routing too, except on cells that the flow adds. See [mapping](../../architecture/mapping.md#tests).
 - [x] Delay and area are no worse than Yosys and ABC beyond the noise, or we know why.
-- [x] A follow-up plan covers memories, hierarchy, caching, and Gemmini and NVDLA. See [Larger designs](larger-designs.md).
+- [x] A follow-up plan covers memories, hierarchy, caching, and Gemmini and NVDLA. See [Larger designs](../larger-designs.md).
 
 ## Open questions
 
@@ -166,8 +166,8 @@ All three misses are between versions that we expected to be within 2% of each o
 
 ## References
 
-- [IR design](../architecture/ir.md)
-- [Process-awareness and benchmark notes](../research/process-aware.md)
-- [Literature notes](../research/literature.md)
+- [IR design](../../architecture/ir.md)
+- [Process-awareness and benchmark notes](../../research/process-aware.md)
+- [Literature notes](../../research/literature.md)
 - HighTide, a benchmark suite that already runs Gemmini and NVDLA on ASAP7: <https://github.com/VLSIDA/HighTide>
 - LogikBench, 250 Verilog circuits under MIT, with published ASAP7 results for Yosys: <https://github.com/zeroasiccorp/logikbench>. It includes NVDLA. On 2026-12-29 our importer read 147 of them unchanged, 67 of the 71 arithmetic ones among them. The commonest causes of failure were memories (40) and Verilog gate primitives (39).

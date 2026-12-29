@@ -2,7 +2,7 @@
 
 **Status:** Approved on 2026-12-28. The reader, writer and checker are in `src/ir/`.
 
-This spec defines the word-level IR and its text format for the [first prototype](../plans/first-prototype.md). It doesn't depend on an implementation language. The gate level isn't covered here, because the prototype hands logic to ABC as XAIGER.
+This spec defines the word-level IR and its text format for the [first prototype](../plans/archive/first-prototype.md). It doesn't depend on an implementation language. The gate level isn't covered here, because the prototype hands logic to ABC as XAIGER.
 
 ## Example
 

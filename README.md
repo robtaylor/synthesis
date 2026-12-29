@@ -12,13 +12,13 @@ The plan rests on three ideas:
 
 ## Where to start
 
-- [Decision 0001](docs/architecture/decisions/0001-separate-synthesizer-with-its-own-two-level-ir.md) explains the proposed approach and the alternatives.
+- [Decision 0001](docs/architecture/decisions/0001-separate-synthesizer-with-its-own-two-level-ir.md) explains the approach and the alternatives.
 - [IR specification](docs/spec/ir-text-format.md) defines the word level and its text format.
 - [IR design](docs/architecture/ir.md) shows what's built and what's still proposed.
 - [Importer](docs/architecture/importer.md) covers how SystemVerilog becomes IR.
 - [Technology model](docs/architecture/technology-model.md) covers what's known about cells, and how it's checked.
 - [Mapping](docs/architecture/mapping.md) covers how IR becomes a netlist, and how it's checked.
-- [First prototype](docs/plans/first-prototype.md) is the current plan.
+- [Larger designs](docs/plans/larger-designs.md) is the current plan. [First prototype](docs/plans/archive/first-prototype.md) is finished, and has the evaluation results.
 - [Research notes](docs/research/README.md) cover Yosys, CIRCT, OpenROAD, prjunnamed, the literature and process data.
 
 ## Build
