@@ -30,6 +30,14 @@ def map_design(options: argparse.Namespace, ir: Path, out: Path, *extra: str) ->
     )
 
 
+def map_report(options: argparse.Namespace, ir: Path, out: Path, *extra: str) -> dict[str, list[str]]:
+    """Map a design that has to work, and return the words of each line of the report by the first one."""
+    avoided = ["--dont-use", options.dont_use] if options.dont_use else []
+    done = map_design(options, ir, out, *extra, *avoided)
+    assert done.returncode == 0, done.stderr
+    return {line.split()[0]: line.split()[1:] for line in done.stdout.splitlines()}
+
+
 def cell_models(liberty: list[str], directory: Path) -> str:
     out = directory / "cells.v"
     reads = "; ".join(f"read_liberty -ignore_miss_func -ignore_miss_dir -overwrite {f}" for f in liberty)

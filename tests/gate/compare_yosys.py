@@ -32,7 +32,8 @@ sys.path.insert(0, str(ROOT / "importer/tests"))
 
 from check import TIMED_OUT, run
 from check_designs import designs
-from check_netlists import map_design
+from check_netlists import map_report
+from route import summarize
 
 PERIOD = 1_000_000
 # Runs have a time limit, so they shouldn't wait for a core after they start.
@@ -168,10 +169,7 @@ def map_ours(
     """The delay by OpenSTA, the area and the report of our netlist."""
     ours, ir = directory / our_netlist(period, seed), directory / f"in-{seed}.ir"
     ir.write_text(shuffle_ir((directory / "in.ir").read_text(), seed))
-    avoided = ["--dont-use", options.dont_use] if options.dont_use else []
-    done = map_design(options, ir, ours, "--period", str(period), *avoided)
-    assert done.returncode == 0, done.stderr
-    report = {line.split()[0]: line.split()[1:] for line in done.stdout.splitlines()}
+    report = map_report(options, ir, ours, "--period", str(period))
     delay = time_netlist(options, ours, top, clocks, report)
     own = float(report["delay"][0])
     assert abs(own - delay) < 0.01 * delay, f"our timer says {own} and OpenSTA says {delay}"
@@ -209,14 +207,8 @@ def compare(options: argparse.Namespace, arguments: list[str], rtl: Path) -> str
                 "equal": [our_netlist(their_delay, k) for k in seeds],
                 "yosys": [f"yosys-{adder}-{k}.v" for k in seeds],
             }
-            summary = {
-                "top": top,
-                "clocks": clocks,
-                "netlists": netlists,
-                "delays": {"ours": our_delay, "yosys": their_delay},
-                "driver": report["input_driver"][0],
-                "load": report["output_load"][0],
-            }
+            delays = {"ours": our_delay, "yosys": their_delay}
+            summary = summarize(top, clocks, netlists, delays, max(our_area, their_area), report)
             (directory / "summary.json").write_text(json.dumps(summary))
         text = f"{top:24} " + " | ".join(f"{m:6.1f} {min(c):6.1f}-{max(c):6.1f}" for m, c in zip(middle, columns))
         text += f" | {our_delay / their_delay:.3f} {our_area / their_area:.3f}"
