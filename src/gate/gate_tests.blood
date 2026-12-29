@@ -338,3 +338,86 @@ test "a macro whose timing can't be used is refused" {
     assert use_ram(good, [("PARTS", "pin (test) { direction : input; }")])? == "nothing is connected to test of u"
     assert use_ram(good, [("setup_rising", "hold_rising"), ("EDGE_setup", "hold_rising")])? == "false a.sv:1.1: warning: ram has no setup time for d, so paths to it aren't timed"
 }
+
+/// A design or a description with one memory. `body` has its nodes from %6 on.
+priv fn with_memory(name: str, body: str) -> synth.ir.Module fails { synth.ir.SyntaxError } {
+    let d = synth.ir.read("""
+ir 0
+file 0 "a.sv"
+src 0 = 0:1.1-1.9
+module "$name" {
+%0 = input "clk" clock !0
+%1 = input "we" u1 !0
+%2 = input "re" u1 !0
+%3 = input "aw" u4 !0
+%4 = input "ar" u4 !0
+%5 = input "d" u8 !0
+$body
+}
+""")?
+    assert !synth.ir.has_errors(synth.ir.check(mut d))
+    d.modules[0].clone()
+}
+
+const PLAIN_RAM: str = """
+%6 = mem "m" u8 words 0 to 15 write posedge %0 at %3 data %5 enable %1 init any !0
+%7 = read %6, %4 !0
+%8 = reg "q" u8 clock posedge %0 next %7 enable %2 init any !0
+output "q" %8 !0
+"""
+
+/// What the mapper says about a memory, with a macro called `ram` that has the area and the description given.
+priv fn choose_ram(design: str, area: str, description: str) -> str fails { synth.ir.SyntaxError, synth.tech.LibertyError } {
+    let l = synth.tech.Library.new()
+    l.add("library (l) { cell (ram) { area : $area; pin (clk) { direction : input; clock : true; } } }")?
+    let model = synth.tech.Model.new(move l)
+    try {
+        let rams: Vec<RamMacro> = [describe(with_memory("ram", description)?, model)?]
+        std.text.join(use_rams(with_memory("m", design)?, model, rams).report, "").trim()
+    } catch {
+        MapError { message, .. } => message.clone()
+        _ => ?
+    }
+}
+
+test "a RAM is described by the ports and enables of a module" {
+    let wrong = [
+        ("words 0 to 15", "words 1 to 15", "its first word isn't at address 0")
+        ("enable %2 init", "init", "nothing says what re does")
+        ("enable %2", "enable %1", "nothing says what re does")
+        ("read %6, %4", "read %6, %3", "nothing says what ar does")
+        ("output \"q\" %8", "output \"q\" %5", "a read doesn't go to an output")
+        ("output \"q\" %8", "output \"q\" %7", "a read has no register of its own right behind it")
+    ]
+    for w in wrong {
+        assert choose_ram(PLAIN_RAM, "1", PLAIN_RAM.replace(w.0, w.1))? == "the description of ram can't be used: ${w.2}"
+    }
+}
+
+test "a memory becomes a RAM only where the RAM does the same" {
+    let one = "memory m ram ram banks 1 slices 1"
+    assert choose_ram(PLAIN_RAM, "1", PLAIN_RAM)? == one
+    // More words than the macro has, and not from 0.
+    assert choose_ram(PLAIN_RAM.replace("u8 words 0 to 15", "u8 words 3 to 40"), "1", PLAIN_RAM)? == "memory m ram ram banks 3 slices 1"
+
+    let lost = PLAIN_RAM.replace("next %7", "next %9").replace("output", "%9 = mux %11, %12, %7 !0\n%10 = eq %3, %4 !0\n%11 = and %1, %10 !0\n%12 = any u8 !0\noutput")
+    assert choose_ram(PLAIN_RAM, "1", lost)? == "memory m flops: ram: it doesn't give the old word while writing it"
+    assert choose_ram(lost, "1", lost)? == one
+    let bypassed = lost.replace("mux %11, %12, %7", "mux %11, %5, %7")
+    assert choose_ram(bypassed, "1", lost)? == one
+
+    let falling = PLAIN_RAM.replace("write posedge", "write negedge")
+    assert choose_ram(falling, "1", PLAIN_RAM)? == "memory m flops: ram: it writes on the other clock edge"
+    let unclocked = PLAIN_RAM.replace("output \"q\" %8", "output \"q\" %7")
+    assert choose_ram(unclocked, "1", PLAIN_RAM)? == "memory m flops: a read has no register of its own right behind it"
+
+    // Two versions of one clock have the same edges, and a macro with two clocks doesn't say what happens then.
+    let two_clocks = PLAIN_RAM.replace("%8 = reg \"q\" u8 clock posedge %0", "%9 = input \"rclk\" clock !0\n%8 = reg \"q\" u8 clock posedge %9")
+    let gated = two_clocks.replace("input \"rclk\" clock", "gate %0, %1")
+    assert choose_ram(two_clocks, "1", two_clocks)? == one
+    assert choose_ram(gated, "1", two_clocks)? == "memory m flops: ram: it doesn't give the old word while writing it"
+    let related = "$two_clocks\nfact #0 = clocks sync [%0, %9] from designer !0"
+    assert choose_ram(related, "1", two_clocks)? == "memory m flops: ram: it doesn't give the old word while writing it"
+    let twice = PLAIN_RAM.replace("next %7", "next %9").replace("output", "%9 = mux %1, %10, %7 !0\n%10 = read %6, %3 !0\noutput")
+    assert choose_ram(twice, "1", PLAIN_RAM)? == "memory m flops: a register takes the word in more than one case"
+}

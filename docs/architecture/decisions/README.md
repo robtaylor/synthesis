@@ -42,6 +42,7 @@ Write all three in the same present tense and a reader can't tell *why we did it
 | [0002](0002-do-our-own-buffering-and-sizing-and-recover-origins-by-simulation.md) | Do our own buffering and sizing, and recover origins by simulation | Accepted (2026-12-28) |
 | [0003](0003-a-memory-owns-its-writes-and-reads-are-not-clocked.md) | A memory owns its writes and reads are not clocked | Accepted (2026-12-29) |
 | [0004](0004-an-instance-has-named-pins-and-no-meaning-of-its-own.md) | An instance has named pins and no meaning of its own | Accepted (2026-12-29) |
+| [0005](0005-describe-a-ram-macro-with-ordinary-rtl.md) | Describe a RAM macro with ordinary RTL | Accepted (2026-12-29) |
 
 (Replace the example row with real entries as you write them; `new decision` appends rows for you. `uv run docs/scripts/doctool.py lint` checks this table against the files.)
 

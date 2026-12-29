@@ -1,0 +1,234 @@
+/// Replaces a memory with the macros that were chosen for it, and the logic around them.
+namespace synth.gate
+
+/// A register on the clock of a read.
+priv fn Editor.after(mut e: Editor, r: ReadUse, name: str, value: u64, enable: Option<u64>) -> u64 {
+    let reg = synth.ir.Register { name: e.new_name(name), negedge: r.negedge, has_enable: enable is .Some(_), reset: .None, init: .None, is_sync: false }
+    let args = [r.clock, value].to_vec()
+    if enable is .Some(x) { args.push(x) }
+    e.add(.Reg { reg }, e.module.nodes[value].ty, args)
+}
+
+/// Where a port goes: the bank, the word in it, and whether the memory has that word.
+@derive(Copy)
+priv struct Place {
+    /// The whole address, as the design has it.
+    address: u64
+    bank: Option<u64>
+    low: u64
+    is_inside: Option<u64>
+}
+
+priv fn Editor.find_place(mut e: Editor, address: u64, ram: Ram, f: Fit) -> Place {
+    let bits = address_bits(ram.words)
+    let at = e.position(address, ram.first, ram.words)
+    let wide = e.resize(at, bits)
+    // Otherwise an address outside the memory would reach one of its words.
+    let is_inside: Option<u64> = if ram.first == 0 && e.module.nodes[address].ty.width() <= bits { .None } else {
+        let low = e.number(ram.first, 64)
+        let high = e.number(ram.first + ram.words - 1, 64)
+        let checks: Vec<u64> = [e.bit(.Le, [low, address]), e.bit(.Le, [address, high])]
+        .Some(e.bit(.And, checks))
+    }
+    if f.banks == 1 { return Place { address, bank: .None, low: wide, is_inside } }
+    let depth = address_bits(f.depth)
+    let bank = e.part(wide, depth, bits - depth)
+    let low = e.part(wide, 0, depth)
+    Place { address, bank: .Some(bank), low, is_inside }
+}
+
+/// `when`, if the port also goes to this bank.
+priv fn Editor.in_bank(mut e: Editor, when: u64, p: Place, bank: u64) -> u64 {
+    let .Some(b) = p.bank else { return when }
+    let number = e.number(bank, e.module.nodes[b].ty.width())
+    let hit = e.bit(.Eq, [b, number])
+    e.bit(.And, [when, hit])
+}
+
+/// When the macro has to read.
+priv fn Editor.read_when(mut e: Editor, r: ReadUse, d: ReadDemand) -> u64 {
+    let all = [r.enable ?? e.number(1, 1)].to_vec()
+    if d.only_wanted { for x in r.instead { all.push(if x.is_inverted { x.select } else { e.bit(.Not, [x.select]) }) } }
+    if all.len() == 1 { all[0] } else { e.bit(.And, all) }
+}
+
+/// The clocks and addresses of a macro, which are the same for every bank and slice.
+priv fn Editor.shared_inputs(mut e: Editor, ram: Ram, x: RamMacro, f: Fit, writes: Vec<Place>, reads: Vec<Place>) -> Map<u64, u64> {
+    let out: Map<u64, u64> = Map.new()
+    let places: Map<u64, Place> = Map.new()
+    for k in 0..reads.len() {
+        let r = x.ram.reads[f.reads[k]]
+        out.insert(r.clock, ram.reads[k].clock)
+        if places.lookup(r.address) is .Some(old) && old.address != reads[k].address {
+            // They're never needed at once.
+            let when = ram.reads[k].enable ?? e.number(1, 1)
+            e.choose_address(mut out, x, r.address, when, reads[k])
+            continue
+        }
+        places.insert(r.address, reads[k])
+        out.insert(r.address, e.resize(reads[k].low, x.module.nodes[r.address].ty.width()))
+    }
+    for k in 0..writes.len() {
+        let w = x.ram.writes[f.writes[k]].port
+        out.insert(w.clock, ram.writes[k].port.clock)
+        if places.lookup(w.address) is .Some(old) && old.address == writes[k].address { continue }
+        if out.contains(w.address) {
+            let enable = ram.writes[k].port.enable
+            let zero = e.number(0, e.module.nodes[enable].ty.width())
+            let when = e.bit(.Ne, [enable, zero])
+            e.choose_address(mut out, x, w.address, when, writes[k])
+            continue
+        }
+        places.insert(w.address, writes[k])
+        out.insert(w.address, e.resize(writes[k].low, x.module.nodes[w.address].ty.width()))
+    }
+    out
+}
+
+/// Gives an address input another value at some times.
+priv fn Editor.choose_address(mut e: Editor, mut inputs: Map<u64, u64>, x: RamMacro, port: u64, when: u64, to: Place) {
+    let width = x.module.nodes[port].ty.width()
+    let old = inputs.lookup(port) ?? e.number(0, width)
+    let new = e.resize(to.low, width)
+    inputs.insert(port, e.add(.Plain(.Mux), word(width), [when, new, old]))
+}
+
+/// When a bank needs each use of its macros. The parts of a write differ between slices, so those are by enable bit.
+priv struct BankDemand {
+    writes: Vec<Vec<u64>>
+    reads: Vec<u64>
+}
+
+priv fn Editor.bank_demand(mut e: Editor, ram: Ram, f: Fit, writes: Vec<Place>, reads: Vec<Place>, read_when: Vec<u64>, bank: u64) -> BankDemand {
+    let out = BankDemand { writes: [], reads: [] }
+    for k in 0..writes.len() {
+        let port = ram.writes[k].port
+        let hit = e.in_bank(writes[k].is_inside ?? e.number(1, 1), writes[k], bank)
+        let is_free = writes[k].is_inside is .None && writes[k].bank is .None
+        let bits = e.module.nodes[port.enable].ty.width()
+        out.writes.push([{
+            let own = e.part(port.enable, b, 1)
+            if is_free { own } else { e.bit(.And, [own, hit]) }
+        } for b in 0..bits])
+    }
+    for k in 0..reads.len() { out.reads.push(e.in_bank(read_when[k], reads[k], bank)) }
+    out
+}
+
+/// The value for one bit of an enable, as `RamMacro` defines it.
+priv fn Editor.enable_bit(mut e: Editor, x: RamMacro, node: u64, bit: u64, when: Vec<Option<u64>>) -> u64 {
+    let low = Literal { node, bit, inverted: true }
+    let is_low = x.is_idle(low)
+    let causes: Vec<u64> = []
+    for u in x.wanting(if is_low { low.opposite() } else { low }) { if when[u] is .Some(w) { causes.push(w) } }
+    let changes = e.any_of(causes)
+    if is_low { changes } else { e.bit(.Not, [changes]) }
+}
+
+/// The instance for slice `s` of a bank.
+priv fn Editor.macro_at(mut e: Editor, ram: Ram, x: RamMacro, f: Fit, shared: Map<u64, u64>, demand: BankDemand, name: str, s: u64) -> u64 {
+    let start = s * f.slice
+    let end = std.num.min(start + f.slice, ram.width)
+    let when: Vec<Option<u64>> = Vec.filled(x.count_uses(), .None)
+    let data: Map<u64, u64> = Map.new()
+    for k in 0..ram.writes.len() {
+        let own = x.ram.writes[f.writes[k]]
+        data.insert(own.port.data, ram.writes[k].port.data)
+        for p in 0..own.parts.len() {
+            let low = start + p * (x.ram.width / own.parts.len())
+            // Otherwise this part of the macro holds nothing.
+            if low < end { when[x.write_use(f.writes[k], p)] = .Some(demand.writes[k][low / (ram.width / demand.writes[k].len())]) }
+        }
+    }
+    for k in 0..ram.reads.len() { when[x.read_use(f.reads[k])] = .Some(demand.reads[k]) }
+    let args: Vec<u64> = []
+    let inputs: Vec<str> = []
+    for i in 0..x.module.nodes.len() {
+        let .Input(port) = x.module.nodes[i].op else { continue }
+        inputs.push(port.clone())
+        let width = x.module.nodes[i].ty.width()
+        let role = x.roles.lookup(i) ?? .Enable
+        // An input of a port that isn't used gets 0, unless it's an enable.
+        args.push(match role {
+            .Clock | .Address => shared.lookup(i) ?? e.number(0, width)
+            .Data => if data.lookup(i) is .Some(d) {
+                let part = e.part(d, start, end - start)
+                e.resize(part, width)
+            } else { e.number(0, width) }
+            .Enable => {
+                let bits = [e.enable_bit(x, i, width - 1 - b, when) for b in 0..width]
+                e.concat(bits)
+            }
+        })
+    }
+    e.add(.Inst { inst: synth.ir.Instance { name: e.new_name(name), of: x.module.name.clone(), inputs } }, .Instance, args)
+}
+
+/// The value of a read's register, from the outputs of the macros.
+priv fn Editor.result_of(mut e: Editor, r: ReadUse, name: str, d: ReadDemand, banks: Vec<u64>, place: Place) -> u64 {
+    let ty = e.module.nodes[r.register].ty
+    let out = banks[0]
+    if place.bank is .Some(b) {
+        let args = [e.after(r, "$name.bank", b, r.enable)].to_vec()
+        for x in banks { args.push(x) }
+        args.push(e.add(.Plain(.Any), e.module.nodes[out].ty, []))
+        out = e.add(.Plain(.Index), e.module.nodes[out].ty, args)
+    }
+    if d.holds && r.enable is .Some(enable) {
+        let fresh = e.after(r, "$name.fresh", enable, .None)
+        let kept = e.after(r, "$name.kept", out, .Some(fresh))
+        out = e.add(.Plain(.Mux), e.module.nodes[out].ty, [fresh, out, kept])
+    }
+    if e.module.nodes[out].ty != ty { out = e.add(.Plain(.Wrap), ty, [out]) }
+    for n in 0..r.instead.len() {
+        let k = r.instead.len() - 1 - n
+        let x = r.instead[k]
+        let .Some(other) = x.value else { continue }
+        let select = e.after(r, "$name.select$k", x.select, r.enable)
+        let value = e.after(r, "$name.instead$k", other, r.enable)
+        out = e.add(.Plain(.Mux), ty, if x.is_inverted { [select, out, value] } else { [select, value, out] })
+    }
+    out
+}
+
+/// Puts the macros of `f` in the place of a memory.
+pub fn Editor.place(mut e: Editor, ram: Ram, x: RamMacro, f: Fit) {
+    let .Mem(mem) = e.module.nodes[ram.memory].op.clone() else { return }
+    e.from = e.module.nodes[ram.memory].from.clone()
+    let writes = [e.find_place(ram.writes[k].port.address, ram, f) for k in 0..ram.writes.len()]
+    let reads = [e.find_place(ram.reads[k].address, ram, f) for k in 0..ram.reads.len()]
+    let shared = e.shared_inputs(ram, x, f, writes, reads)
+    let read_when = [e.read_when(ram.reads[k], f.demands[k]) for k in 0..ram.reads.len()]
+    e.release_name(mem.name)
+    let all: Vec<Vec<u64>> = []
+    for b in 0..f.banks {
+        let demand = e.bank_demand(ram, f, writes, reads, read_when, b)
+        let bank = if f.banks == 1 { "" } else { ".$b" }
+        all.push([e.macro_at(ram, x, f, shared, demand, "${mem.name}$bank${if f.slices == 1 { "" } else { ".$s" }}", s) for s in 0..f.slices])
+    }
+    for k in 0..ram.reads.len() {
+        let r = ram.reads[k]
+        let .Reg(reg) = e.module.nodes[r.register].op.clone() else { continue }
+        e.from = e.module.nodes[r.register].from.clone()
+        let banks: Vec<u64> = []
+        for row in all {
+            let parts: Vec<u64> = []
+            for n in 0..f.slices {
+                let s = f.slices - 1 - n
+                let pin = e.add(.Pin { name: x.outputs[f.reads[k]].clone() }, word(x.ram.width), [row[s]])
+                parts.push(e.part(pin, 0, std.num.min(f.slice, ram.width - s * f.slice)))
+            }
+            banks.push(e.concat(parts))
+        }
+        let value = e.result_of(r, reg.name, f.demands[k], banks, reads[k])
+        e.module.nodes[r.register].op = .Plain(.Wrap)
+        e.module.nodes[r.register].args = [value]
+    }
+    // Nothing that matters uses the memory or its reads any more.
+    for i in 0..e.module.nodes.len() {
+        let n = e.module.nodes[i]
+        if i != ram.memory && !(n.op is .Plain(.Read) && n.args[0] == ram.memory) { continue }
+        let ty = if i == ram.memory { synth.ir.Type.bit() } else { n.ty }
+        e.module.nodes[i] = synth.ir.Node { op: .Plain(.Any), ty, args: [], from: n.from.clone() }
+    }
+}

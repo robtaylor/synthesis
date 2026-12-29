@@ -16,7 +16,7 @@ The technology model answers questions about a process, such as which cells comp
 - User overrides such as extra `dont_use` cells. OpenROAD-flow-scripts excludes some ASAP7 cells that Liberty doesn't mark.
 - Looking up flops, clock gates and adders by role. Passes read `Cell.role` for now.
 - Synchronous resets built into a flop. Such a cell is listed as unknown.
-- Choosing a RAM macro. The model has the pins and timing of each, but not what its enables do.
+- What a RAM macro does. The model has the pins and timing of each, and [descriptions](mapping.md#choosing-ram-macros) say the rest.
 
 ## Reading Liberty
 

@@ -176,9 +176,12 @@ priv fn best_of(built: Vec<Built>, period: f64) -> u64 {
     best ?? 0
 }
 
-/// Maps the first module of a checked design.
-pub fn map(d: synth.ir.Design, move model: synth.tech.Model, move options: Options) -> Result needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { MapError, FormatError, synth.ir.Loop, std.sys.IoError } {
-    let module = build_memories(d.modules[0])?
+/// Maps the first module of a checked design. Each description is a module that does what the RAM macro of its name does.
+pub fn map(d: synth.ir.Design, move model: synth.tech.Model, move options: Options, descriptions: Vec<synth.ir.Module>) -> Result needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { MapError, FormatError, synth.ir.Loop, std.sys.IoError } {
+    let rams: Vec<RamMacro> = []
+    for x in descriptions { rams.push(describe(x, model)?) }
+    let chosen = use_rams(d.modules[0], model, rams)
+    let module = build_memories(chosen.module, chosen.refused)?
     let gates = Gates.new(model)?
     // Inputs come from a small buffer, and each output drives four of them.
     let driver = gates.families[gates.buffer].choices[0].clone()
@@ -212,6 +215,7 @@ pub fn map(d: synth.ir.Design, move model: synth.tech.Model, move options: Optio
         let x = built[k]
         report.push("${if k == best { "chosen" } else { "candidate" }} ${s.logics[x.way.logic].style.name()} delay ${x.delay} area ${x.area} files ${x.way.work} recipe '${x.way.recipe}'\n")
     }
+    for line in chosen.report { report.push(line.clone()) }
     let warnings = idle.report(d, s.module)
     for x in match_instances(s.module, s.model)? { for w in x.untimed(d, s.module, s.model) { warnings.push(w.clone()) } }
     // The module as it was read, so that a memory gives one warning and not one for each word.

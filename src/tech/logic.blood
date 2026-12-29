@@ -48,9 +48,12 @@ pub fn Table.select(t: Table, order: Vec<u64>) -> Table {
 }
 
 /// Every order of `n` variables, starting with the usual one.
-pub fn orders(n: u64) -> Vec<Vec<u64>> {
+pub fn orders(n: u64) -> Vec<Vec<u64>> { arrangements(n, n) }
+
+/// Every way to pick `count` different numbers below `n`, in every order.
+pub fn arrangements(count: u64, n: u64) -> Vec<Vec<u64>> {
     let out: Vec<Vec<u64>> = [[]]
-    for _ in 0..n {
+    for _ in 0..count {
         let longer: Vec<Vec<u64>> = []
         for o in out {
             for k in 0..n {

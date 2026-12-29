@@ -2,7 +2,7 @@
 
 An experimental RTL synthesis tool for ASICs, meant for open-source flows that give RTL engineers feedback.
 
-**This is an early prototype.** It takes one SystemVerilog module to a sized netlist of standard cells, using ABC for part of the work. Hierarchy is flattened, memories are built from flops unless the RTL instantiates a RAM macro, and timing ignores wires. Small modules have been [compared with Yosys after place and route](docs/plans/archive/first-prototype.md).
+**This is an early prototype.** It takes one SystemVerilog module to a sized netlist of standard cells, using ABC for part of the work. Hierarchy is flattened, memories are built from flops unless a RAM macro is instantiated or [described](docs/architecture/mapping.md#choosing-ram-macros), and timing ignores wires. Small modules have been [compared with Yosys after place and route](docs/plans/archive/first-prototype.md).
 
 The plan rests on three ideas:
 
@@ -72,6 +72,7 @@ Its checks need the importer, ABC, Yosys and Icarus Verilog:
 
 ```sh
 python3 tests/gate/check_netlists.py build/importer/synth-import build/synth abc my_library.lib
+python3 tests/gate/check_rams.py build/importer/synth-import build/synth abc my_library.lib
 python3 tests/gate/check_origins.py build/synth abc my_library.lib --ir my_module.ir
 ```
 

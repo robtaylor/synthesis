@@ -13,6 +13,7 @@ Mapping turns a checked module into a sized netlist of library cells in Verilog,
 | And-inverter graph with origins | `aig.blood` |
 | Adders, multipliers and sums of products | `arith.blood` |
 | Nested selects | `select.blood` |
+| Choosing RAM macros for memories | `ports.blood`, `ram.blood`, `place.blood`, `edit.blood` |
 | Building memories from flops | `memory.blood` |
 | Word level to graph | `lower.blood`, `flops.blood`, `settle.blood` |
 | Files exchanged with ABC, and running it | `xaiger.blood`, `abc.blood` |
@@ -31,7 +32,9 @@ Mapping turns a checked module into a sized netlist of library cells in Verilog,
 - Protecting clock-domain crossings. The [specification](../spec/ir-text-format.md) says logic that feeds a crossing can't be restructured, but all logic goes to ABC together. An inverter can also end up between two synchronizer flops. `synth check` lists the crossings.
 - Keeping the logic on asynchronous resets free of glitches, for the same reason.
 - Choosing between clocks, which stops with an error at the RTL line.
-- Choosing RAM macros. A memory in the RTL is always built from flops, and one that's written on two clocks is an error. Only macros that the RTL instantiates are used.
+- RAM macros for memories whose read isn't clocked, or that registers the address instead of the word. Neither gets a macro.
+- RAM macros with pins for tests or margins, because a description can't say what to put on them.
+- Copying a macro to get more read ports, and building memories from latches.
 - Macros with a combinational path, such as a RAM with an asynchronous read. They stop with an error.
 - Telling ABC when the outputs of a macro arrive. It restructures the logic after a RAM as if the data were there from the start of the cycle. Sizing does know.
 - Modules other than the first in the file.
@@ -54,9 +57,48 @@ Each AND records who asked for it only once something uses the result, because `
 
 A register that needs a flop the library lacks can store its inverse, use the other clock edge through an inverter, or tie off controls it doesn't need. Enabled clocks become clock-gate cells. The edge of the registers behind a gate decides which kind, and a gate used on both edges is an error.
 
+## Choosing RAM macros
+
+`synth map --rams FILES` takes descriptions of RAM macros. Each is a module with the name and ports of a cell, which does what the macro does. Rationale: [Decision 0005](decisions/0005-describe-a-ram-macro-with-ordinary-rtl.md). This one gives nothing useful on its output while it writes:
+
+```systemverilog
+module fakeram7_256x32 (
+    output reg [31:0] rd_out, input [7:0] addr_in, input we_in, input [31:0] wd_in, input clk, input ce_in);
+    reg [31:0] mem [0:255];
+    always @(posedge clk) if (ce_in) begin
+        if (we_in) begin mem[addr_in] <= wd_in; rd_out <= 'x; end
+        else rd_out <= mem[addr_in];
+    end
+endmodule
+```
+
+Import descriptions with `synth-import --max-array-bits 0`. Otherwise the importer makes registers of an array of up to 4,096 bits.
+
+`ram_of` in `ports.blood` finds the ports of a memory, in a description or a design. A read needs a register behind it, with nothing but muxes in between. An enable becomes a list of bits that all have to be true or false. Comparing those lists shows that one thing implies another, or that two never happen together. Where the lists can't show it, the answer is no.
+
+`ram.blood` tries each macro with each choice of its ports. An enable of the macro is idle at one level, and only has the other while a port that wants it is in use. From that follows when a port would act without being asked, and which ports can't be used together. A macro is refused if:
+
+- it can't do in one cycle what the design may ask for
+- it would give something else than the design wants when a word is read and written at once
+- it can't write parts of a word as small as the design does
+- it uses the other clock edge
+- it would write when the design doesn't
+
+Gated versions of one clock count as the same clock here, and so do clocks that a `clocks sync` fact relates.
+
+`place.blood` then builds what's needed around it:
+
+- Several macros side by side for wider words, and several banks for more words.
+- A register that keeps the word, if the macro's output changes at times when the design's doesn't.
+- Registers for the other values of the muxes between the read and its register. This covers a RAM that returns the new data while writing.
+- A mux for the address, if the design reads and writes different addresses but never at once.
+- A check of the address, if a write outside the memory could otherwise reach one of its words.
+
+The smallest choice wins, if it's smaller than flops. That area is an estimate: one flop, and a gate for each read and two for the enable, for each bit. Timing isn't considered, so a slow macro can win. The report has a line for each memory, with the macro or the reason that none fits.
+
 ## Memories
 
-`build_memories` runs before lowering. It turns each word into a register, or into one register for each part that has its own enable, and each read into an `index` over the words. A ROM becomes constants. The words are named as in the RTL, such as `m[4]`, and parts add a number, such as `m[4].1` for the second byte. Rationale: [Decision 0003](decisions/0003-a-memory-owns-its-writes-and-reads-are-not-clocked.md).
+`build_memories` runs before lowering, on the memories that didn't become macros. It turns each word into a register, or into one register for each part that has its own enable, and each read into an `index` over the words. A ROM becomes constants. The words are named as in the RTL, such as `m[4]`, and parts add a number, such as `m[4].1` for the second byte. Rationale: [Decision 0003](decisions/0003-a-memory-owns-its-writes-and-reads-are-not-clocked.md).
 
 ## Macros
 
@@ -126,6 +168,7 @@ synth map [--abc PROGRAM] [--period PS] [--dont-use NAMES] [--work DIR] [--recip
 
 - `check_netlists.py` simulates each netlist next to its RTL, and has Yosys prove it equivalent to the IR. Its cell models come from Yosys's own reading of the library. A proof that takes over 40 seconds counts as simulated only.
   It treats macros as the importer's check does. `test_ram.lib` has a made-up RAM that works with any standard cells.
+- `check_rams.py` makes up memories and RAM macros, maps one with the other, and simulates the netlist next to the RTL. An X in the netlist where the RTL has a value is an error, so it shows when a design relies on something that the macro leaves undefined.
 - `check_origins.py` takes the right answers from the graph that `synth map` gives to ABC, so it tests recovery but not the lowering before it. It measures how many gates name the right line, and fails if a gate names none, if fewer than 98% of the gates with a known function are right, or if fewer than 95% of the new ones are near.
 - `compare_yosys.py` compares delay and area with Yosys and ABC, timed by OpenSTA. It also fails if our timer and OpenSTA differ by 1% or more. Both tools break ties by the order of things in their input, and that alone moved Yosys's delay on `sums` between 711 and 915 ps. So each tool runs five times with its input shuffled, and the median counts.
 - `route.py` places and routes the netlists that `compare_yosys.py` kept, using OpenROAD-flow-scripts in Docker, and compares the results over several random seeds. With `--equal-speed`, it uses the netlists of ours that only aimed for the speed of Yosys.
@@ -134,6 +177,7 @@ synth map [--abc PROGRAM] [--period PS] [--dont-use NAMES] [--work DIR] [--recip
 Results on 2026-12-28:
 
 - **Equivalence.** Ten small designs passed on ASAP7, SKY130, Nangate45 and gf180. `mock-alu` and 20 Ibex modules passed on ASAP7. All were simulated. Eight designs have no finished proof: `mac`, `sums`, `widths`, `mock-alu`, `ibex_core`, `ibex_ex_block`, `ibex_multdiv_fast` and `ibex_cs_registers`. Most contain multipliers. Five of them were also tried for 15 minutes on ASAP7: `mac`, `sums`, `widths`, `mock-alu` and `ibex_cs_registers`.
+- **RAM macros.** On 2026-12-29, 1,200 made-up pairs of a memory and a macro passed on SKY130 and Nangate45. In over a third of them the macro was used. We planted 15 bugs, and 200 pairs showed each of them. Memories on gated clocks only have a unit test. These netlists are simulated, not proved.
 - **Origins.** On 12 modules on ASAP7 and 8 on SKY130, at least 98.5% of gates with a known function named the right line in every module. At least 97.9% of new gates named nearby logic.
 - **After routing.** OpenROAD keeps the `src` attribute of each cell as a property. In a routed `ibex_fetch_fifo` on ASAP7, all 796 cells that kept their name also kept their exact lines. The flow had replaced the other 71, all buffers or tie cells. Cells that the flow adds have no lines.
 - **Timing.** Our timer and OpenSTA agreed within 1% on every netlist compared.
@@ -142,3 +186,4 @@ Results on 2026-12-28:
 
 - [Decision 0001 — Separate synthesizer with its own two-level IR](decisions/0001-separate-synthesizer-with-its-own-two-level-ir.md)
 - [Decision 0002 — Do our own buffering and sizing, and recover origins by simulation](decisions/0002-do-our-own-buffering-and-sizing-and-recover-origins-by-simulation.md)
+- [Decision 0005 — Describe a RAM macro with ordinary RTL](decisions/0005-describe-a-ram-macro-with-ordinary-rtl.md)

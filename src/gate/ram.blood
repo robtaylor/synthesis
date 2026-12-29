@@ -1,0 +1,349 @@
+/// Finds the RAM macro for a memory, if one fits and is smaller than flops.
+namespace synth.gate
+
+/// What an input of a macro is for.
+@derive(Copy, Eq)
+pub enum Role { Clock, Address, Data, Enable }
+
+/// A RAM macro, described by a module that does the same.
+///
+/// Its uses are the parts of each write, then the reads. An enable has the level that some use wants only while that
+/// use is active. Otherwise it's idle: low if any use wants it high, and high if not.
+pub struct RamMacro {
+    pub module: synth.ir.Module
+    pub ram: Ram
+    /// The name of the output behind each read.
+    pub outputs: Vec<str>
+    pub roles: Map<u64, Role>
+    area: f64
+    uses: Vec<Condition>
+    /// The first use of each write, then of the reads.
+    first_use: Vec<u64>
+    /// The uses that want each level of an enable.
+    wanted_by: Map<Literal, Vec<u64>>
+}
+
+/// How a memory maps to macros.
+pub struct Fit {
+    pub ram: u64
+    /// The macro's port for each write and for each read.
+    pub writes: Vec<u64>
+    pub reads: Vec<u64>
+    pub demands: Vec<ReadDemand>
+    /// How many bits of the word each macro holds, and how many macros that takes.
+    pub slice: u64
+    pub slices: u64
+    /// How many words each macro holds. It's a power of two if there are several banks.
+    pub depth: u64
+    pub banks: u64
+    area: f64
+}
+
+/// What a read needs around the macro.
+@derive(Copy)
+pub struct ReadDemand {
+    /// The macro's output also changes at times when the register of the design doesn't.
+    pub holds: bool
+    /// The macro may only read if the word is wanted, because it couldn't write at the same time.
+    pub only_wanted: bool
+}
+
+pub fn RamMacro.write_use(x: RamMacro, write: u64, part: u64) -> u64 { x.first_use[write] + part }
+
+pub fn RamMacro.read_use(x: RamMacro, read: u64) -> u64 { x.first_use[x.ram.writes.len()] + read }
+
+pub fn RamMacro.count_uses(x: RamMacro) -> u64 { x.uses.len() }
+
+/// The uses that want an enable at this level.
+pub fn RamMacro.wanting(x: RamMacro, l: Literal) -> Vec<u64> { x.wanted_by.get_cloned(l) ?? [] }
+
+/// Whether an enable is at this level while nothing wants the other one.
+pub fn RamMacro.is_idle(x: RamMacro, l: Literal) -> bool { l.inverted == !x.wanting(Literal { inverted: false, ..l }).is_empty() }
+
+/// The uses that stop use `u`, because they want an enable that it needs idle at the other level.
+priv fn RamMacro.rivals(x: RamMacro, u: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for l in x.uses[u].all {
+        if !x.is_idle(l) { continue }
+        for a in x.wanting(l.opposite()) { if !out.contains(a) { out.push(a) } }
+    }
+    out
+}
+
+/// The uses that can together set off use `u` without asking for it, or `.None` if it takes `u` itself. If the list
+/// is empty, it also happens while the macro is idle.
+priv fn RamMacro.causes(x: RamMacro, u: u64, is_active: Vec<bool>) -> Option<Vec<u64>> {
+    let rivals = x.rivals(u)
+    let out: Vec<u64> = []
+    for l in x.uses[u].all {
+        if x.is_idle(l) { continue }
+        let makers = [a for a in x.wanting(l) if a != u && is_active[a] && !rivals.contains(a)]
+        if makers.is_empty() { return .None }
+        for a in makers { out.push(a) }
+    }
+    .Some(out)
+}
+
+priv fn bad(m: synth.ir.Module, why: str) -> MapError { MapError { node: .None, message: "the description of ${m.name} can't be used: $why" } }
+
+/// Gives an input of a description its role. Each has only one.
+priv fn assign(m: synth.ir.Module, mut roles: Map<u64, Role>, i: u64, role: Role, why: str) fails { MapError } {
+    if !m.nodes[i].op.is_input() { fail bad(m, why) }
+    if roles.lookup(i) is .Some(old) && old != role { fail bad(m, "${m.name_of(i)} has two different purposes") }
+    roles.insert(i, role)
+}
+
+/// Reads the description of a macro.
+pub fn describe(m: synth.ir.Module, model: synth.tech.Model) -> RamMacro fails { MapError } {
+    let cell = model.library.cells.find_index { c => c.name == m.name } ?? (fail MapError { node: .None, message: "the library has no cell ${m.name}, which a RAM description is for" })
+    let memories = [i for i in 0..m.nodes.len() if m.nodes[i].op is .Mem(_)]
+    if memories.len() != 1 { fail bad(m, "it has ${memories.len()} memories instead of one. Import it with --max-array-bits 0, so that a small one isn't turned into registers") }
+    let users = Users.new(m)
+    let ram = ram_of(m, users, memories[0]) catch { Unfit { why } => fail bad(m, why) }
+    if ram.first != 0 { fail bad(m, "its first word isn't at address 0") }
+    if ram.words < 2 { fail bad(m, "it has only one word") }
+    let roles: Map<u64, Role> = Map.new()
+    let uses: Vec<Condition> = []
+    let first_use: Vec<u64> = []
+    for w in ram.writes {
+        let why = "a write takes its clock, address or data from logic instead of a port"
+        assign(m, mut roles, w.port.clock, .Clock, why)?
+        assign(m, mut roles, w.port.address, .Address, why)?
+        assign(m, mut roles, w.port.data, .Data, why)?
+        first_use.push(uses.len())
+        for p in w.parts { uses.push(p.clone()) }
+    }
+    first_use.push(uses.len())
+    let outputs: Vec<str> = []
+    for r in ram.reads {
+        let why = "a read takes its clock or address from logic instead of a port"
+        assign(m, mut roles, r.clock, .Clock, why)?
+        assign(m, mut roles, r.address, .Address, why)?
+        uses.push(r.loads.clone())
+        let o = m.outputs.find_index { o => o.value == r.register } ?? (fail bad(m, "a read doesn't go to an output"))
+        outputs.push(m.outputs[o].name.clone())
+    }
+    for i in 0..m.nodes.len() {
+        // Loop variables become registers that nothing uses.
+        let is_used = users.is_output[i] || !users.of(i).is_empty()
+        if m.nodes[i].op.is_reg() && is_used && !ram.reads.any({ r => r.register == i }) { fail bad(m, "${m.name_of(i)} is a register that isn't behind a read") }
+        if m.nodes[i].op.holds_state() && !m.nodes[i].op.is_reg() && i != ram.memory { fail bad(m, "it contains an instance") }
+    }
+    let wanted_by: Map<Literal, Vec<u64>> = Map.new()
+    for u in 0..uses.len() {
+        for l in uses[u].all {
+            assign(m, mut roles, l.node, .Enable, "an enable is more than ports and their opposites that must all be true")?
+            wanted_by.push_entry(l, u)
+        }
+    }
+    for i in 0..m.nodes.len() {
+        if !m.nodes[i].op.is_input() { continue }
+        // Tying it to a level of our choice could put a real macro into a test mode.
+        let role = roles.lookup(i) ?? (fail bad(m, "nothing says what ${m.name_of(i)} does"))
+        if role == .Address && m.nodes[i].ty.width() < address_bits(ram.words) { fail bad(m, "${m.name_of(i)} can't reach every word") }
+    }
+    RamMacro { module: m.clone(), ram, outputs, roles, area: model.library.cells[cell].area, uses, first_use, wanted_by }
+}
+
+/// Checks one choice of ports, apart from the size.
+priv fn RamMacro.try_ports(x: RamMacro, m: synth.ir.Module, ram: Ram, writes: Vec<u64>, reads: Vec<u64>) -> Vec<ReadDemand> fails { Unfit } {
+    // Each clock of the macro can only get one of the design.
+    let clocks: Map<u64, u64> = Map.new()
+    for k in 0..writes.len() {
+        let own = x.ram.writes[writes[k]]
+        if own.port.negedge != ram.writes[k].port.negedge { fail Unfit { why: "it writes on the other clock edge" } }
+        clocks.insert(own.port.clock, ram.writes[k].port.clock)
+    }
+    for k in 0..reads.len() {
+        let own = x.ram.reads[reads[k]]
+        if own.negedge != ram.reads[k].negedge { fail Unfit { why: "it reads on the other clock edge" } }
+        clocks.insert(own.clock, ram.reads[k].clock)
+    }
+    let is_joined = [k for k in 0..writes.len() if clocks.lookup(x.ram.writes[writes[k]].port.clock) != .Some(ram.writes[k].port.clock)].len() > 0
+        || [k for k in 0..reads.len() if clocks.lookup(x.ram.reads[reads[k]].clock) != .Some(ram.reads[k].clock)].len() > 0
+    if is_joined { fail Unfit { why: "its ports share a clock, and those of the memory don't" } }
+
+    let is_active = Vec.filled(x.uses.len(), false)
+    // What each use takes in the design.
+    let when: Vec<Condition> = Vec.filled(x.uses.len(), Condition { all: [] })
+    for k in 0..writes.len() {
+        for p in 0..x.ram.writes[writes[k]].parts.len() {
+            is_active[x.write_use(writes[k], p)] = true
+            when[x.write_use(writes[k], p)] = ram.writes[k].when.clone()
+        }
+    }
+    for k in 0..reads.len() {
+        is_active[x.read_use(reads[k])] = true
+        when[x.read_use(reads[k])] = ram.reads[k].loads.clone()
+    }
+    for u in 0..x.first_use[x.ram.writes.len()] { if x.causes(u, is_active) is .Some(_) { fail Unfit { why: "it would write when the memory doesn't" } } }
+
+    let demands: Vec<ReadDemand> = []
+    for b in 0..reads.len() {
+        let r = ram.reads[b]
+        let u = x.read_use(reads[b])
+        let holds = match x.causes(u, is_active) {
+            .None => false
+            .Some(causes) => if causes.is_empty() { !r.loads.all.is_empty() } else { !causes.all({ a => when[a].implies(r.loads) }) }
+        }
+        let only_wanted = false
+        for a in 0..writes.len() { if x.try_pair(m, ram.writes[a], writes[a], r, reads[b])? { only_wanted = true } }
+        for a in 0..reads.len() {
+            if a == b || r.loads.excludes(ram.reads[a].loads) { continue }
+            let is_shared = x.ram.reads[reads[a]].address == x.ram.reads[reads[b]].address
+            if (is_shared && ram.reads[a].address != r.address) || x.rivals(u).contains(x.read_use(reads[a])) { fail Unfit { why: "it can't do two reads at once" } }
+        }
+        demands.push(ReadDemand { holds, only_wanted })
+    }
+    for a in 0..writes.len() {
+        for b in 0..writes.len() {
+            let p = ram.writes[a]
+            let q = ram.writes[b]
+            if a == b || p.when.excludes(q.when) || !m.can_coincide(p.edge(), q.edge()) { continue }
+            fail Unfit { why: "two writes can happen at once, and one has to win if they go to the same word" }
+        }
+    }
+    demands
+}
+
+/// Checks that a write and a read can use these two ports of the macro. Says if the macro may only read if the word is wanted.
+priv fn RamMacro.try_pair(x: RamMacro, m: synth.ir.Module, w: WriteUse, to: u64, r: ReadUse, from: u64) -> bool fails { Unfit } {
+    let put = x.ram.writes[to]
+    let get = x.ram.reads[from]
+    let is_shared = put.port.address == get.address
+    let is_apart = r.wanted.excludes(w.when)
+    if is_shared && w.port.address != r.address && !is_apart { fail Unfit { why: "it can't write one word and read another at once" } }
+    let read = x.read_use(from)
+    let parts = [x.write_use(to, p) for p in 0..put.parts.len()]
+    let stops_read = x.rivals(read).any({ a => parts.contains(a) })
+    let stops_write = parts.any({ p => x.rivals(p).contains(read) })
+    if (stops_read || stops_write) && !is_apart { fail Unfit { why: "it can't write and read at once" } }
+    let only_wanted = stops_write && !r.loads.excludes(w.when)
+    if is_apart || !m.can_coincide(w.edge(), r.edge()) { return only_wanted }
+    // With two clocks, the description can't say what happens if they're the same.
+    let is_open = put.port.clock != get.clock
+    for c in get.unless {
+        if c.excludes(put.when) { continue }
+        if !is_shared && !c.all.any({ l => x.module.is_same(l, put.port.address, get.address) }) { fail Unfit { why: "it doesn't give the word while writing any other" } }
+        is_open = true
+    }
+    if is_open && !r.ignores(w, m) { fail Unfit { why: "it doesn't give the old word while writing it" } }
+    only_wanted
+}
+
+/// Whether macros with `slice` bits of the word each can write just the parts that the design does.
+priv fn RamMacro.has_parts(x: RamMacro, ram: Ram, writes: Vec<u64>, slice: u64) -> bool {
+    for k in 0..writes.len() {
+        let groups = ram.writes[k].groups
+        let own = x.ram.width / x.ram.writes[writes[k]].parts.len()
+        let size = ram.width / groups.len()
+        let low: u64 = 0
+        while low < ram.width {
+            // Up to the end of the macro's part, of the slice or of the word.
+            let end = std.num.min(std.num.min(low + own, low - low % slice + slice), ram.width)
+            if groups[low / size] != groups[(end - 1) / size] { return false }
+            low = end
+        }
+    }
+    true
+}
+
+priv fn gcd(a: u64, b: u64) -> u64 { if b == 0 { a } else { gcd(b, a % b) } }
+
+/// How many bits of the word each macro can hold.
+priv fn RamMacro.best_slice(x: RamMacro, ram: Ram, writes: Vec<u64>) -> u64 fails { Unfit } {
+    let best: u64 = 0
+    let sizes = [x.ram.width].to_vec()
+    for w in ram.writes {
+        sizes.push(ram.width / w.parts.len())
+        sizes.push(gcd(ram.width / w.parts.len(), x.ram.width))
+    }
+    for s in sizes { if s <= x.ram.width && s > best && x.has_parts(ram, writes, s) { best = s } }
+    if best == 0 { fail Unfit { why: "it can't write such small parts of a word" } }
+    best
+}
+
+/// More than this isn't found on a macro, and the number of choices grows fast.
+const MAX_PORTS: u64 = 4
+
+/// The smallest way to use macro `k` for a memory. `flop` is the area of one.
+priv fn RamMacro.fit(x: RamMacro, m: synth.ir.Module, k: u64, ram: Ram, flop: f64) -> Fit fails { Unfit } {
+    let counts = [ram.writes.len(), ram.reads.len(), x.ram.writes.len(), x.ram.reads.len()]
+    if counts[0] > counts[2] || counts[1] > counts[3] {
+        fail Unfit { why: "it has ${counts[2]} write and ${counts[3]} read ports, and the memory needs ${counts[0]} and ${counts[1]}" }
+    }
+    if counts[2] > MAX_PORTS || counts[3] > MAX_PORTS { fail Unfit { why: "it has more than $MAX_PORTS ports of a kind" } }
+    let depth = if ram.words <= x.ram.words { x.ram.words } else { 1u64 << (std.bigint.BigInt.from_u64(x.ram.words).bit_len() - 1) }
+    let banks = (ram.words + depth - 1) / depth
+    let best: Option<Fit> = .None
+    let why = ""
+    for writes in synth.tech.arrangements(counts[0], counts[2]) {
+        for reads in synth.tech.arrangements(counts[1], counts[3]) {
+            try {
+                let demands = x.try_ports(m, ram, writes, reads)?
+                let slice = x.best_slice(ram, writes)?
+                let slices = (ram.width + slice - 1) / slice
+                // The words that `Editor.result_of` keeps in registers.
+                let kept: u64 = 0
+                for i in 0..reads.len() {
+                    if demands[i].holds { kept += 1 }
+                    for y in ram.reads[i].instead { if y.value is .Some(_) { kept += 1 } }
+                }
+                let area = x.area * (slices * banks).to_f64() + flop * (kept * ram.width).to_f64()
+                if best is .Some(b) && b.area <= area { continue }
+                best = .Some(Fit { ram: k, writes: writes.clone(), reads: reads.clone(), demands, slice, slices, depth, banks, area })
+            } catch { Unfit { why: reason } => if why == "" { why = reason } }
+        }
+    }
+    best ?? (fail Unfit { why })
+}
+
+/// A module whose memories are macros where that pays.
+pub struct WithRams {
+    pub module: synth.ir.Module
+    /// Why each of the other memories isn't one, by node.
+    pub refused: Map<u64, str>
+    /// A line for each memory.
+    pub report: Vec<str>
+}
+
+/// Uses macros for the memories that they fit and are smaller for.
+pub fn use_rams(m: synth.ir.Module, model: synth.tech.Model, rams: Vec<RamMacro>) -> WithRams {
+    let out = WithRams { module: m.clone(), refused: Map.new(), report: [] }
+    if rams.is_empty() { return out }
+    // The area of a flop and of a gate. Without a flop, the memory can only be a macro.
+    let flop = if find_flop(model, FlopNeed { negedge: false, async_reset: .None }) is .Some(found) { model.library.cells[found.choices[0].cell].area } else { std.f64.INFINITY }
+    let gate = if model.matches(synth.tech.Table.from_bits(2) { i => i != 3 }) is .Some(found) { model.library.cells[found[0].cell].area } else { 0.0 }
+    let e = Editor.new(m)
+    let users = Users.new(m)
+    for i in 0..m.nodes.len() {
+        let .Mem(mem) = m.nodes[i].op else { continue }
+        let reasons: Vec<str> = []
+        let best: Option<Fit> = .None
+        // The module as it is by now, because a macro can take over a register that another memory also feeds.
+        try {
+            let ram = ram_of(e.module, users, i)?
+            // Each bit has a flop, a mux to keep its value, and a gate for each read.
+            let flops = (flop + gate * (2 + ram.reads.len()).to_f64()) * (ram.width * ram.words).to_f64()
+            for k in 0..rams.len() {
+                let f = rams[k].fit(e.module, k, ram, if flop < std.f64.INFINITY { flop } else { 0.0 }) catch { Unfit { why } => {
+                    reasons.push("${rams[k].module.name}: $why")
+                    continue
+                } }
+                if f.area >= flops { reasons.push("${rams[k].module.name}: its area is ${f.area}, and flops take about $flops") }
+                else if !(best is .Some(b) && b.area <= f.area) { best = .Some(f) }
+            }
+            if best is .Some(f) {
+                e.place(ram, rams[f.ram], f)
+                users = Users.new(e.module)
+                out.report.push("memory ${mem.name} ram ${rams[f.ram].module.name} banks ${f.banks} slices ${f.slices}\n")
+                continue
+            }
+        } catch { Unfit { why } => reasons.push(why.clone()) }
+        let why = std.text.join(reasons, "; ")
+        out.report.push("memory ${mem.name} flops: $why\n")
+        out.refused.insert(i, why)
+    }
+    out.module = e.module.clone()
+    out
+}

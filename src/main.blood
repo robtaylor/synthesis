@@ -13,6 +13,7 @@ const USAGE: str = """
            --abc PROGRAM    the ABC to run (default: abc)
            --period PS      the clock period to aim for (default: as fast as possible)
            --dont-use NAMES  cells to avoid, separated by commas. A '*' stands for any text
+           --rams FILES     IR files that describe RAM macros of the library, separated by commas
            --work DIR       keep the files exchanged with ABC in this directory
            --recipe TEXT    ABC commands to restructure and map the logic, such as '&dch; &nf' (default: try several)
     """
@@ -88,7 +89,7 @@ priv fn Arguments.read() -> Arguments needs { std.sys.Env } fails { Problem } {
             continue
         }
         let value = std.sys.Env.arg(at) ?? (fail Problem { text: "$a needs a value" })
-        if a != "--abc" && a != "--dont-use" && a != "--period" && a != "--work" && a != "--recipe" { fail Problem { text: "unknown option $a" } }
+        if a != "--abc" && a != "--dont-use" && a != "--period" && a != "--work" && a != "--recipe" && a != "--rams" { fail Problem { text: "unknown option $a" } }
         out.options.insert(a, value)
         at += 1
     }
@@ -99,12 +100,16 @@ priv fn run_map(a: Arguments) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio
     let design = load_design(a.words[1])?
     let model = load_model(a.words.slice(3, a.words.len()), a.options.lookup("--dont-use") ?? "")?
     if design.modules.len() != 1 { fail Problem { text: "${a.words[1]}: error: only files with one module can be mapped" } }
+    let descriptions: Vec<synth.ir.Module> = []
+    if a.options.lookup("--rams") is .Some(paths) {
+        for path in paths.split(",") { for x in load_design("$path")?.modules { descriptions.push(x.clone()) } }
+    }
     let kept = a.options.lookup("--work")
     let period = std.num.parse_f64(a.options.lookup("--period") ?? "0") catch { _ => fail Problem { text: "--period needs a number" } }
     let work = kept.clone() ?? "${std.sys.temp_dir()}/synth-${std.sys.Process.pid()}"
     std.sys.Fs.make_dir_all(work)?
     let options = synth.gate.Options { abc: a.options.lookup("--abc") ?? "abc", work: work.clone(), period, recipe: a.options.lookup("--recipe") }
-    let out = try { synth.gate.map(design, move model, move options)? } catch {
+    let out = try { synth.gate.map(design, move model, move options, descriptions)? } catch {
         synth.gate.MapError { node, message } => {
             let place = if node is .Some(n) { design.place_of(design.modules[0], n) } else { a.words[1].clone() }
             fail Problem { text: "$place: error: $message" }
