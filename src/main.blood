@@ -4,6 +4,7 @@ namespace synth
 const USAGE: str = """
     usage: synth check FILE               report problems in an IR file
            synth format FILE              print an IR file in canonical form
+           synth flatten FILE             print the design as one module, with the others inlined
            synth cells LIBERTY...         list the cells of a library and what they do
            synth delays QUERIES LIBERTY...  look up delays; each query is a line 'CELL FROM TO SLEW LOAD'
            synth stubs LIBERTY...         print Verilog declarations of the memories in a library
@@ -100,7 +101,6 @@ priv fn Arguments.read() -> Arguments needs { std.sys.Env } fails { Problem } {
 priv fn run_map(a: Arguments) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { Problem, std.sys.IoError } {
     let design = load_design(a.words[1])?
     let model = load_model(a.words.slice(3, a.words.len()), a.options.lookup("--dont-use") ?? "")?
-    if design.modules.len() != 1 { fail Problem { text: "${a.words[1]}: error: only files with one module can be mapped" } }
     let descriptions: Vec<synth.ir.Module> = []
     if a.options.lookup("--rams") is .Some(paths) {
         for path in paths.split(",") { for x in load_design("$path")?.modules { descriptions.push(x.clone()) } }
@@ -112,7 +112,7 @@ priv fn run_map(a: Arguments) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio
     let work = kept.clone() ?? "${std.sys.temp_dir()}/synth-${std.sys.Process.pid()}"
     std.sys.Fs.make_dir_all(work)?
     let options = synth.gate.Options { abc: a.options.lookup("--abc") ?? "abc", work: work.clone(), period, recipe: a.options.lookup("--recipe"), leakage_weight }
-    let out = try { synth.gate.map(design, move model, move options, descriptions)? } catch {
+    let out = try { synth.gate.map(mut design, move model, move options, descriptions)? } catch {
         synth.gate.MapError { node, message } => {
             let place = if node is .Some(n) { design.place_of(design.modules[0], n) } else { a.words[1].clone() }
             fail Problem { text: "$place: error: $message" }
@@ -135,9 +135,10 @@ priv fn run() -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.St
     else if command == "stubs" && count > 1 { std.sys.Stdio.write_out(synth.tech.stubs(load_model(a.words.slice(1, count), "")?.library))? }
     else if command == "delays" && count > 2 { run_library(.Some(a.words[1].clone()), a.words.slice(2, count))? }
     else if command == "map" && count > 3 { run_map(a)? }
-    else if (command == "check" || command == "format") && count == 2 {
+    else if (command == "check" || command == "format" || command == "flatten") && count == 2 {
         let design = load_design(a.words[1])?
-        if command == "format" {
+        if command == "flatten" { design.flatten_top() catch { synth.ir.NotOne { message } => fail Problem { text: "${a.words[1]}: error: $message" } } }
+        if command != "check" {
             let text = synth.ir.write(design) catch { synth.ir.Loop { .. } => fail Problem { text: "${a.words[1]}: error: combinational loop" } }
             std.sys.Stdio.write_out(text)?
         }

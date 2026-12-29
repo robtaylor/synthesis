@@ -179,8 +179,9 @@ priv fn best_of(built: Vec<Built>, period: f64, weight: f64) -> u64 {
     best ?? 0
 }
 
-/// Maps the first module of a checked design. Each description is a module that does what the RAM macro of its name does.
-pub fn map(d: synth.ir.Design, move model: synth.tech.Model, move options: Options, descriptions: Vec<synth.ir.Module>) -> Result needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { MapError, FormatError, synth.ir.Loop, std.sys.IoError } {
+/// Maps a checked design, after inlining everything into its top module. `MapError` names a node of that one. Each description is a module that does what the RAM macro of its name does.
+pub fn map(mut d: synth.ir.Design, move model: synth.tech.Model, move options: Options, descriptions: Vec<synth.ir.Module>) -> Result needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { MapError, FormatError, synth.ir.Loop, std.sys.IoError } {
+    d.flatten_top() catch { synth.ir.NotOne { message } => fail MapError { node: .None, message } }
     let rams: Vec<RamMacro> = []
     for x in descriptions { rams.push(describe(x, model)?) }
     let chosen = use_rams(d.modules[0], model, rams)

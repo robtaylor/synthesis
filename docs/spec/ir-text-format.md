@@ -1,6 +1,6 @@
 # IR specification, version 0
 
-**Status:** Approved on 2026-12-28. [Memories](#memories) and [instances](#instances) were added on 2026-12-29. The reader, writer and checker are in `src/ir/`.
+**Status:** Approved on 2026-12-28. [Memories](#memories) and [instances](#instances) were added on 2026-12-29, and instances of modules in the same file later that day. The reader, writer and checker are in `src/ir/`.
 
 This spec defines the word-level IR and its text format for the [first prototype](../plans/archive/first-prototype.md). It doesn't depend on an implementation language. The gate level isn't covered here, because the prototype hands logic to ABC as XAIGER.
 
@@ -198,9 +198,11 @@ For [clock domains](#clock-domains), a memory launches data on the clock of each
 %7 = pin u32 %6 "q" !2
 ```
 
-An `inst` is one use of something that this file doesn't describe, such as a RAM macro. It names the module or library cell, and gives a value to each input by port name. An input takes data, a clock or a reset, whichever the value is. A `pin` is one output of an instance. It takes an `inst`, and no other operation does. Each output has at most one `pin`, and one that nothing reads needs none.
+An `inst` is one use of a module, or of something that this file doesn't describe, such as a RAM macro. It names the module or library cell, and gives a value to each input by port name. An input takes data, a clock or a reset, whichever the value is. A `pin` is one output of an instance. It takes an `inst`, and no other operation does. Each output has at most one `pin`, and one that nothing reads needs none.
 
-Nothing here says what an instance does, so no pass can remove one, merge two or move logic through it. The checker can't compare ports with the module's own, because it doesn't have them. The mapper does that against the library.
+If the file has a module with that name, the instance does what the module does. It has to connect every input, and names and types must match the module's ports. A `pin` always has a data type, so a module can't pass a clock or reset out to another one yet. A module can't contain itself.
+
+The rest of this section is about instances of anything else, which are black boxes. Nothing here says what one does, so no pass can remove one, merge two or move logic through it. The checker can't compare its ports with anything. The mapper does that against the library.
 
 The outputs are treated as if they only change at a clock edge. A combinational path through an instance is therefore not seen as part of a loop. For [clock domains](#clock-domains), an instance launches and captures data on each clock that goes into it, because nothing says which clock belongs to which port. With several clocks, some reported crossings may not exist.
 
@@ -239,7 +241,7 @@ Unknown operations, fields and versions are errors.
 
 ## Not in version 0
 
-Instances of modules in the same file, enums, structs, latches, tristates and carry-save values. Clock gates built from a latch and an AND gate are rejected too, until latches are supported. The importer must reject RTL that needs them, with a source line. Such instances come next, because NVDLA and Gemmini need them.
+Enums, structs, latches, tristates and carry-save values. Clock gates built from a latch and an AND gate are rejected too, until latches are supported. The importer must reject RTL that needs them, with a source line.
 
 ## Settled in review
 

@@ -488,18 +488,21 @@ priv fn Module.check_shape(m: Module, sources: u64) -> Vec<Finding> {
     out
 }
 
-priv fn check_module(mut m: Module, places: Vec<str>, mut out: Vec<Finding>) {
+priv fn Module.loop_error(m: Module, nodes: Vec<u64>, places: Vec<str>) -> Finding {
+    let steps: Vec<str> = ["${m.name_of(i)} at ${places[m.nodes[i].from.primary]}" for i in nodes]
+    error(places[m.nodes[nodes[0]].from.primary], "combinational loop: ${std.text.join(steps, ", ")}")
+}
+
+/// Checks one module by itself, and returns its order if it's sound. An instance of another module counts as a black box here.
+priv fn check_module(mut m: Module, places: Vec<str>, mut out: Vec<Finding>) -> Option<Order> {
     let before = out.len()
     out.append_move(m.check_shape(places.len()))
-    if out.len() > before { return }
+    if out.len() > before { return .None }
     m.check_names(places, mut out)
-    let order = m.order() catch {
-        Loop { nodes } => {
-            let steps: Vec<str> = ["${m.name_of(i)} at ${places[m.nodes[i].from.primary]}" for i in nodes]
-            out.push(error(places[m.nodes[nodes[0]].from.primary], "combinational loop: ${std.text.join(steps, ", ")}"))
-            return
-        }
-    }
+    let order = m.order() catch { Loop { nodes } => {
+        out.push(m.loop_error(nodes, places))
+        return .None
+    } }
     for i in order.nodes {
         // The operands of a register or memory may not have types yet, so those are checked below.
         if !m.nodes[i].op.holds_state() {
@@ -525,7 +528,7 @@ priv fn check_module(mut m: Module, places: Vec<str>, mut out: Vec<Finding>) {
         let ty = m.nodes[o.value].ty
         if !is_signal(ty) && !(ty is .Unknown) { out.push(error(places[o.from.primary], "output ${o.name} is ${ty.text()}, which isn't a signal")) }
     }
-    if out.len() > before { return }
+    if out.len() > before { return .None }
     for i in 0..m.nodes.len() {
         if m.nodes[i].op is .Onehot(fact) && m.facts[fact].needs_permission() {
             out.push(m.warning(i, places, "this select relies on a designer's claim that exactly one condition is true"))
@@ -534,7 +537,81 @@ priv fn check_module(mut m: Module, places: Vec<str>, mut out: Vec<Finding>) {
             out.push(m.warning(i, places, "clock ${m.name_of(m.nodes[i].args[0])} is used as data"))
         }
     }
-    Timing.new(m, order).warn(m, places, mut out)
+    .Some(order)
+}
+
+/// Checks that every instance of a module in this file connects each input, and that ports have the same names and
+/// types on both sides. All types have to be known.
+priv fn Design.check_connections(d: Design, places: Vec<str>, mut out: Vec<Finding>) {
+    let index = d.module_indices()
+    let inputs: Vec<Map<str, Type>> = []
+    for m in d.modules {
+        let own: Map<str, Type> = Map.new()
+        for node in m.nodes { if node.op is .Input(name) { own.insert(name.clone(), node.ty) } }
+        inputs.push(own)
+    }
+    for m in d.modules {
+        for i in 0..m.nodes.len() {
+            let node = m.nodes[i]
+            let p = Problems { found: [] }
+            if node.op is .Inst(inst) && index.lookup(inst.of) is .Some(k) {
+                for at in 0..inst.inputs.len() {
+                    let name = inst.inputs[at]
+                    let given = m.nodes[node.args[at]].ty
+                    match inputs[k].lookup(name) {
+                        .None => p.found.push("${inst.of} has no input $name")
+                        .Some(own) => if own != given { p.found.push("input $name of ${inst.of} is ${own.text()}, but it's given ${given.text()}") }
+                    }
+                }
+                if inst.inputs.len() < inputs[k].len() {
+                    for x in d.modules[k].nodes {
+                        if x.op is .Input(name) && !inst.inputs.contains(name) { p.found.push("input $name of ${inst.of} isn't connected") }
+                    }
+                }
+            }
+            if node.op is .Pin(name) && m.nodes[node.args[0]].op is .Inst(inst) && index.lookup(inst.of) is .Some(k) {
+                let child = d.modules[k]
+                match child.outputs.find_index({ o => o.name == name }) {
+                    .None => p.found.push("${inst.of} has no output $name")
+                    .Some(at) => {
+                        let own = child.nodes[child.outputs[at].value].ty
+                        if own != node.ty { p.found.push("output $name of ${inst.of} is ${own.text()}, not ${node.ty.text()}") }
+                    }
+                }
+            }
+            m.report(i, p, places, mut out)
+        }
+    }
+}
+
+/// Checks how the modules fit together. Loops, clock crossings and resets can go through several modules, so those
+/// are checked on a copy of the design with everything inlined.
+priv fn Design.check_whole(d: Design, orders: Vec<Option<Order>>, places: Vec<str>, mut out: Vec<Finding>) {
+    let before = out.len()
+    d.check_connections(places, mut out)
+    if out.len() > before { return }
+    let hierarchy = d.hierarchy() catch { Recursion { module } => {
+        out.push(error(d.modules[module].name, "this module contains itself"))
+        return
+    } }
+    // Most files have one module, so one that uses no others isn't copied.
+    for top in hierarchy.tops {
+        if hierarchy.uses[top].is_empty() && orders[top] is .Some(order) { Timing.new(d.modules[top], order).warn(d.modules[top], places, mut out) }
+    }
+    if hierarchy.uses.all({ u => u.is_empty() }) { return }
+    let flat = d.flatten(hierarchy) catch { WireLoop { module, nodes } => {
+        out.push(d.modules[module].loop_error(nodes, places))
+        return
+    } }
+    for top in hierarchy.tops {
+        if hierarchy.uses[top].is_empty() { continue }
+        let order = flat[top].order() catch { Loop { nodes } => {
+            out.push(flat[top].loop_error(nodes, places))
+            continue
+        } }
+        flat[top].check_names(places, mut out)
+        Timing.new(flat[top], order).warn(flat[top], places, mut out)
+    }
 }
 
 priv fn Module.report(m: Module, i: u64, p: Problems, places: Vec<str>, mut out: Vec<Finding>) {
@@ -562,7 +639,9 @@ pub fn check(mut d: Design) -> Vec<Finding> {
     for m in d.modules {
         if !names.insert(m.name.clone()) { out.push(error(m.name, "this module is defined twice")) }
     }
-    for k in 0..d.modules.len() { check_module(mut d.modules[k], places, mut out) }
+    let orders: Vec<Option<Order>> = []
+    for k in 0..d.modules.len() { orders.push(check_module(mut d.modules[k], places, mut out)) }
+    if !has_errors(out) { d.check_whole(orders, places, mut out) }
     out
 }
 

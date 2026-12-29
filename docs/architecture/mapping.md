@@ -37,7 +37,7 @@ Mapping turns a checked module into a sized netlist of library cells in Verilog,
 - Copying a macro to get more read ports, and building memories from latches.
 - Macros with a combinational path, such as a RAM with an asynchronous read. They stop with an error.
 - Telling ABC when the outputs of a macro arrive. It restructures the logic after a RAM as if the data were there from the start of the cycle. Sizing does know.
-- Files with more than one module, which are refused.
+- Mapping modules separately. Every module in the file is inlined into the top one first, and the top one has to be the only module that no other uses.
 
 ## Lowering
 

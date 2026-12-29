@@ -1,0 +1,195 @@
+/// Modules that use other modules in the same file.
+namespace synth.ir
+
+/// The modules of a design, with every module after the ones it uses.
+pub struct Hierarchy {
+    pub children_first: Vec<u64>
+    /// The modules that no other uses.
+    pub tops: Vec<u64>
+    /// The modules that each one uses, once each.
+    pub uses: Vec<Vec<u64>>
+}
+
+/// A module that contains itself, by index.
+@derive(Copy)
+pub struct Recursion { pub module: u64 }
+
+/// Where each module is, by name.
+pub fn Design.module_indices(d: Design) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    for k in 0..d.modules.len() { out.insert(d.modules[k].name.clone(), k) }
+    out
+}
+
+pub fn Design.hierarchy(d: Design) -> Hierarchy fails { Recursion } {
+    let index = d.module_indices()
+    let n = d.modules.len()
+    let uses: Vec<Vec<u64>> = []
+    let used = Vec.filled(n, false)
+    for m in d.modules {
+        let seen: Set<u64> = Set.new()
+        let list: Vec<u64> = []
+        for node in m.nodes {
+            if node.op is .Inst(inst) && index.lookup(inst.of) is .Some(k) {
+                if seen.insert(k) { list.push(k) }
+                used[k] = true
+            }
+        }
+        uses.push(list)
+    }
+    let out: Vec<u64> = []
+    let is_done = Vec.filled(n, false)
+    while out.len() < n {
+        let before = out.len()
+        for k in 0..n {
+            if !is_done[k] && uses[k].all({ c => is_done[c] }) {
+                is_done[k] = true
+                out.push(k)
+            }
+        }
+        if out.len() == before {
+            // Every module left uses another one that's left, so walking down must repeat.
+            let at = is_done.find_index { x => !x } ?? 0
+            let seen = Vec.filled(n, false)
+            while !seen[at] {
+                seen[at] = true
+                at = uses[at].find { c => !is_done[c] } ?? at
+            }
+            fail Recursion { module: at }
+        }
+    }
+    Hierarchy { children_first: out, tops: [k for k in 0..n if !used[k]], uses }
+}
+
+/// The same operation with `prefix` in front of its name, if it holds state.
+priv fn Op.inside(move op: Op, prefix: str) -> Op {
+    match move op {
+        .Reg(reg) => {
+            let r = move reg
+            r.name = "$prefix.${r.name}"
+            .Reg(r)
+        }
+        .Mem(mem) => {
+            let r = move mem
+            r.name = "$prefix.${r.name}"
+            .Mem(r)
+        }
+        .Inst(inst) => {
+            let r = move inst
+            r.name = "$prefix.${r.name}"
+            .Inst(r)
+        }
+        other => other
+    }
+}
+
+/// Copies the insides of every instance of a module in `flat` into this one, and the module's facts with them.
+/// The names of what holds state get the instance's name in front. Every module in `flat` has to be flat itself,
+/// and the connections have to be right.
+///
+/// Fails if some instances are only wired to each other in a circle, because then nothing drives the wire.
+pub fn Module.inline(m: Module, flat: Map<str, Module>) -> Module fails { Loop } {
+    let nodes: Vec<Node> = []
+    let facts: Vec<Fact> = m.facts.clone()
+    // What stands for a node that goes away: an input of the module inside, or an output of its instance.
+    // These and the operands are indices into `nodes` until the end.
+    let instead: Vec<Option<u64>> = []
+    let goes = Vec.filled(m.nodes.len(), false)
+    for node in m.nodes {
+        nodes.push(node.clone())
+        instead.push(.None)
+    }
+    // The outputs of each instance, by name.
+    let outputs: Map<(u64, str), u64> = Map.new()
+    for i in 0..m.nodes.len() {
+        let .Inst(inst) = m.nodes[i].op else { continue }
+        let .Some(child) = flat.get_view(inst.of) else { continue }
+        goes[i] = true
+        let first = nodes.len()
+        let first_fact = facts.len()
+        let given: Map<str, u64> = Map.new()
+        for k in 0..inst.inputs.len() { given.insert(inst.inputs[k].clone(), m.nodes[i].args[k]) }
+        for node in child.nodes {
+            let op = if node.op is .Onehot(fact) { Op.Onehot { fact: fact + first_fact } } else { node.op.clone().inside(inst.name) }
+            nodes.push(Node { op, ty: node.ty, args: [a + first for a in node.args], from: node.from.clone() })
+            let from: Option<u64> = if node.op is .Input(name) { given.lookup(name) } else { .None }
+            assert from is .Some(_) || !node.op.is_input()
+            instead.push(from)
+            goes.push(from is .Some(_))
+        }
+        for f in child.facts {
+            let copy = f.clone()
+            for k in 0..copy.args.len() { copy.args[k] += first }
+            facts.push(copy)
+        }
+        for o in child.outputs { outputs.insert((i, o.name.clone()), first + o.value) }
+    }
+    for i in 0..m.nodes.len() {
+        if m.nodes[i].op is .Pin(name) && goes[m.nodes[i].args[0]] {
+            let value = outputs.lookup((m.nodes[i].args[0], name.clone()))
+            assert value is .Some(_)
+            instead[i] = value
+            goes[i] = true
+        }
+    }
+    // Follow the wires to what drives them.
+    for i in 0..nodes.len() {
+        let path: Vec<u64> = []
+        let at = i
+        while instead[at] is .Some(next) {
+            path.push(at)
+            if path.len() > nodes.len() {
+                let around: Vec<u64> = []
+                for k in path { if k < m.nodes.len() && !around.contains(k) { around.push(k) } }
+                fail Loop { nodes: around }
+            }
+            at = next
+        }
+        for p in path { instead[p] = .Some(at) }
+    }
+    let position = Vec.filled<u64>(nodes.len(), 0)
+    let kept: Vec<Node> = []
+    for i in 0..nodes.len() {
+        position[i] = kept.len()
+        if !goes[i] { kept.push(nodes[i].clone()) }
+    }
+    let place: Vec<u64> = [position[instead[i] ?? i] for i in 0..nodes.len()]
+    for node in mut kept { node.args = [place[a] for a in node.args] }
+    for f in mut facts { f.args = [place[a] for a in f.args] }
+    let out: Vec<Output> = []
+    for o in m.outputs { out.push(Output { name: o.name.clone(), value: place[o.value], from: o.from.clone() }) }
+    Module { name: m.name.clone(), nodes: kept, facts, outputs: out }
+}
+
+/// Nodes of one module that are only wired to each other.
+pub struct WireLoop {
+    pub module: u64
+    pub nodes: Vec<u64>
+}
+
+/// Every module with everything that it uses from the file inlined, by index.
+pub fn Design.flatten(d: Design, h: Hierarchy) -> Vec<Module> fails { WireLoop } {
+    let flat: Map<str, Module> = Map.new()
+    for k in h.children_first {
+        let m = d.modules[k].inline(flat) catch { Loop { nodes } => fail WireLoop { module: k, nodes } }
+        flat.insert(m.name.clone(), m)
+    }
+    let out: Vec<Module> = []
+    for m in d.modules { if flat.get_cloned(m.name) is .Some(x) { out.push(x) } }
+    out
+}
+
+/// Why a design can't become one module.
+pub struct NotOne { pub message: str }
+
+/// Leaves only the top module, with the others inlined.
+pub fn Design.flatten_top(mut d: Design) fails { NotOne } {
+    let h = d.hierarchy() catch { Recursion { module } => fail NotOne { message: "module ${d.modules[module].name} contains itself" } }
+    if h.tops.len() != 1 {
+        let names: Vec<str> = [d.modules[k].name.clone() for k in h.tops]
+        fail NotOne { message: "there has to be one module that no other uses, but there are ${names.len()}: ${std.text.join(names, ", ")}" }
+    }
+    if d.modules.len() == 1 { return }
+    let flat = d.flatten(h) catch { WireLoop { module, .. } => fail NotOne { message: "module ${d.modules[module].name} has a combinational loop" } }
+    d.modules = [flat[h.tops[0]].clone()]
+}
