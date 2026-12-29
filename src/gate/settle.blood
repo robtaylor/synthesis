@@ -40,7 +40,7 @@ pub fn find_idle(m: synth.ir.Module, model: synth.tech.Model) -> Idle fails { Ma
     let idle = Idle.new()
     loop {
         let before = idle.bits.len()
-        lower(m, model, Style { booth: false, slack: 0 }, idle)?.add_idle(m, mut idle)
+        lower(m, model, Style.plain(), idle)?.add_idle(m, mut idle)
         if idle.bits.len() == before { break idle }
     }
 }

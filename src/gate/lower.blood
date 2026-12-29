@@ -178,7 +178,9 @@ priv fn Lowerer.only_used_through(l: Lowerer, start: u64, inner: u64) -> bool {
 /// The value of node `i`.
 priv fn Lowerer.number(l: Lowerer, i: u64) -> Number { Number { bits: l.values[i].clone(), signed: l.signed(i) } }
 
-priv fn Lowerer.add_terms(mut l: Lowerer, mut h: Heap, i: u64, negative: bool) {
+/// `is_copy` is for a sum that's also built by itself. Sums inside a copy aren't copied again, because chains
+/// of sums would grow with the square of their length.
+priv fn Lowerer.add_terms(mut l: Lowerer, mut h: Heap, i: u64, negative: bool, is_copy: bool) {
     let node = l.module.nodes[i].clone()
     let .Sum(terms) = node.op else { return }
     let width = h.columns.len()
@@ -190,9 +192,10 @@ priv fn Lowerer.add_terms(mut l: Lowerer, mut h: Heap, i: u64, negative: bool) {
             (.Arg(a), .None) => {
                 let start = node.args[a]
                 let inner = l.through_wraps(start, width)
-                if l.absorbed[inner] {
+                let copies = l.style.repeats && !is_copy && l.module.nodes[inner].op is .Sum(_)
+                if l.absorbed[inner] || copies {
                     l.out.graph.current = inner
-                    l.add_terms(mut h, inner, minus)
+                    l.add_terms(mut h, inner, minus, is_copy || !l.absorbed[inner])
                     l.out.graph.current = i
                 } else {
                     h.add(l.number(start), 0, minus)
@@ -210,7 +213,7 @@ priv fn Lowerer.add_terms(mut l: Lowerer, mut h: Heap, i: u64, negative: bool) {
 
 priv fn Lowerer.lower_sum(mut l: Lowerer, i: u64) -> Vec<u64> {
     let h = Heap.new(l.needed[i])
-    l.add_terms(mut h, i, false)
+    l.add_terms(mut h, i, false, false)
     let out = h.total(mut l.out.graph, l.style)
     // Nothing looks at the rest.
     while out.len() < l.width(i) { out.push(FALSE) }
