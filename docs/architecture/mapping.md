@@ -189,6 +189,7 @@ synth map [--abc PROGRAM] [--period PS] [--dont-use NAMES] [--work DIR] [--recip
 - `check_origins.py` takes the right answers from the graph that `synth map` gives to ABC, so it tests recovery but not the lowering before it. It measures how many gates name the right line, and fails if a gate names none, if fewer than 98% of the gates with a known function are right, or if fewer than 95% of the new ones are near.
 - `compare_yosys.py` compares delay and area with Yosys and ABC, timed by OpenSTA. It also fails if our timer and OpenSTA differ by 1% or more. Both tools break ties by the order of things in their input, and that alone moved Yosys's delay on `sums` between 711 and 915 ps. So each tool runs five times with its input shuffled, and the median counts.
 - `route.py` places and routes the netlists that `compare_yosys.py` kept, using OpenROAD-flow-scripts in Docker, and compares the results over several random seeds. With `--equal-speed`, it uses the netlists of ours that only aimed for the speed of Yosys.
+  `--platform` chooses between ASAP7 and GT2N, and `PLATFORMS` in the script has what differs. For GT2N, the libraries given to `compare_yosys.py` have to be the `w13_svt` flavour. That platform has no extraction rules, so its delays use the wires of the global router.
 - `pick_variants.py` routes functions that are written in several ways, and checks whether our timing before placement picks the one that's fastest after routing.
 
 Results on 2026-12-28:
