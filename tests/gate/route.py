@@ -26,6 +26,23 @@ from pathlib import Path
 LATENCY = 36
 TOOLS = ("ours", "yosys")
 SECONDS = 3000
+# Designs with less cell area than this get a sparser die, because their rows are too short to fill well.
+SMALL = 30
+SPARSE = 20
+
+
+def summarize(top: str, clocks: list[str], netlists: dict, delays: dict, area: float, report: dict) -> dict:
+    """What `route` needs to know about a design. `netlists` and `delays` are by tool or version, `area` is the
+    largest one, and `report` comes from any of our netlists."""
+    return {
+        "top": top,
+        "clocks": clocks,
+        "netlists": netlists,
+        "delays": delays,
+        "area": area,
+        "driver": report["input_driver"][0],
+        "load": report["output_load"][0],
+    }
 
 
 def constraints(summary: dict, period: float) -> str:
@@ -53,12 +70,10 @@ def constraints(summary: dict, period: float) -> str:
 
 def route(options: argparse.Namespace, design: Path, summary: dict, tool: str, seed: int) -> dict:
     """The metrics of one run, or its error."""
-    folder, ours, fastest = "route", "ours", min(summary["delays"].values())
-    if options.equal_speed:
-        folder, ours, fastest = "route-equal", "equal", summary["delays"]["yosys"]
-    work = design / folder / f"{tool}-{seed}"
-    netlists = summary["netlists"][ours if tool == "ours" else tool]
-    period = round(options.tightness * fastest, 1)
+    work = design / summary.get("folder", "route") / f"{tool}-{seed}"
+    netlists = summary["netlists"][tool]
+    period = round(options.tightness * min(summary["delays"].values()), 1)
+    utilization = min(options.utilization, SPARSE) if summary["area"] < SMALL else options.utilization
     inputs = {
         "config.mk": f"""export PLATFORM = {options.platform}
 export DESIGN_NAME = {summary["top"]}
@@ -67,7 +82,7 @@ export VERILOG_FILES = /work/netlist.v
 export SYNTH_NETLIST_FILES = /work/netlist.v
 export CORNER = {options.corner}
 export SDC_FILE = /work/constraint.sdc
-export CORE_UTILIZATION = {options.utilization}
+export CORE_UTILIZATION = {utilization}
 export CORE_ASPECT_RATIO = 1
 export CORE_MARGIN = 1
 export PLACE_DENSITY_LB_ADDON = 0.20
@@ -116,9 +131,12 @@ def spread(values: list[float]) -> str:
     return f"{statistics.median(values):8.1f} ({min(values):.1f}-{max(values):.1f})"
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("directory", type=Path)
+def clearly_faster(a: list[float], b: list[float]) -> bool:
+    """Runs that don't overlap at all are taken as a real difference."""
+    return max(a) < min(b)
+
+
+def add_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--jobs", type=int, default=5)
     parser.add_argument("--platform", default="asap7")
@@ -128,12 +146,23 @@ def main() -> int:
         "--tightness", type=float, default=0.75, help="the clock period, relative to the faster netlist"
     )
     parser.add_argument("--image", default="openroad/orfs:latest")
-    parser.add_argument("--equal-speed", action="store_true")
     parser.add_argument("--only", nargs="*", default=[], help="modules to route, instead of all of them")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("directory", type=Path)
+    add_options(parser)
+    parser.add_argument("--equal-speed", action="store_true")
     options = parser.parse_args()
     designs = {}
     for path in sorted(options.directory.glob("*/summary.json")):
         summary = json.loads(path.read_text())
+        if options.equal_speed:
+            theirs = summary["netlists"]["yosys"]
+            summary["netlists"] = {"ours": summary["netlists"]["equal"], "yosys": theirs}
+            summary["delays"] = {"yosys": summary["delays"]["yosys"]}
+            summary["folder"] = "route-equal"
         if not options.only or summary["top"] in options.only:
             designs[summary["top"]] = (path.parent, summary)
     assert designs, "nothing to route"
@@ -158,8 +187,7 @@ def main() -> int:
                 continue
             delays, areas = ({t: [r[k] for r in rs] for t, rs in results.items()} for k in ("delay", "area"))
             ratios = [statistics.median(x["ours"]) / statistics.median(x["yosys"]) for x in (delays, areas)]
-            # Runs that don't overlap at all are taken as a real difference.
-            is_clear = max(delays["ours"]) < min(delays["yosys"]) or max(delays["yosys"]) < min(delays["ours"])
+            is_clear = any(clearly_faster(delays[x], delays[y]) for x, y in (TOOLS, TOOLS[::-1]))
             print(
                 f"{top:24} delay {spread(delays['ours'])} | {spread(delays['yosys'])} | {ratios[0]:.3f}"
                 f"{' ' if is_clear else '~'} area {spread(areas['ours'])} | {spread(areas['yosys'])} | {ratios[1]:.3f}",

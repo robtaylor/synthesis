@@ -11,13 +11,14 @@ Take small arithmetic-heavy SystemVerilog modules to a mapped ASAP7 netlist in w
 - Decision 0001 reviewed by the maintainer.
 - Done: a way to run OpenROAD-flow-scripts. Its amd64 Docker image runs emulated on the development Mac.
 
-## Where things stand (2026-12-28)
+## Where things stand (2026-12-29)
 
 - Research is done. The notes are in `docs/research/`, except ABC and mockturtle, whose notes file wasn't saved.
 - WS1 is done. Blood 0.0.25 matched Rust on the graph benchmark.
 - WS2, WS3 and WS4 are done.
 - WS5 works from RTL to a sized netlist. Some equivalence proofs don't finish.
-- WS6 has started with a comparison before placement.
+- WS6 is done. After routing, our netlists are on average 11.5% faster than those from Yosys and ABC, at 6.6% more area. At equal speed, the eight that were larger are 8% smaller.
+- What's left is the eight unfinished proofs from WS5 and a decision on whether to accept them.
 
 ## Workstreams
 
@@ -93,13 +94,13 @@ Merge sum-of-products clusters, generate adder and compressor candidates, lower 
 **Left for later:**
 
 - Move the lookup of flops, clock gates and gate families into the technology model.
-- Turn mux chains into `priority` nodes in a pass over the IR, instead of finding them during lowering.
+- Turn mux chains into `priority` nodes in a pass over the IR, instead of finding them during lowering. This is now in the [follow-up plan](larger-designs.md).
 - Recover origins for each gate instead of each AND, which would remove several fix-ups.
 - Map the logic behind clock-domain crossings and asynchronous resets without restructuring it.
 
 ### WS6 — Evaluation
 
-**Status:** Twelve modules are compared before and after routing. The choice between RTL variants still has to be tested.
+**Status:** Done on 2026-12-29. The 90% target for picking RTL variants was narrowly missed, at 21 of 24.
 
 Compare with Yosys and ABC on the same Liberty and constraints, timed by OpenSTA, then after place and route.
 
@@ -125,7 +126,18 @@ Results on ASAP7 RVT at the typical corner, on 2026-12-29. Both tools used the c
 
 - **Before routing**, nets have no wire load. Reset pins aren't timed, because Yosys leaves resets without buffers and place and route would add them. Our area includes our own reset buffers.
 - **After routing**, both netlists went through OpenROAD-flow-scripts at the same corner, with a clock 25% faster than the quicker netlist. The clock has to be out of reach, because the flow stops working on timing once it's met. An earlier attempt with an easy clock gave meaningless results.
-- **Known cause of the extra area:** these netlists aim for speed alone. Before routing, ours are smaller on average when they aim for the speed of Yosys. That hasn't been checked after routing.
+- **The extra area comes from aiming for speed alone.** The eight modules with larger netlists were routed again, with ours only aiming for the speed of Yosys. The area is then 0.92 of Yosys's on average and every delay is within the noise. At full speed, the same eight are at 1.13 with 0.91 of the delay.
+- **`ibex_compressed_decoder`** is the exception, at 1.14 of the area even then. We don't simplify nested `case` logic at the word level, so ABC starts from 4578 AND gates instead of the 1896 that Yosys gives it.
+
+**Picking RTL variants.** `tests/gate/variants` has ten small functions, each written in three ways. All were mapped and routed five times. Of the 30 pairs of versions, 24 differ clearly after routing. Our timing before placement predicts 21 of those, or 88%. It picks the best version, or one that isn't clearly worse, for 8 of 10 functions.
+
+| Missed pair | Expected difference | Difference after routing |
+|---|---|---|
+| `saturate`, `signs` against `top_bits` | 1.4% slower | 0.7% faster |
+| `saturate`, `signs` against `wide` | 1.4% slower | 0.8% faster |
+| `first_one`, `down` against `isolate` | 1.0% slower | 5.2% faster |
+
+All three misses are between versions that we expected to be within 2% of each other, so a report for engineers should call such pairs too close to tell. That limit comes from these same results and needs a test on other designs. The set is also small, and we wrote it ourselves. `first_one` and `select16` were routed at 20% utilization instead of 50%, because designs that small don't fit well on a dense die.
 
 **LogikBench arithmetic**, also on 2026-12-29 and before routing. Of the 67 designs that import, 66 have a result from Yosys within its two minutes; `dotprod` doesn't. On average our delay is 0.75 of Yosys's and our area 1.16, or 0.77 at the speed of Yosys. The delay is clearly better on 62 and clearly worse on two carry-save adders, by 2% and 4%.
 
@@ -135,14 +147,14 @@ Results on ASAP7 RVT at the typical corner, on 2026-12-29. Both tools used the c
 **Exit criteria:**
 
 - Met: each result is the median of at least five perturbed runs, with its spread.
-- The report says how often we pick the RTL variant that wins after routing. The proposed target is 90%, counting only gaps above the noise.
+- Met: the report says how often we pick the RTL variant that wins after routing. The proposed target of 90%, counting only gaps above the noise, was narrowly missed.
 
 ## Phase exit criteria
 
 - [ ] All workstream exit criteria are met.
 - [x] Source locations survive placement in OpenROAD, or the gap is documented. They survive routing too, except on cells that the flow adds. See [mapping](../architecture/mapping.md#tests).
-- [ ] Delay and area are no worse than Yosys and ABC beyond the noise, or we know why. Delay is met. Area after routing needs a check at equal speed.
-- [ ] A follow-up plan covers memories, hierarchy, caching, and Gemmini and NVDLA.
+- [x] Delay and area are no worse than Yosys and ABC beyond the noise, or we know why.
+- [x] A follow-up plan covers memories, hierarchy, caching, and Gemmini and NVDLA. See [Larger designs](larger-designs.md).
 
 ## Open questions
 
