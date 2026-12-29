@@ -99,40 +99,44 @@ Merge sum-of-products clusters, generate adder and compressor candidates, lower 
 
 ### WS6 — Evaluation
 
-**Status:** Started. `tests/gate/compare_yosys.py` compares netlists before placement.
+**Status:** Twelve modules are compared before and after routing. The choice between RTL variants still has to be tested.
 
 Compare with Yosys and ABC on the same Liberty and constraints, timed by OpenSTA, then after place and route.
 
-First results on ASAP7 RVT at the typical corner, on 2026-12-28. Both tools used the cells that OpenROAD-flow-scripts allows, OpenSTA timed both, and nets had no wire load. Yosys ran ABC's speed script from OpenROAD-flow-scripts with each of three adders, and the fastest counts. Ratios below 1 mean ours is better.
+Results on ASAP7 RVT at the typical corner, on 2026-12-29. Both tools used the cells that OpenROAD-flow-scripts allows. Yosys ran ABC's speed script from OpenROAD-flow-scripts with each of three adders, and the one with the best median delay counts. Each number is a ratio of medians over five runs with shuffled input. Ratios below 1 mean ours is better.
 
-| Module | Delay ratio | Area ratio | Area ratio at Yosys's speed |
-|---|---|---|---|
-| `mac` | 0.78 | 0.59 | 0.56 |
-| `sums` | 0.79 | 0.86 | 0.48 |
-| `ibex_load_store_unit` | 0.87 | 1.04 | 0.93 |
-| `ibex_alu` | 0.75 | 1.19 | 0.72 |
-| `ibex_multdiv_fast` | 0.73 | 1.18 | 0.71 |
-| `ibex_ex_block` | 0.77 | 1.21 | 0.78 |
-| `ibex_fetch_fifo` | 0.94 | 0.95 | 0.94 |
-| `ibex_compressed_decoder` | 0.92 | 1.48 | 1.11 |
-| `ibex_id_stage` | 0.97 | 1.10 | 1.07 |
-| `ibex_multdiv_slow` | 0.89 | 0.99 | 0.87 |
-| `ibex_pmp` | 0.77 | 0.87 | 0.65 |
-| `ibex_cs_registers` | 0.84 | 1.04 | 0.92 |
-| Geometric mean | 0.83 | 1.02 | 0.79 |
+| Module | Delay | Area | Area at Yosys's speed | Delay after routing | Area after routing |
+|---|---|---|---|---|---|
+| `mac` | 0.72 | 1.02 | 0.50 | 0.79 | 0.96 |
+| `sums` | 0.70 | 0.97 | 0.53 | 0.76 | 0.95 |
+| `ibex_load_store_unit` | 0.88 | 1.11 | 0.98 | 0.98 (noise) | 1.07 |
+| `ibex_alu` | 0.79 | 1.21 | 0.82 | 0.89 | 1.20 |
+| `ibex_multdiv_fast` | 0.73 | 1.22 | 0.73 | 0.81 | 1.12 |
+| `ibex_ex_block` | 0.72 | 1.23 | 0.79 | 0.78 | 1.18 |
+| `ibex_fetch_fifo` | 0.85 | 0.99 | 0.91 | 0.98 (noise) | 0.97 |
+| `ibex_compressed_decoder` | 0.91 | 1.18 | 1.11 | 0.97 (noise) | 1.18 |
+| `ibex_id_stage` | 0.91 | 1.21 | 1.01 | 0.98 (noise) | 1.14 |
+| `ibex_multdiv_slow` | 0.91 | 1.01 | 0.89 | 0.95 | 1.04 |
+| `ibex_pmp` | 0.81 | 0.92 | 0.69 | 0.85 | 0.93 |
+| `ibex_cs_registers` | 0.80 | 1.16 | 0.98 | 0.91 | 1.09 |
+| Geometric mean | 0.81 | 1.10 | 0.81 | 0.88 | 1.07 |
 
-These are single runs, so small gaps may be noise. Reset pins aren't timed, because Yosys leaves resets without buffers and place and route would add them. Our area includes our own reset buffers.
+"Noise" means that the delay ranges of the two tools overlap. Our delay is clearly better on eight modules after routing and within the noise on the other four. Our area is worse on eight.
+
+- **Before routing**, nets have no wire load. Reset pins aren't timed, because Yosys leaves resets without buffers and place and route would add them. Our area includes our own reset buffers.
+- **After routing**, both netlists went through OpenROAD-flow-scripts at the same corner, with a clock 25% faster than the quicker netlist. The clock has to be out of reach, because the flow stops working on timing once it's met. An earlier attempt with an easy clock gave meaningless results.
+- **Known cause of the extra area:** these netlists aim for speed alone. Before routing, ours are smaller on average when they aim for the speed of Yosys. That hasn't been checked after routing.
 
 **Exit criteria:**
 
-- Each result is the median of at least five perturbed runs, with its spread.
+- Met: each result is the median of at least five perturbed runs, with its spread.
 - The report says how often we pick the RTL variant that wins after routing. The proposed target is 90%, counting only gaps above the noise.
 
 ## Phase exit criteria
 
 - [ ] All workstream exit criteria are met.
 - [x] Source locations survive placement in OpenROAD, or the gap is documented. They survive routing too, except on cells that the flow adds. See [mapping](../architecture/mapping.md#tests).
-- [ ] Delay and area are no worse than Yosys and ABC beyond the noise, or we know why.
+- [ ] Delay and area are no worse than Yosys and ABC beyond the noise, or we know why. Delay is met. Area after routing needs a check at equal speed.
 - [ ] A follow-up plan covers memories, hierarchy, caching, and Gemmini and NVDLA.
 
 ## Open questions
