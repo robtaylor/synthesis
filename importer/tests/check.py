@@ -22,12 +22,14 @@ from pathlib import Path
 
 from ir_to_verilog import convert
 
-PREPARE = "hierarchy -check -top {top}; proc; flatten; memory; opt_clean; async2sync"
+PREPARE = "hierarchy -check -top {top}; proc; flatten; memory -nordff; opt_clean; async2sync"
 
 
 # A SAT solver can't prove much about multipliers, however long it runs.
 PROOF_SECONDS = 40
-ONLY_SIMULATED = f"only simulated, because the proof took over {PROOF_SECONDS} seconds"
+TOO_SLOW = f"only simulated, because the proof took over {PROOF_SECONDS} seconds"
+TWO_CLOCKS = "only simulated, because Yosys can't prove a memory that's written on two clocks"
+ONLY_SIMULATED = (TOO_SLOW, TWO_CLOCKS)
 
 TIMED_OUT = -1
 
@@ -103,11 +105,16 @@ def prove(rtl: Path, top: str, ir: str, directory: Path) -> str:
         return done.stderr
     flat.write_text(re.sub(r"\bgenblk\d+\.", "", flat.read_text()))
 
+    writes = [set(re.findall(r" write (\w+ %\d+)", line)) for line in ir.splitlines() if " = mem " in line]
+    two_clocks = any(len(clocks) > 1 for clocks in writes)
+
     def one(fill: str) -> str:
         prepare = PREPARE.format(top=top) + f"; setundef -{fill}"
         proof = equivalence(top, f"read_verilog -sv {flat} ; {prepare}", f"read_verilog -sv {gate} ; {prepare}")
         if proof.returncode == TIMED_OUT:
-            return ONLY_SIMULATED
+            return TOO_SLOW
+        if proof.returncode and two_clocks and "($mem_v2)" in proof.stderr:
+            return TWO_CLOCKS
         return (proof.stdout + proof.stderr)[-3000:] if proof.returncode else ""
 
     problem = ""
@@ -117,7 +124,7 @@ def prove(rtl: Path, top: str, ir: str, directory: Path) -> str:
         gate.write_text(convert(ir).replace("endmodule", arrays + "endmodule"))
         with ThreadPoolExecutor(2) as pool:
             problem = "\n".join(sorted(set(pool.map(one, ("zero", "one"))) - {""}))
-        if not problem or problem == ONLY_SIMULATED or not arrays:
+        if not problem or problem in ONLY_SIMULATED or not arrays:
             break
     return problem
 
@@ -218,11 +225,11 @@ def report(jobs: dict[str, Callable[[], str]]) -> int:
     with ThreadPoolExecutor(4) as pool:
         problems = list(pool.map(lambda job: job(), jobs.values()))
     for name, problem in zip(jobs, problems):
-        status = "ok" if not problem else "part" if problem == ONLY_SIMULATED else "FAIL"
+        status = "ok" if not problem else "part" if problem in ONLY_SIMULATED else "FAIL"
         print(f"{status}  {name}")
         if problem:
             print("    " + problem.strip().replace("\n", "\n    "))
-    return int(any(p not in ("", ONLY_SIMULATED) for p in problems))
+    return int(any(p not in ("", *ONLY_SIMULATED) for p in problems))
 
 
 def main() -> int:

@@ -176,11 +176,17 @@ priv fn Parser.sum(mut p: Parser, mut args: Vec<u64>) -> Vec<Term> fails { Synta
     terms
 }
 
+/// `posedge` or `negedge`. True for the falling edge.
+priv fn Parser.negedge(mut p: Parser) -> bool fails { SyntaxError } {
+    if p.accept("negedge")? { return true }
+    p.expect("posedge")?
+    false
+}
+
 /// Everything after the register's type.
 priv fn Parser.register(mut p: Parser, name: str, mut args: Vec<u64>) -> Register fails { SyntaxError } {
     p.expect("clock")?
-    let negedge = p.accept("negedge")?
-    if !negedge { p.expect("posedge")? }
+    let negedge = p.negedge()?
     args.push(p.value()?)
     p.expect("next")?
     args.push(p.value()?)
@@ -198,6 +204,43 @@ priv fn Parser.register(mut p: Parser, name: str, mut args: Vec<u64>) -> Registe
     let init: Option<std.bigint.BigInt> = if p.accept("any")? { .None } else { .Some(p.integer()?) }
     let is_sync = p.accept("sync")?
     Register { name: name.clone(), negedge, has_enable, reset, init, is_sync }
+}
+
+/// Everything after the memory's name.
+priv fn Parser.memory(mut p: Parser, name: str, mut args: Vec<u64>) -> (Memory, Type) fails { SyntaxError } {
+    let line = p.line()
+    let word = p.data_type()?
+    if !(word is .Data { signed: false, .. }) { fail SyntaxError { line, message: "the words of a memory are unsigned" } }
+    p.expect("words")?
+    let first = p.number()?
+    p.expect("to")?
+    let last = p.number()?
+    if last < first || last - first >= MAX_WORDS {
+        fail SyntaxError { line, message: "a memory has 1 to $MAX_WORDS words, and the first one comes first" }
+    }
+    let words = last - first + 1
+    let negedges: Vec<bool> = []
+    while p.accept("write")? {
+        negedges.push(p.negedge()?)
+        args.push(p.value()?)
+        for part in ["at", "data", "enable"] {
+            p.expect(part)?
+            args.push(p.value()?)
+        }
+    }
+    p.expect("init")?
+    let init: Option<Vec<std.bigint.BigInt>> = .None
+    if !p.accept("any")? {
+        let values: Vec<std.bigint.BigInt> = []
+        p.expect("[")?
+        loop {
+            values.push(p.integer()?)
+            if !p.accept(",")? { break }
+        }
+        p.expect("]")?
+        init = .Some(values)
+    }
+    (Memory { name: name.clone(), first, negedges, init }, Type.Memory { width: word.width(), words })
 }
 
 priv fn Parser.plain(mut p: Parser, op: Plain, mut args: Vec<u64>) -> Type fails { SyntaxError } {
@@ -263,6 +306,12 @@ priv fn Parser.node(mut p: Parser) -> Node fails { SyntaxError } {
             let name = p.take(.Text, "a register name")?
             ty = p.data_type()?
             .Reg(p.register(name, mut args)?)
+        }
+        "mem" => {
+            let name = p.take(.Text, "a memory name")?
+            let (memory, kind) = p.memory(name, mut args)?
+            ty = kind
+            .Mem(memory)
         }
         _ => {
             let .Some(plain) = Plain.parse(word) else {

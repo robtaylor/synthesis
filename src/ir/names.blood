@@ -38,7 +38,7 @@ pub fn Plain.form(op: Plain) -> Form {
         .Shl | .Shr => Form.list(.DataType, 2, 2)
         .AsReset => Form.list(.ResetLevel, 1, 1)
         .Not | .AsClock | .ClockLevel | .ResetLevel => Form.list(.Nothing, 1, 1)
-        .Eq | .Ne | .Lt | .Le | .Gate => Form.list(.Nothing, 2, 2)
+        .Eq | .Ne | .Lt | .Le | .Read | .Gate => Form.list(.Nothing, 2, 2)
         .Mux | .ClockMux => Form.list(.Nothing, 3, 3)
         .And | .Or | .Xor => Form.list(.Nothing, 2, MANY)
         .Concat => Form.list(.Nothing, 1, MANY)
@@ -71,6 +71,7 @@ pub fn Plain.text(op: Plain) -> str {
         .Mux => "mux"
         .Index => "index"
         .Priority => "priority"
+        .Read => "read"
         .Gate => "gate"
         .ClockMux => "clkmux"
         .AsClock => "as_clock"
@@ -84,7 +85,7 @@ pub fn Plain.text(op: Plain) -> str {
 pub fn Plain.parse(word: str) -> Option<Plain> {
     let all: Vec<Plain> = [
         .Any, .Wrap, .Eq, .Ne, .Lt, .Le, .Shl, .Shr, .And, .Or, .Xor, .Not, .Concat, .Mux, .Index, .Priority,
-        .Gate, .ClockMux, .AsClock, .ClockLevel, .AsReset, .ResetLevel, .ResetAny,
+        .Read, .Gate, .ClockMux, .AsClock, .ClockLevel, .AsReset, .ResetLevel, .ResetAny,
     ]
     for op in all {
         if op.text() == word { return .Some(op) }

@@ -1,0 +1,147 @@
+/// Builds memories from registers, for those that no macro takes.
+namespace synth.gate
+
+/// A module that's getting new nodes, all from the same place in the RTL.
+priv struct Editor {
+    module: synth.ir.Module
+    from: synth.ir.Provenance
+}
+
+priv fn Editor.add(mut e: Editor, op: synth.ir.Op, ty: synth.ir.Type, args: Vec<u64>) -> u64 {
+    e.module.nodes.push(synth.ir.Node { op: op.clone(), ty, args: args.clone(), from: e.from.clone() })
+    e.module.nodes.len() - 1
+}
+
+priv fn Editor.bit(mut e: Editor, op: synth.ir.Plain, args: Vec<u64>) -> u64 { e.add(.Plain(op), synth.ir.Type.bit(), args) }
+
+priv fn word(width: u64) -> synth.ir.Type { .Data { signed: false, width } }
+
+/// Bits `low` and up of a node, `width` of them.
+priv fn Editor.part(mut e: Editor, i: u64, low: u64, width: u64) -> u64 {
+    if e.module.nodes[i].ty.width() == width { return i }
+    e.add(.Slice { low }, word(width), [i])
+}
+
+/// Which word an address names, counting from 0. It only has to be right for addresses that the
+/// memory has, because reading any other gives `any`. That makes the higher bits unnecessary.
+priv fn Editor.position(mut e: Editor, address: u64, first: u64, words: u64) -> u64 {
+    let width = std.num.max(1, std.bigint.BigInt.from_u64(words - 1).bit_len())
+    let offset = first % (1 << width)
+    if offset == 0 { return if e.module.nodes[address].ty.width() <= width { address } else { e.part(address, 0, width) } }
+    let own = std.num.max(e.module.nodes[address].ty.width(), width) + 1
+    let terms: Vec<synth.ir.Term> = [
+        synth.ir.Term { negative: false, left: .Arg(0), right: .None },
+        synth.ir.Term { negative: true, left: .Lit(std.bigint.BigInt.from_u64(offset)), right: .None },
+    ]
+    let exact = e.add(.Sum { terms }, .Data { signed: true, width: own }, [address])
+    e.add(.Plain(.Wrap), word(width), [exact])
+}
+
+/// A write whose enable and data are split into the parts of a word, lowest part first.
+priv struct SplitWrite {
+    address: u64
+    enables: Vec<u64>
+    data: Vec<u64>
+}
+
+/// How many parts of a word need their own register, so that every enable bit covers whole parts.
+priv fn parts_of(m: synth.ir.Module, ports: Vec<synth.ir.WritePort>, width: u64) -> u64 {
+    let parts: u64 = 1
+    for p in ports { parts = std.num.max(parts, m.nodes[p.enable].ty.width()) }
+    // Each number of enable bits divides the width, but not always the others. Single bits always work.
+    for p in ports { if parts % m.nodes[p.enable].ty.width() != 0 { return width } }
+    parts
+}
+
+priv fn Editor.split(mut e: Editor, p: synth.ir.WritePort, width: u64, parts: u64) -> SplitWrite {
+    let size = width / parts
+    let own = e.module.nodes[p.enable].ty.width()
+    let out = SplitWrite { address: p.address, enables: [], data: [] }
+    for part in 0..parts {
+        out.enables.push(e.part(p.enable, part * own / parts, 1))
+        out.data.push(e.part(p.data, part * size, size))
+    }
+    out
+}
+
+/// The registers of the word at address `at`, lowest part first. `like` has what they all share.
+priv fn Editor.word_registers(mut e: Editor, writes: Vec<SplitWrite>, clock: u64, like: synth.ir.Register, at: u64, size: u64, init: Option<std.bigint.BigInt>) -> Vec<u64> {
+    let number = e.add(.Const { value: std.bigint.BigInt.from_u64(at) }, word(64), [])
+    let hits: Vec<u64> = []
+    for w in writes { hits.push(e.bit(.Eq, [w.address, number])) }
+    let parts = writes[0].data.len()
+    let out: Vec<u64> = []
+    for part in 0..parts {
+        let loads: Vec<u64> = []
+        let next: u64 = 0
+        for k in 0..writes.len() {
+            loads.push(e.bit(.And, [hits[k], writes[k].enables[part]]))
+            let data = writes[k].data[part]
+            next = if k == 0 { data } else { e.add(.Plain(.Mux), word(size), [loads[k], data, next]) }
+        }
+        let load = if loads.len() == 1 { loads[0] } else { e.bit(.Or, loads) }
+        let reg = like.clone()
+        reg.name = if parts == 1 { "${like.name}[$at]" } else { "${like.name}[$at].$part" }
+        if init is .Some(value) {
+            let one = std.bigint.BigInt.one()
+            reg.init = .Some(value.shr(part * size).bit_and(one.shl(size).sub(one)))
+        }
+        out.push(e.add(.Reg { reg }, word(size), [clock, next, load]))
+    }
+    out
+}
+
+/// A value for every word of memory `i`, from registers or, if nothing writes it, constants.
+priv fn Editor.build(mut e: Editor, m: synth.ir.Module, i: u64) -> Vec<u64> fails { MapError } {
+    let .Mem(mem) = m.nodes[i].op else { return [] }
+    let .Memory { width, words } = m.nodes[i].ty else { return [] }
+    let ports = m.nodes[i].write_ports()
+    for p in ports {
+        if p.clock != ports[0].clock || p.negedge != ports[0].negedge {
+            fail MapError { node: .Some(i), message: "a memory that's written on two clocks can't be built from flops" }
+        }
+    }
+    let parts = parts_of(m, ports, width)
+    let writes: Vec<SplitWrite> = []
+    for p in ports { writes.push(e.split(p, width, parts)) }
+    let negedge = ports.len() > 0 && ports[0].negedge
+    let like = synth.ir.Register { name: mem.name.clone(), negedge, has_enable: true, reset: .None, init: .None, is_sync: false }
+    let out: Vec<u64> = []
+    for w in 0..words {
+        let init: Option<std.bigint.BigInt> = if mem.init is .Some(values) { .Some(values[w].clone()) } else { .None }
+        if ports.is_empty() {
+            let op: synth.ir.Op = if init is .Some(value) { .Const { value } } else { .Plain(.Any) }
+            out.push(e.add(op, word(width), []))
+            continue
+        }
+        let registers = e.word_registers(writes, ports[0].clock, like, mem.first + w, width / parts, init)
+        registers.reverse()
+        out.push(if parts == 1 { registers[0] } else { e.add(.Plain(.Concat), word(width), registers) })
+    }
+    out
+}
+
+/// Replaces each memory with registers, and each read with a select over them.
+pub fn build_memories(m: synth.ir.Module) -> synth.ir.Module fails { MapError } {
+    let e = Editor { module: m.clone(), from: synth.ir.Provenance { primary: 0, others: [] } }
+    let words: Map<u64, Vec<u64>> = Map.new()
+    for i in 0..m.nodes.len() {
+        if !(m.nodes[i].op is .Mem(_)) { continue }
+        e.from = m.nodes[i].from.clone()
+        words.insert(i, e.build(m, i)?)
+        // Nothing reads this node after the loop below.
+        e.module.nodes[i] = synth.ir.Node { op: .Plain(.Any), ty: synth.ir.Type.bit(), args: [], from: m.nodes[i].from.clone() }
+    }
+    for i in 0..m.nodes.len() {
+        if !(m.nodes[i].op is .Plain(.Read)) { continue }
+        let values = words.get_cloned(m.nodes[i].args[0]) ?? []
+        e.from = m.nodes[i].from.clone()
+        let first = if m.nodes[m.nodes[i].args[0]].op is .Mem(mem) { mem.first } else { 0 }
+        let args = [e.position(m.nodes[i].args[1], first, values.len())].to_vec()
+        for v in values { args.push(v) }
+        args.push(e.add(.Plain(.Any), m.nodes[i].ty, []))
+        e.module.nodes[i].op = .Plain(.Index)
+        e.module.nodes[i].args = args
+    }
+    e.module.clone()
+}

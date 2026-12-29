@@ -42,11 +42,12 @@ priv fn push_factor(mut out: str, f: Factor, args: Vec<u64>, id: Vec<u64>) {
     }
 }
 
+priv fn edge_text(negedge: bool) -> str { if negedge { "negedge" } else { "posedge" } }
+
 priv fn push_register(mut out: str, node: Node, r: Register, id: Vec<u64>) {
     out.push("reg ")
     quote(mut out, r.name)
-    let edge = if r.negedge { "negedge" } else { "posedge" }
-    out.push(" ${node.ty.text()} clock $edge %${id[node.clock()]} next %${id[node.next()]}")
+    out.push(" ${node.ty.text()} clock ${edge_text(r.negedge)} %${id[node.clock()]} next %${id[node.next()]}")
     if node.enable() is .Some(enable) { out.push(" enable %${id[enable]}") }
     if r.reset is .Some(use) && node.reset() is .Some(signal) {
         let kind = if use.is_async { "async" } else { "sync" }
@@ -57,6 +58,20 @@ priv fn push_register(mut out: str, node: Node, r: Register, id: Vec<u64>) {
         .None => out.push(" init any")
     }
     if r.is_sync { out.push(" sync") }
+}
+
+priv fn push_memory(mut out: str, node: Node, mem: Memory, id: Vec<u64>) {
+    let .Memory { width, words } = node.ty else { return }
+    out.push("mem ")
+    quote(mut out, mem.name)
+    out.push(" u$width words ${mem.first} to ${mem.first + words - 1}")
+    for w in node.write_ports() {
+        out.push(" write ${edge_text(w.negedge)} %${id[w.clock]} at %${id[w.address]} data %${id[w.data]} enable %${id[w.enable]}")
+    }
+    match mem.init {
+        .Some(values) => out.push(" init [${std.text.join([v.to_str() for v in values], ", ")}]")
+        .None => out.push(" init any")
+    }
 }
 
 /// The definition without its number or source. `id` and `fact_id` give the numbers to print.
@@ -90,6 +105,7 @@ priv fn node_text(node: Node, id: Vec<u64>, fact_id: Vec<u64>) -> str {
             out.push(" by #${fact_id[fact]}")
         }
         .Reg { reg } => push_register(mut out, node, reg, id)
+        .Mem { mem } => push_memory(mut out, node, mem, id)
         .Plain { op } => {
             out.push(op.text())
             let form = op.form()
@@ -209,16 +225,16 @@ priv fn write_module(mut out: str, m: Module, table: SourceTable) fails { Loop }
     let n = m.nodes.len()
     let id = Vec.filled<u64>(n, 0)
     let sequence: Vec<u64> = [i for i in 0..n if m.nodes[i].op.is_input()]
-    let registers: Vec<Key> = []
+    let states: Vec<Key> = []
     let deepest: u64 = 0
     for i in 0..n {
         deepest = std.num.max(deepest, order.depth[i])
-        if m.nodes[i].op is .Reg(reg) {
-            registers.push(Key { source: table.id[m.nodes[i].from.primary], text: reg.name.clone(), index: i })
+        if m.nodes[i].op.holds_state() {
+            states.push(Key { source: table.id[m.nodes[i].from.primary], text: m.name_of(i), index: i })
         }
     }
-    registers.sort()
-    for key in registers { sequence.push(key.index) }
+    states.sort()
+    for key in states { sequence.push(key.index) }
     for k in 0..sequence.len() { id[sequence[k]] = k }
 
     // Facts are numbered after values, so the text that values are sorted by can't name them.
@@ -227,7 +243,7 @@ priv fn write_module(mut out: str, m: Module, table: SourceTable) fails { Loop }
     let levels: Vec<Vec<u64>> = [[] for _ in 0..deepest + 1]
     for i in 0..n {
         let op = m.nodes[i].op
-        if !op.is_input() && !op.is_reg() { levels[order.depth[i]].push(i) }
+        if !op.is_input() && !op.holds_state() { levels[order.depth[i]].push(i) }
     }
     for level in levels {
         let keys: Vec<Key> = []

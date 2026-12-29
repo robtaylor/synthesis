@@ -54,13 +54,15 @@ int run(int argc, char **argv) {
     driver.cmdLine.add("--trust-unique", trust,
                        "Let `unique` and `priority` drop cases that aren't covered. If the claim is wrong, "
                        "the hardware won't match the RTL");
-    driver.cmdLine.add("--max-array-bits", array_bits, "Largest array to build from registers (default 4096)",
+    driver.cmdLine.add("--max-array-bits", array_bits, "Largest array to build from registers and not as a memory (default 4096)",
                        "<bits>");
     diag::setup_messages(driver.diagEngine);
     driver.diagEngine.setMessage(diag::HighImpedanceUnsupported, "high-impedance values (Z) aren't supported yet");
     driver.diagEngine.setSeverity(diag::HighImpedanceUnsupported, slang::DiagnosticSeverity::Error);
     driver.diagEngine.setMessage(NotSupported, "{}");
     driver.diagEngine.setSeverity(NotSupported, slang::DiagnosticSeverity::Error);
+    // It's built from registers instead, or rejected if it's too large for that.
+    driver.diagEngine.setSeverity(diag::MemoryNotInferred, slang::DiagnosticSeverity::Warning);
     driver.diagEngine.setMessage(Undriven, "{}");
     driver.diagEngine.setSeverity(Undriven, slang::DiagnosticSeverity::Warning);
     if (!driver.parseCommandLine(argc, argv))
@@ -70,6 +72,10 @@ int run(int argc, char **argv) {
         return 0;
     }
     trust_unique = trust.value_or(false);
+    if (settings.allow_dual_edge_ff.value_or(false)) {
+        std::cerr << "error: --allow-dual-edge-ff isn't supported, because the IR has no register with two edges\n";
+        return 2;
+    }
     fixup_options(settings, driver);
     if (!driver.processOptions())
         return 2;

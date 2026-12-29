@@ -13,6 +13,7 @@ Mapping turns a checked module into a sized netlist of library cells in Verilog,
 | And-inverter graph with origins | `aig.blood` |
 | Adders, multipliers and sums of products | `arith.blood` |
 | Nested selects | `select.blood` |
+| Building memories from flops | `memory.blood` |
 | Word level to graph | `lower.blood`, `flops.blood`, `settle.blood` |
 | Files exchanged with ABC, and running it | `xaiger.blood`, `abc.blood` |
 | Origin recovery | `recover.blood` |
@@ -30,6 +31,7 @@ Mapping turns a checked module into a sized netlist of library cells in Verilog,
 - Protecting clock-domain crossings. The [specification](../spec/ir-text-format.md) says logic that feeds a crossing can't be restructured, but all logic goes to ABC together. An inverter can also end up between two synchronizer flops. `synth check` lists the crossings.
 - Keeping the logic on asynchronous resets free of glitches, for the same reason.
 - Choosing between clocks, which stops with an error at the RTL line.
+- RAM macros. Every memory is built from flops, and one that's written on two clocks is an error.
 - Modules other than the first in the file.
 
 ## Lowering
@@ -49,6 +51,10 @@ An OR of two opposite shifts whose amounts add up to the width becomes one rotat
 Each AND records who asked for it only once something uses the result, because `Selects` tries conditions that it may not need.
 
 A register that needs a flop the library lacks can store its inverse, use the other clock edge through an inverter, or tie off controls it doesn't need. Enabled clocks become clock-gate cells. The edge of the registers behind a gate decides which kind, and a gate used on both edges is an error.
+
+## Memories
+
+`build_memories` runs before lowering. It turns each word into a register, or into one register for each part that has its own enable, and each read into an `index` over the words. A ROM becomes constants. The words are named as in the RTL, such as `m[4]`, and parts add a number, such as `m[4].1` for the second byte. Rationale: [Decision 0003](decisions/0003-a-memory-owns-its-writes-and-reads-are-not-clocked.md).
 
 ## Registers that do nothing
 

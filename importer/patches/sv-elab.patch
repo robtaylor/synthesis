@@ -1,3 +1,198 @@
+diff --git a/src/initialization.cc b/src/initialization.cc
+index af616e2..9130dff 100644
+--- a/src/initialization.cc
++++ b/src/initialization.cc
+@@ -142,11 +142,9 @@ void finalize_variable_initialization(NetlistContext &netlist)
+ 		}
+ 
+ 		auto variable = Variable::from_symbol(&symbol);
+-#ifndef SLANG_NO_YOSYS
+ 		if (netlist.is_inferred_memory(*variable_symbol)) {
+ 			// Nothing to do
+ 		} else
+-#endif
+ 		{
+ 			auto signal = netlist.convert_static(variable);
+ 			ir::Value cl, cr; // lhs/rhs of a new connection
+diff --git a/src/lvalue.cc b/src/lvalue.cc
+index 60012b6..a1d4a12 100644
+--- a/src/lvalue.cc
++++ b/src/lvalue.cc
+@@ -90,16 +90,11 @@ std::optional<LValue> LValue::analyze(
+ 				expr, ese.value().type->isBitstreamType() && ese.value().type->hasFixedRange());
+ 
+ 		if (context.netlist.is_inferred_memory(ese.value()) &&
+-				context.procedural->timing.kind != ProcessTiming::Initial) {
+-#ifndef SLANG_NO_YOSYS
+-			ir::Value address = context(ese.selector());
++				context.procedural && !context.in_initial_process()) {
++			ir::Value address = context.memory_address(ese.selector());
+ 			auto variable =
+ 					Variable::from_symbol(&ese.value().as<ast::ValueExpressionBase>().symbol);
+ 			return LValue::memoryWrite(variable, address, ese.type->getBitstreamWidth());
+-#else
+-			// Unreachable: memory inference is disabled under SLANG_NO_YOSYS
+-			assert_invariant(false && "unreachable");
+-#endif
+ 		}
+ 
+ 		std::optional<LValue> inner = analyze(context, ese.value());
+diff --git a/src/memory.h b/src/memory.h
+index 9942321..b5c05a4 100644
+--- a/src/memory.h
++++ b/src/memory.h
+@@ -35,6 +35,11 @@ struct InferredMemoryDetector : public TimingPatternInterpretor,
+ 	std::function<bool(const ast::InstanceSymbol &sym)> should_dissolve;
+ 	bool disallow_implicit = false;
+ 
++	// The processes that write each candidate, by constant index, or none if it isn't constant
++	using Writers = std::map<std::optional<int32_t>, std::set<const ast::Symbol *>>;
++	std::map<const ast::Symbol *, Writers> writers;
++	const ast::Symbol *current_process = nullptr;
++
+ 	InferredMemoryDetector(NetlistContext &netlist, SynthesisSettings &settings,
+ 			std::function<bool(const ast::InstanceSymbol &sym)> should_dissolve,
+ 			EvalContext &evalCtx)
+@@ -175,6 +180,13 @@ struct InferredMemoryDetector : public TimingPatternInterpretor,
+ 					raw_lexpr = &sel.value();
+ 					if (ast::ValueExpressionBase::isKind(sel.value().kind)) {
+ 						// a potential memory candidate
++						std::optional<int32_t> index;
++						ast::EvalContext constants(ast::ASTContext(
++								netlist.compilation.getRoot(), ast::LookupLocation::max));
++						if (auto value = sel.selector().eval(constants); value.isInteger())
++							index = value.integer().as<int32_t>();
++						writers[&sel.value().as<ast::ValueExpressionBase>().symbol][index].insert(
++								current_process);
+ 						return;
+ 					}
+ 				} break;
+@@ -199,7 +211,27 @@ struct InferredMemoryDetector : public TimingPatternInterpretor,
+ 		visitDefault(sym);
+ 	}
+ 
+-	void handle(const ast::ProceduralBlockSymbol &symbol) { interpret(symbol); }
++	void handle(const ast::ProceduralBlockSymbol &symbol)
++	{
++		current_process = &symbol;
++		// An element that's a clock or an asynchronous control has to be a register
++		LHSVisitor events(*this);
++		if (symbol.getBody().kind == ast::StatementKind::Timed)
++			symbol.getBody().as<ast::TimedStatement>().timing.visit(events);
++		interpret(symbol);
++	}
++
++	// Whether two processes can write the same element
++	bool has_shared_writes(const ast::Symbol &symbol)
++	{
++		std::set<const ast::Symbol *> all;
++		for (auto &[index, processes] : writers[&symbol]) {
++			if (processes.size() > 1)
++				return true;
++			all.insert(processes.begin(), processes.end());
++		}
++		return all.size() > 1 && writers[&symbol].count(std::nullopt);
++	}
+ 
+ 	virtual void handle_comb_like_process(
+ 			const ast::ProceduralBlockSymbol &, const ast::Statement &body)
+diff --git a/src/slang_frontend.cc b/src/slang_frontend.cc
+index 8a3cc51..1491b7f 100644
+--- a/src/slang_frontend.cc
++++ b/src/slang_frontend.cc
+@@ -504,6 +504,21 @@ ir::Value inside_comparison(EvalContext &eval, ir::Value left,
+ 	}
+ }
+ 
++// The contents of a memory are known here, as those of any other variable
++bool EvalContext::in_initial_process() const
++{
++	return procedural && procedural->timing.kind == ProcessTiming::Initial;
++}
++
++ir::Value EvalContext::memory_address(const ast::Expression &selector)
++{
++	ir::Value address = (*this)(selector);
++	// A negative index has to become an address that's out of range
++	if (selector.type->isSigned() && address.size() < 32)
++		address.extend_u0(32, true);
++	return address;
++}
++
+ bool NetlistContext::is_inferred_memory(const ast::Symbol &symbol)
+ {
+ 	return detected_memories.count(&symbol);
+@@ -1386,7 +1401,7 @@ ir::Value EvalContext::operator()(ast::Expression const &expr)
+ 	case ast::ExpressionKind::NamedValue:
+ 		{
+ 			const ast::Symbol &symbol = expr.as<ast::ValueExpressionBase>().symbol;
+-			if (netlist.is_inferred_memory(symbol)) {
++			if (netlist.is_inferred_memory(symbol) && !in_initial_process()) {
+ 				netlist.add_diag(diag::BadMemoryExpr, expr.sourceRange);
+ 				goto error;
+ 			}
+@@ -1558,14 +1573,14 @@ ir::Value EvalContext::operator()(ast::Expression const &expr)
+ 		{
+ 			const ast::ElementSelectExpression &elemsel = expr.as<ast::ElementSelectExpression>();
+ 
+-			if (netlist.is_inferred_memory(elemsel.value()) && !in_sva_expression) {
++			if (netlist.is_inferred_memory(elemsel.value()) && !in_sva_expression &&
++					!in_initial_process()) {
+ 				uint64_t width = elemsel.type->getBitstreamWidth();
+ 				auto memory_symbol = &elemsel.value().as<ast::ValueExpressionBase>().symbol;
+ 				assert_invariant(netlist.emitted_mems.count(memory_symbol));
+ 				ir::Memory *memory = netlist.emitted_mems.at(memory_symbol);
+ 				ret = netlist.add_placeholder_signal(width);
+-				// TODO: signedness
+-				ir::Value address = (*this)(elemsel.selector());
++				ir::Value address = memory_address(elemsel.selector());
+ 				netlist.backend->add_read_port(memory, address, ret);
+ 				break;
+ 			}
+@@ -2840,7 +2855,14 @@ public:
+ 	void detect_memories(const ast::InstanceBodySymbol &body)
+ 	{
+ 		mem_detect.process(body);
+-		netlist.detected_memories = mem_detect.memory_candidates;
++		for (auto symbol : mem_detect.memory_candidates) {
++			auto &type = symbol->as<ast::VariableSymbol>().getType();
++			if (netlist.backend->wants_memory(type.getBitstreamWidth(),
++						type.getFixedRange().lower(),
++						mem_detect.find_user_hint(*symbol).has_value(),
++						mem_detect.has_shared_writes(*symbol)))
++				netlist.detected_memories.insert(symbol);
++		}
+ 	}
+ 
+ 	void add_internal_wires(const ast::InstanceBodySymbol &body)
+@@ -2923,13 +2945,9 @@ public:
+ 	void handle(const ast::InstanceBodySymbol &body)
+ 	{
+ 		if (&body == &netlist.realm) {
+-#ifndef SLANG_NO_YOSYS
+ 			// This is the containing instance body for this netlist;
+-			// find inferred memories. Without Yosys there is no memory
+-			// lowering, so nothing is ever inferred as a memory and the
+-			// memory read/write handling stays unreachable.
++			// find inferred memories
+ 			detect_memories(body);
+-#endif
+ 			// add all internal wires before we enter the body
+ 			add_internal_wires(body);
+ 			// Evaluate inline initializers on variables
+diff --git a/src/slang_frontend.h b/src/slang_frontend.h
+index c7d8845..0e83169 100644
+--- a/src/slang_frontend.h
++++ b/src/slang_frontend.h
+@@ -473,6 +473,8 @@ struct EvalContext {
+ 
+ 	// Evaluates the given symbols/expressions to their value in this context
+ 	ir::Value operator()(ast::Expression const &expr);
++	bool in_initial_process() const;
++	ir::Value memory_address(const ast::Expression &selector);
+ 
+ 	// Evaluates the given expression using SVA rules.
+ 	// See IEEE Std 1800-2017 section 16.14.6
 diff --git a/src/statements.h b/src/statements.h
 index d85dac6..d0b5d76 100644
 --- a/src/statements.h

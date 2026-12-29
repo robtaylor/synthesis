@@ -111,7 +111,7 @@ void BackendGraphBuilder::connect(ir::Value target, ir::Value source) {
         Recorded &signal = ops[t.op];
         assert_invariant(signal.kind == Recorded::Signal);
         if (signal.driver[t.bit] != t)
-            throw Unsupported(signal.source, "'" + signal.name + "' has more than one driver");
+            signal.has_conflict = true;
         signal.driver[t.bit] = source[i];
     }
 }
@@ -141,8 +141,9 @@ void BackendGraphBuilder::add_register(std::string_view name, Recorded reg, cons
     const Recorded &signal = ops[q[0].op];
     if (signal.is_array && signal.width > max_array_bits)
         throw Unsupported(signal.source, "'" + signal.name + "' has " + std::to_string(signal.width) +
-                                             " bits, and memories aren't supported yet. Use --max-array-bits to "
-                                             "build larger arrays from registers");
+                                             " bits, and can't be a memory because of how it's used. A reset or a use "
+                                             "of the whole array prevents that. Use --max-array-bits to build it "
+                                             "from registers");
     constexpr std::string_view prefix = "$driver$";
     reg.name = name.starts_with(prefix) ? name.substr(prefix.size()) : name;
     reg.target = q;
@@ -204,19 +205,44 @@ void BackendGraphBuilder::instantiate_blackbox(std::string_view cell_type, std::
     unsupported("black boxes such as " + std::string(cell_type));
 }
 
-ir::Memory *BackendGraphBuilder::add_memory(std::string_view, uint64_t, slang::ConstantRange) {
-    unsupported("memories");
+ir::Memory *BackendGraphBuilder::add_memory(std::string_view name, uint64_t width, slang::ConstantRange range) {
+    auto r = make(Recorded::Memory, width, {});
+    r.name = name;
+    r.words = range.width();
+    assert_invariant(range.lower() >= 0);
+    r.first_address = uint32_t(range.lower());
+    memories.push_back(std::make_unique<RecordedMemory>(uint32_t(ops.size())));
+    ops.push_back(std::move(r));
+    return memories.back().get();
 }
 
-void BackendGraphBuilder::add_read_port(ir::Memory *, ir::Value, ir::Value) { unsupported("memories"); }
-
-ir::WritePort *BackendGraphBuilder::add_write_port(ir::Memory *, std::span<ir::WritePort *>, bool, bool,
-                                                   ir::Net, const ir::Value &, const ir::Value &,
-                                                   const ir::Value &) {
-    unsupported("memories");
+void BackendGraphBuilder::add_read_port(ir::Memory *memory, ir::Value address, ir::Value data) {
+    auto r = make(Recorded::Read, data.size(), {std::move(address)});
+    r.memory = static_cast<RecordedMemory *>(memory)->op;
+    connect(data, record(std::move(r)));
 }
 
-void BackendGraphBuilder::add_memory_init(ir::Memory *, uint64_t, bool, TritVector) { unsupported("memories"); }
+ir::WritePort *BackendGraphBuilder::add_write_port(ir::Memory *memory, std::span<ir::WritePort *>, bool clocked,
+                                                   bool posedge, ir::Net clock, const ir::Value &enable,
+                                                   const ir::Value &address, const ir::Value &data) {
+    if (!clocked)
+        unsupported("memories written without a clock");
+    recorded(memory).writes.push_back({source, clock, posedge, enable, address, data});
+    return &any_write;
+}
+
+// `bit_offset` counts from the right end of the array as it was declared.
+void BackendGraphBuilder::add_memory_init(ir::Memory *memory, uint64_t bit_offset, bool ascending, TritVector data) {
+    Recorded &op = recorded(memory);
+    if (op.init.empty())
+        op.init = ir::Net().repeat(uint64_t(op.words) * op.width);
+    for (int i = 0; i < data.size(); i++) {
+        uint64_t at = bit_offset + uint64_t(i), word = at / op.width;
+        if (ascending)
+            word = op.words - 1 - word;
+        op.init[word * op.width + at % op.width] = ir::Net(data[i]);
+    }
+}
 
 // The functions below are ones that sv-elab expects its backend to define.
 

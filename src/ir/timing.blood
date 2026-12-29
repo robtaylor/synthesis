@@ -127,6 +127,12 @@ priv fn LaunchSets.new(m: Module, order: Order, domain: Vec<u64>) -> LaunchSets 
     for i in order.nodes {
         if m.nodes[i].op.is_reg() {
             s.of[i] = s.add([Launch { domain: domain[m.nodes[i].clock()], example: i }])
+        } else if m.nodes[i].op.holds_state() {
+            // What it holds changes when something writes it.
+            for w in m.nodes[i].write_ports() {
+                let one = s.add([Launch { domain: domain[w.clock], example: i }])
+                s.of[i] = s.merge(s.of[i], one)
+            }
         } else if m.nodes[i].op is .Plain(op) && op is .ClockLevel {
             let clock = m.nodes[i].args[0]
             s.of[i] = s.add([Launch { domain: domain[clock], example: clock }])
@@ -139,16 +145,26 @@ priv fn LaunchSets.new(m: Module, order: Order, domain: Vec<u64>) -> LaunchSets 
     s
 }
 
-/// The operands that a node's clock samples.
-priv fn Node.sampled(node: Node) -> Vec<u64> {
+/// The clocks that sample something at a node, with the operands that each one samples.
+priv fn Node.sampled(node: Node) -> Vec<(u64, Vec<u64>)> {
     match node.op {
         .Reg(_) => {
             let out: Vec<u64> = [node.next()]
             if node.enable() is .Some(enable) { out.push(enable) }
             if node.async_reset() is .None && node.reset() is .Some(reset) { out.push(reset) }
+            [(node.clock(), out)]
+        }
+        .Mem(_) => {
+            let out: Vec<(u64, Vec<u64>)> = []
+            for w in node.write_ports() {
+                let k: u64 = 0
+                while k < out.len() && out[k].0 != w.clock { k += 1 }
+                if k == out.len() { out.push((w.clock, [])) }
+                for a in [w.address, w.data, w.enable] { out[k].1.push(a) }
+            }
             out
         }
-        .Plain(op) => if op is .Gate { [node.args[1]] } else { [] }
+        .Plain(op) => if op is .Gate { [(node.args[0], [node.args[1]].to_vec())] } else { [] }
         _ => []
     }
 }
@@ -159,16 +175,16 @@ pub fn Timing.new(m: Module, order: Order) -> Timing {
     let crossings: Vec<Crossing> = []
     let unreleased: Vec<Unreleased> = []
     for i in 0..m.nodes.len() {
-        let sampled = m.nodes[i].sampled()
-        if sampled.len() == 0 { continue }
-        let home = c.domain[m.nodes[i].args[0]]
-        if m.nodes[i].async_reset() is .Some(reset) && !c.is_released(m, reset, home) {
-            unreleased.push(Unreleased { register: i, domain: home })
-        }
-        let set: u64 = 0
-        for a in sampled { set = launches.merge(set, launches.of[a]) }
-        for from in launches.sets[set] {
-            if !c.synchronous(from.domain, home) { crossings.push(Crossing { node: i, domain: home, from }) }
+        for (clock, sampled) in m.nodes[i].sampled() {
+            let home = c.domain[clock]
+            if m.nodes[i].async_reset() is .Some(reset) && !c.is_released(m, reset, home) {
+                unreleased.push(Unreleased { register: i, domain: home })
+            }
+            let set: u64 = 0
+            for a in sampled { set = launches.merge(set, launches.of[a]) }
+            for from in launches.sets[set] {
+                if !c.synchronous(from.domain, home) { crossings.push(Crossing { node: i, domain: home, from }) }
+            }
         }
     }
     Timing { domain: c.domain.clone(), crossings, unreleased }

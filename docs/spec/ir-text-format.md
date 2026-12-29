@@ -1,6 +1,6 @@
 # IR specification, version 0
 
-**Status:** Approved on 2026-12-28. The reader, writer and checker are in `src/ir/`.
+**Status:** Approved on 2026-12-28. [Memories](#memories) were added on 2026-12-29. The reader, writer and checker are in `src/ir/`.
 
 This spec defines the word-level IR and its text format for the [first prototype](../plans/archive/first-prototype.md). It doesn't depend on an implementation language. The gate level isn't covered here, because the prototype hands logic to ABC as XAIGER.
 
@@ -55,7 +55,7 @@ The whole expression is one `sum`, so nothing has to rediscover the multiply-add
 | `clock` | A clock. See [Clocks](#clocks) |
 | `reset low`, `reset high` | A reset signal and the level that asserts it. See [Resets](#resets) |
 
-N runs from 1 to 65536. Every value has exactly one definition. Apart from registers, a definition can't depend on itself, so a combinational loop is an error.
+N runs from 1 to 65536. Every value has exactly one definition. Apart from registers and memories, a definition can't depend on itself, so a combinational loop is an error.
 
 ## Arithmetic is exact
 
@@ -159,7 +159,37 @@ The checker lists asynchronous resets that have no `release` fact for the clock 
 
 An asserted reset wins over the enable, for both kinds of reset. The importer turns RTL where the enable wins over a synchronous reset into explicit logic. A register with two asynchronous controls, such as set and clear, is an error in version 0.
 
-Register names are unique within a module, and so are port names.
+Registers and [memories](#memories) share one set of names, which are unique within a module. So are port names.
+
+## Memories
+
+```
+%6 = mem "m" u16 words 0 to 255 write posedge %0 at %3 data %4 enable %5 init any !2
+%7 = read %6, %2 !3
+```
+
+A `mem` holds an array of `uN` words and lists everything that writes it. A `read` takes a `mem` and an unsigned address. No other operation takes a `mem`.
+
+| Field | Required | Meaning |
+|---|---|---|
+| `words A to B` | Yes | The addresses of the first and last word, as the RTL numbers them. At most 16,777,216 words |
+| `write posedge` or `write negedge` | No, and repeatable | The active edge and the clock of one write |
+| `at`, `data`, `enable` | For each write | The unsigned address, the new word and the enable |
+| `init` | Yes | A list with a value for every word, or `any` if they're unknown |
+
+An `enable` with one bit covers the whole word. With more bits, each one covers an equal part of the word, lowest part first, so `u2` for a `u16` word enables each byte. If two writes change the same bit at the same clock edge, the later one in the list wins.
+
+A `read` isn't clocked. It gives the content as it is before the next clock edge, like the output of a register. That leaves the usual styles of RAM as ordinary logic around it:
+
+- **Read first:** a register loads the `read`.
+- **Write first:** a register loads a `mux` of the `read` and the data being written.
+- **No change:** the register that loads the `read` has an enable.
+
+Reading an address that the memory doesn't have gives `any`, and writing one does nothing. A memory without writes is a ROM.
+
+Two writes on unrelated clocks can hit the same word at almost the same time. The result is then `any`.
+
+For [clock domains](#clock-domains), a memory launches data on the clock of each write and captures the operands of each write on its clock. It follows that reading on another clock is a crossing.
 
 ## Facts
 
@@ -188,7 +218,7 @@ Nodes that a pass invents, such as a compressor in an adder tree, take the sourc
 
 ## Canonical form
 
-A writer numbers values in file order: input ports in declaration order, then registers, then everything else by levels of logic. Within registers, within each level and within facts, the order is primary source range, then text. A value's text for this purpose shows every fact as `#0`, because facts are numbered last. Facts and then outputs follow the values. Modules are sorted by name, and outputs keep their declaration order. Only a register may refer to a later value.
+A writer numbers values in file order: input ports in declaration order, then registers and memories, then everything else by levels of logic. Registers and memories are ordered together by primary source range, then name. Within each level and within facts, the order is primary source range, then text. A value's text for this purpose shows every fact as `#0`, because facts are numbered last. Facts and then outputs follow the values. Modules are sorted by name, and outputs keep their declaration order. Only a register or a memory may refer to a later value.
 
 File and source tables are sorted, without repeats or unused entries. Reading a canonical file and writing it again gives identical bytes. A reader accepts any order within a module, any numbering and any spacing.
 
@@ -196,7 +226,7 @@ Unknown operations, fields and versions are errors.
 
 ## Not in version 0
 
-Memories, module instances, enums, structs, latches, tristates and carry-save values. Clock gates built from a latch and an AND gate are rejected too, until latches are supported. The importer must reject RTL that needs them, with a source line. Memories and instances come next, because NVDLA and Gemmini need both.
+Module instances, enums, structs, latches, tristates and carry-save values. Clock gates built from a latch and an AND gate are rejected too, until latches are supported. The importer must reject RTL that needs them, with a source line. Instances come next, because NVDLA and Gemmini need them.
 
 ## Settled in review
 

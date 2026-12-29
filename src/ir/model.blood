@@ -3,12 +3,14 @@ namespace synth.ir
 
 /// The widest value allowed. It keeps every intermediate range well inside what `BigInt` holds.
 pub const MAX_WIDTH: u64 = 65536
+pub const MAX_WORDS: u64 = 16777216
 
 @derive(Copy, Eq)
 pub enum Type {
     Data { signed: bool, width: u64 }
     Clock
     Reset { active_low: bool }
+    Memory { width: u64, words: u64 }
     /// Not inferred yet, or can't be because the node is malformed.
     Unknown
 }
@@ -49,6 +51,28 @@ pub struct Register {
     pub is_sync: bool
 }
 
+/// The node's `args` hold the clock, address, data and enable of each write port in turn.
+/// Read them with `Node.write_ports`.
+pub struct Memory {
+    pub name: str
+    /// The address of the first word.
+    pub first: u64
+    /// Whether each write port uses the falling edge. If two ports write the same bit, the later one wins.
+    pub negedges: Vec<bool>
+    /// One value for each word. `.None` is `init any`.
+    pub init: Option<Vec<std.bigint.BigInt>>
+}
+
+@derive(Copy)
+pub struct WritePort {
+    pub clock: u64
+    pub negedge: bool
+    pub address: u64
+    pub data: u64
+    /// Each bit covers an equal share of the data.
+    pub enable: u64
+}
+
 /// Operations whose only content is their operands.
 @derive(Copy, Eq)
 pub enum Plain {
@@ -63,6 +87,8 @@ pub enum Plain {
     Index
     /// Condition and value pairs, then the default.
     Priority
+    /// A memory, then the address.
+    Read
     Gate, ClockMux, AsClock, ClockLevel
     AsReset, ResetLevel, ResetAny
 }
@@ -75,6 +101,7 @@ pub enum Op {
     /// Condition and value pairs. `fact` indexes the module's facts.
     Onehot { fact: u64 }
     Reg { reg: Register }
+    Mem { mem: Memory }
     Plain { op: Plain }
 }
 
@@ -146,6 +173,7 @@ pub fn Type.text(t: Type) -> str {
         .Data { signed, width } => if signed { "s$width" } else { "u$width" }
         .Clock => "clock"
         .Reset { active_low } => if active_low { "reset low" } else { "reset high" }
+        .Memory { width, words } => "a memory of $words words of $width bits"
         .Unknown => "unknown"
     }
 }
@@ -158,6 +186,9 @@ pub fn Type.width(t: Type) -> u64 {
 
 pub fn Op.is_reg(op: Op) -> bool { op is .Reg { .. } }
 
+/// Registers and memories. Their operands only matter at the next clock edge.
+pub fn Op.holds_state(op: Op) -> bool { op is .Reg { .. } | .Mem { .. } }
+
 pub fn Op.is_input(op: Op) -> bool { op is .Input { .. } }
 
 /// These read a register's operands.
@@ -167,6 +198,17 @@ pub fn Node.next(n: Node) -> u64 { n.args[1] }
 
 pub fn Node.enable(n: Node) -> Option<u64> {
     if n.op is .Reg(reg) && reg.has_enable { .Some(n.args[2]) } else { .None }
+}
+
+/// The writes of a memory in order, and nothing for any other node.
+pub fn Node.write_ports(n: Node) -> Vec<WritePort> {
+    let .Mem(mem) = n.op else { return [] }
+    let out: Vec<WritePort> = []
+    for k in 0..mem.negedges.len() {
+        let at = 4 * k
+        out.push(WritePort { clock: n.args[at], negedge: mem.negedges[k], address: n.args[at + 1], data: n.args[at + 2], enable: n.args[at + 3] })
+    }
+    out
 }
 
 /// The reset signal, for either kind of reset.

@@ -6,13 +6,14 @@
 
 ## Implementation status
 
-**Implemented:** one top-level module with its instances flattened, all synthesizable operators except division, registers with enables and one reset, structs, enums, arrays, functions and loops.
+**Implemented:** one top-level module with its instances flattened, all synthesizable operators except division, registers with enables and one reset, structs, enums, arrays, memories, functions and loops.
 
-**Rejected with an RTL location:** latches, combinational loops, memories over 4,096 bits, division, tristates, `inout` ports, black boxes, registers on both clock edges, registers with an asynchronous set and reset, and signals with several drivers.
+**Rejected with an RTL location:** latches, combinational loops, arrays over 4,096 bits that can't be a memory, division, tristates, `inout` ports, black boxes, registers on both clock edges, registers with an asynchronous set and reset, and signals with several drivers that something reads.
 
 **Not done:**
 
-- Kept hierarchy and memories, which need IR support first.
+- Kept hierarchy, which needs IR support first.
+- Arrays with several dimensions as one memory. `m[4][256]` becomes 4 very wide words, because only the first index is an address.
 - `case` as `index` or `priority`. A `case` becomes a chain of `mux` nodes, unless `sv-elab` turns it into a table.
 - Facts from `unique` and `priority`. They're ignored, or trusted with `--trust-unique`, but never recorded as facts.
 - Gated clocks as `gate`. A clock made by logic goes through `as_clock`.
@@ -32,9 +33,14 @@
 | The low bits of a sum | `wrap` |
 | A mux that feeds a register back to itself | The register's `enable` |
 | A constant chosen by an input or register whose name says reset, such as `rst_ni` | A synchronous `reset` |
+| Writes to one address that change different bits, such as a loop over byte enables | One write with an enable for each part |
 | X, or a signal that nothing drives | `any` |
 
 The name test exists because a clear and a synchronous reset look the same in RTL. A clear with another name stays as logic, which does the same thing.
+
+An array becomes a `mem` if it has more than 4,096 bits, if an attribute such as `ram_style` asks for one, or if two processes can write the same element. Everything else becomes registers, and `--max-array-bits` moves the limit. An array that's reset or used as a whole can't be a memory. If it's also over the limit, it's an error. Our patch to `sv-elab` turns on its memory detection, and `wants_memory` makes this choice. Reading past the end of any array gives `any`, also for two-state types such as `bit`, where SystemVerilog says 0. Rationale: [Decision 0003](decisions/0003-a-memory-owns-its-writes-and-reads-are-not-clocked.md).
+
+Older Verilog often shares one `integer i` between the loops of several processes. Each process then drives it, so a second driver is only an error if something reads the signal.
 
 A port used as both a clock and a reset becomes a clock, with explicit conversions for the reset.
 
@@ -54,6 +60,8 @@ Each node takes the source range of its expression. The logic of an `if` or `cas
 - Icarus Verilog simulates them side by side with clocks and resets changing at random. This covers edges and reset timing.
 
 `importer/tests/check_designs.py` does the same for 20 Ibex modules and `mock-alu`. A proof that takes over 40 seconds is reported as `part`, meaning the design was only simulated.
+
+`importer/tests/check_logikbench.py` imports the LogikBench circuits and simulates them with Verilator, without a proof. It compares every output and up to 1,000 registers, and says how many of their bits ever changed.
 
 ## Decisions behind this
 

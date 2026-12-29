@@ -12,8 +12,8 @@ TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|%\d+|#\d+|![0-9]+(?: \([^)]*\))?|-?\d+|\w
 
 
 class Value:
-    def __init__(self, kind: str, width: int = 1, signed: bool = False):
-        self.kind, self.width, self.signed = kind, width, signed
+    def __init__(self, kind: str, width: int = 1, signed: bool = False, words: range = range(0), name: str = ""):
+        self.kind, self.width, self.signed, self.words, self.name = kind, width, signed, words, name
 
 
 def parse_type(tokens: list[str]) -> Value:
@@ -62,8 +62,11 @@ def convert(text: str, rename: str = "") -> str:
             body.append(f"assign {port} = {ref(t[2])};")
             continue
         v = values[t[0]]
-        wires.append(f"wire signed [{v.width}:0] {ref(t[0])};")
+        if t[2] != "mem":
+            wires.append(f"wire signed [{v.width}:0] {ref(t[0])};")
         body.append(define(t[0], t[2], t[3:], values, ports))
+        if t[2] == "mem":
+            wires.append(f"reg [{v.width - 1}:0] \\{t[3][1:-1]} [{v.words[0]}:{v.words[-1]}];")
         if t[2] == "reg" and t[0] not in shown:
             wires.append(f"reg [{v.width - 1}:0] \\{t[3][1:-1]} ;")
     return "module \\{} ({});\n{}\nendmodule\n".format(rename or name, ", ".join(ports), "\n".join(wires + body))
@@ -77,6 +80,9 @@ def result_type(op: str, args: list[str], values: dict[str, Value]) -> Value | N
     args = list(args)
     if op in ("input", "reg"):
         return parse_type(args[1:])
+    if op == "mem":
+        assert args[2] == "words"
+        return Value("mem", int(args[1][1:]), words=range(int(args[3]), int(args[5]) + 1), name=args[0][1:-1])
     if op in ("sum", "wrap", "shl", "shr", "slice", "const", "any"):
         return parse_type(args)
     if op in ("eq", "ne", "lt", "le", "clock_level", "reset_level"):
@@ -90,6 +96,8 @@ def result_type(op: str, args: list[str], values: dict[str, Value]) -> Value | N
         return None
     if op == "concat":
         return Value("data", sum(values[a].width for a in operands))
+    if op == "read":
+        return Value("data", values[operands[0]].width)
     if op in ("and", "or", "xor", "not"):
         return Value("data", values[operands[0]].width)
     if op in ("mux", "index"):
@@ -154,7 +162,43 @@ def define(target: str, op: str, args: list[str], values: dict[str, Value], port
         return integer(bits(operands[0]))
     if op == "reg":
         return register(target, args, values, integer)
+    if op == "mem":
+        return memory(target, args[6:], values)
+    if op == "read":
+        m, at = values[operands[0]], values[operands[1]]
+        assert m.kind == "mem" and not at.signed, "a read takes a memory and an unsigned address"
+        return integer(f"{within(operands[1], m.words)} ? \\{m.name} [{bits(operands[1])}] : {m.width}'bx")
     raise ValueError(f"unknown operation {op}")
+
+
+def within(value: str, words: range) -> str:
+    return f"{ref(value)} >= 40'sd{words[0]} && {ref(value)} <= 40'sd{words[-1]}"
+
+
+def memory(target: str, rest: list[str], values: dict[str, Value]) -> str:
+    v = values[target]
+    name = f"\\{v.name} "
+    out = []
+    writes: dict[tuple[str, str], list[str]] = {}
+    while rest[0] == "write":
+        _, edge, clock, _, at, _, data, _, enable, *rest = rest
+        parts = values[enable].width
+        size = v.width // parts
+        assert parts * size == v.width and values[data].width == v.width
+        for k in range(parts):
+            low = f"{k * size} +: {size}"
+            writes.setdefault((edge, clock), []).append(
+                f"if ({ref(enable)}[{k}] && {within(at, v.words)}) "
+                f"{name}[{ref(at)}[{values[at].width - 1}:0]][{low}] <= {ref(data)}[{low}];")
+    for (edge, clock), lines in writes.items():
+        out.append(f"always @({edge} {ref(clock)}[0]) begin {' '.join(lines)} end")
+    assert rest[0] == "init"
+    if rest[1] != "any":
+        contents = [t for t in rest[2:-1] if t != ","]
+        assert len(contents) == len(v.words)
+        words = " ".join(f"{name}[{k}] = {v.width}'d{value};" for k, value in zip(v.words, contents))
+        out.append(f"initial begin {words} end")
+    return " ".join(out)
 
 
 def register(target: str, args: list[str], values: dict[str, Value], integer) -> str:

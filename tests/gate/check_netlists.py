@@ -13,13 +13,14 @@ import re
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterable, Iterator
 from functools import partial
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "importer/tests"))
 
-from check import ONLY_SIMULATED, TIMED_OUT, equivalence, report, run, simulate
+from check import TIMED_OUT, TOO_SLOW, equivalence, report, run, simulate
 from check_designs import designs
 from ir_to_verilog import convert
 
@@ -58,6 +59,34 @@ def used_models(models: str, netlist: str) -> str:
     return "\n".join(found)
 
 
+def states(ir: str, flops: Iterable[str]) -> Iterator[tuple[str, int | None, int | None, list[str]]]:
+    """Every register, and every word of a memory: name, reset value, power-up value and the flop of each bit.
+
+    `flops` has the names in the netlist. A memory whose parts have their own enables has a register for each part.
+    """
+
+    def bits(name: str, width: int) -> list[str]:
+        return [name] if width == 1 else [f"{name}[{k}]" for k in range(width)]
+
+    for name, width, rest in re.findall(r'= reg "([^"]*)" [us](\d+)(.*)', ir):
+        reset = re.search(r"reset (?:a?sync) %\d+ to (-?\d+)", rest)
+        init = re.search(r" init (-?\d+) ", rest)
+        yield name, int(reset[1]) if reset else None, int(init[1]) if init else None, bits(name, int(width))
+    parts: dict[str, int] = {}
+    for flop in flops:
+        if part := re.match(r"(.*)\[\d+\]\.(\d+)(\[\d+\])?$", flop):
+            parts[part[1]] = max(parts.get(part[1], 1), int(part[2]) + 1)
+    for name, width, first, last, init in re.findall(
+        r'= mem "([^"]*)" u(\d+) words (\d+) to (\d+).* init (any|\[.*?\])', ir
+    ):
+        count = parts.get(name, 1)
+        values = [None] * (int(last) - int(first) + 1) if init == "any" else [int(v) for v in init[1:-1].split(",")]
+        for word, value in zip(range(int(first), int(last) + 1), values, strict=True):
+            whole = f"{name}[{word}]"
+            names = [whole] if count == 1 else [f"{whole}.{k}" for k in range(count)]
+            yield whole, None, value, [b for n in names for b in bits(n, int(width) // count)]
+
+
 def register_wires(ir: str, netlist: str, notes: str) -> str:
     """Wires that show each register bit under its own name, for the proof to match up.
 
@@ -75,13 +104,11 @@ def register_wires(ir: str, netlist: str, notes: str) -> str:
     nets = set(re.findall(r"^  (?:input|output|wire) (?:\[.*?\] )?\\(\S+) ;", netlist, re.MULTILINE))
     ports = set(re.findall(r"^  (?:input|output) (?:\[.*?\] )?\\(\S+) ;", netlist, re.MULTILINE))
     out = ""
-    for name, width, rest in re.findall(r'= reg "([^"]*)" [us](\d+)(.*)', ir):
-        reset = re.search(r"reset (?:a?sync) %\d+ to (-?\d+)", rest)
-        for k in range(int(width)):
-            bit = name if width == "1" else f"{name}[{k}]"
+    for name, reset, _, bits in states(ir, held):
+        for k, bit in enumerate(bits):
             value = held.get(bit)
-            if value is None and reset and (bit in stuck or name in stuck):
-                value = f"1'b{int(reset[1]) >> k & 1}"
+            if value is None and reset is not None and (bit in stuck or name in stuck):
+                value = f"1'b{reset >> k & 1}"
             # Yosys splits a register of one bit into `x[0]` too.
             if value is not None and name not in ports and f"{name}[{k}]" not in nets:
                 out += f"  (* keep *) wire \\{name}[{k}] = {value};\n"
@@ -98,15 +125,17 @@ def power_up(ir: str, netlist: str, models: str) -> str:
             netlist,
         )
     }
-    for name, width, value in re.findall(r'= reg "([^"]*)" [us](\d+) .* init (-?\d+) ', ir):
-        for k in range(int(width)):
-            bit = name if width == "1" else f"{name}[{k}]"
-            if bit not in flops:
+    outputs: dict[tuple[str, str], tuple[str, str]] = {}
+    for _, _, value, bits in states(ir, flops):
+        for k, bit in enumerate(bits):
+            if value is None or bit not in flops:
                 continue
             inverted, cell, instance, pin = flops[bit]
-            model = re.search(rf"^module \\?{cell}\b.*?^endmodule", models, re.MULTILINE | re.DOTALL)[0]
-            invert, state = re.search(rf"assign {pin} = (~?)(\w+);", model).groups()
-            level = (int(value) >> k & 1) ^ int(inverted) ^ (invert == "~")
+            if (cell, pin) not in outputs:
+                model = re.search(rf"^module \\?{cell}\b.*?^endmodule", models, re.MULTILINE | re.DOTALL)[0]
+                outputs[cell, pin] = re.search(rf"assign {pin} = (~?)(\w+);", model).groups()
+            invert, state = outputs[cell, pin]
+            level = (value >> k & 1) ^ int(inverted) ^ (invert == "~")
             out += f"  initial {instance} .{state} = {level};\n"
     return out
 
@@ -118,7 +147,7 @@ def prove(ir: str, netlist: str, notes: str, models: Path, top: str, directory: 
     gold.write_text(convert(ir))
     gate.write_text(netlist.replace("endmodule", register_wires(ir, netlist, notes) + "endmodule"))
     # The mapper picks 0 for every undefined value.
-    prepare = f"hierarchy -check -top {top}; proc; flatten; opt_clean; async2sync; setundef -zero"
+    prepare = f"hierarchy -check -top {top}; proc; flatten; memory -nordff; opt_clean; async2sync; setundef -zero"
     proof = equivalence(
         top,
         f"read_verilog -sv {gold}; {prepare}; splitnets",
@@ -126,7 +155,7 @@ def prove(ir: str, netlist: str, notes: str, models: Path, top: str, directory: 
         f"tee -q -o {directory}/status equiv_status; equiv_status -assert",
     )
     if proof.returncode == TIMED_OUT:
-        return ONLY_SIMULATED
+        return TOO_SLOW
     if not proof.returncode:
         return ""
     status = directory / "status"
@@ -171,7 +200,11 @@ def main() -> int:
         if options.designs:
             ibex, mock_alu, *only = options.designs
             return designs(ibex, mock_alu, only, examine)
-        paths = [Path(f) for f in options.rtl] or sorted((ROOT / "importer/tests/rtl").glob("[!b]*.sv"))
+        # A memory that's written on two clocks needs a macro, and the mapper can't use those yet.
+        tests = sorted(
+            set((ROOT / "importer/tests/rtl").glob("[!b]*.sv")) - {ROOT / "importer/tests/rtl/two_clocks.sv"}
+        )
+        paths = [Path(f) for f in options.rtl] or tests
         return report({p.name: partial(examine, [str(p)], p) for p in paths})
 
 
