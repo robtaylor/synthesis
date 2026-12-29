@@ -198,6 +198,7 @@ Results on 2026-12-28:
 - **RAM macros.** On 2026-12-29, 1,200 made-up pairs of a memory and a macro passed on SKY130 and Nangate45. In over a third of them the macro was used. We planted 15 bugs, and 200 pairs showed each of them. Memories on gated clocks only have a unit test. These netlists are simulated, not proved.
 - **Origins.** On 12 modules on ASAP7 and 8 on SKY130, at least 98.5% of gates with a known function named the right line in every module. At least 97.9% of new gates named nearby logic.
 - **After routing.** OpenROAD keeps the `src` attribute of each cell as a property. In a routed `ibex_fetch_fifo` on ASAP7, all 796 cells that kept their name also kept their exact lines. The flow had replaced the other 71, all buffers or tie cells. Cells that the flow adds have no lines.
+- **Speed and area on GT2N.** On 2026-12-29, five small designs were routed five times each for us and for Yosys, all without design rule errors. Taking medians, our delay was 0.81 to 0.91 times that of Yosys, and our area 0.71 to 1.01 times. The delay ranges overlap slightly on `sums`, and the areas on `operators` and `absdiff`. Before routing, our lead in delay was larger on all but `rotl`. The delays use estimated wires, so they're less certain than on ASAP7. The designs are `sums`, `operators`, and `rotl`, `popcount` and `absdiff` from LogikBench.
 - **Timing.** Our timer and OpenSTA agreed within 1% on every netlist compared.
 
 ## Decisions behind this
