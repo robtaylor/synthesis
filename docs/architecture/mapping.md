@@ -24,7 +24,6 @@ Mapping turns a checked module into a sized netlist of library cells in Verilog,
 - Wire load and clock skew. Clocks are ideal and nets have only pin capacitance.
 - Half-cycle paths. A path between flops on opposite edges is timed as a full cycle.
 - One arithmetic style per sum. Every sum in a module gets the same one.
-- Tie cells. Constants are written as `1'b0` and `1'b1`.
 - Full-adder cells, scan flops and latches. The mapper never uses them.
 - Hold fixing, power, and more than one corner.
 - Protecting clock-domain crossings. The [specification](../spec/ir-text-format.md) says logic that feeds a crossing can't be restructured, but all logic goes to ABC together. An inverter can also end up between two synchronizer flops. `synth check` lists the crossings.
@@ -76,6 +75,8 @@ A buffer takes the origin of its driver. Every cell in the Verilog has a `src` a
 3. Put the relaxed sinks of critical nets behind a buffer, and resize again.
 4. Shrink cells that have time to spare.
 
+After that, each constant pin and port bit gets a tie cell of its own, because routers don't take constants. If the library has no tie cell, the constant is written as `1'b0` or `1'b1`.
+
 ## Command
 
 ```sh
@@ -90,12 +91,14 @@ synth map [--abc PROGRAM] [--period PS] [--dont-use NAMES] [--work DIR] [--recip
 
 - `check_netlists.py` simulates each netlist next to its RTL, and has Yosys prove it equivalent to the IR. Its cell models come from Yosys's own reading of the library. A proof that takes over 40 seconds counts as simulated only.
 - `check_origins.py` takes the right answers from the graph that `synth map` gives to ABC, so it tests recovery but not the lowering before it. It measures how many gates name the right line, and fails if a gate names none, if fewer than 98% of the gates with a known function are right, or if fewer than 95% of the new ones are near.
-- `compare_yosys.py` compares delay and area with Yosys and ABC, timed by OpenSTA. It also fails if our timer and OpenSTA differ by 1% or more.
+- `compare_yosys.py` compares delay and area with Yosys and ABC, timed by OpenSTA. It also fails if our timer and OpenSTA differ by 1% or more. Both tools break ties by the order of things in their input, and that alone moved Yosys's delay on `sums` between 711 and 915 ps. So each tool runs five times with its input shuffled, and the median counts.
+- `route.py` places and routes the netlists that `compare_yosys.py` kept, using OpenROAD-flow-scripts in Docker, and compares the results over several random seeds.
 
 Results on 2026-12-28:
 
 - **Equivalence.** Ten small designs passed on ASAP7, SKY130, Nangate45 and gf180. `mock-alu` and 20 Ibex modules passed on ASAP7. All were simulated. Eight designs have no finished proof: `mac`, `sums`, `widths`, `mock-alu`, `ibex_core`, `ibex_ex_block`, `ibex_multdiv_fast` and `ibex_cs_registers`. Most contain multipliers. Five of them were also tried for 15 minutes on ASAP7: `mac`, `sums`, `widths`, `mock-alu` and `ibex_cs_registers`.
 - **Origins.** On 12 modules on ASAP7 and 8 on SKY130, at least 98.5% of gates with a known function named the right line in every module. At least 97.9% of new gates named nearby logic.
+- **After routing.** OpenROAD keeps the `src` attribute of each cell as a property. In a routed `ibex_fetch_fifo` on ASAP7, all 796 cells that kept their name also kept their exact lines. The flow had replaced the other 71, all buffers or tie cells. Cells that the flow adds have no lines.
 - **Timing.** Our timer and OpenSTA agreed within 1% on every netlist compared.
 
 ## Decisions behind this

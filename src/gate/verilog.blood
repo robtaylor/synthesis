@@ -73,7 +73,9 @@ pub fn Netlist.verilog(n: Netlist, d: synth.ir.Design, module: synth.ir.Module, 
         let chosen = f.choices[x.size]
         let c = m.library.cells[chosen.cell]
         let connections: Vec<str> = [".${escaped(c.pins[chosen.pins[k]].name)}(${names[x.inputs[k]]})" for k in 0..x.inputs.len()]
-        for t in f.ties[x.size] { connections.push(".${escaped(c.pins[t.0].name)}(${if t.1 { "1'b1" } else { "1'b0" }})") }
+        // The netlist has to go through `tie_off` first.
+        assert x.tied.len() == f.ties[x.size].len()
+        for t in x.tied { connections.push(".${escaped(c.pins[t.0].name)}(${names[t.1]})") }
         connections.push(".${escaped(c.pins[chosen.output].name)}(${names[x.output]})")
         let wanted = if x.name == "" { "u$i" } else { "${x.name}_reg" }
         while !used.insert(wanted.clone()) { wanted = "${wanted}_" }

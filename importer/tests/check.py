@@ -9,7 +9,9 @@ rejected, with the message in their first line.
     python3 importer/tests/check.py build/synth-import build/synth [files]
 """
 
+import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -31,10 +33,19 @@ TIMED_OUT = -1
 
 
 def run(*command: str, seconds: int = 300) -> subprocess.CompletedProcess:
-    try:
-        return subprocess.run(command, capture_output=True, text=True, timeout=seconds)
-    except subprocess.TimeoutExpired:
-        return subprocess.CompletedProcess(command, TIMED_OUT, "", f"{command[0]} took over {seconds} seconds")
+    # In a session of its own, so that a timeout also stops what the command started, such as ABC under Yosys.
+    with subprocess.Popen(
+        command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True
+    ) as process:
+        try:
+            out, err = process.communicate(timeout=seconds)
+        except BaseException as problem:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.communicate()
+            if not isinstance(problem, subprocess.TimeoutExpired):
+                raise
+            return subprocess.CompletedProcess(command, TIMED_OUT, "", f"{command[0]} took over {seconds} seconds")
+    return subprocess.CompletedProcess(command, process.returncode, out, err)
 
 
 def rejected(importer: str, rtl: Path) -> str:

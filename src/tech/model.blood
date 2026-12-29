@@ -79,9 +79,18 @@ pub fn Model.delay(m: Model, cell: u64, input: u64, cause: Edge, output: u64, ef
     worst
 }
 
+priv fn Model.smallest(m: Model, wanted: Table) -> Option<Match> {
+    if m.matches(wanted) is .Some(found) { .Some(found[0].clone()) } else { .None }
+}
+
+/// The smallest cell that drives a constant.
+pub fn Model.tie_cell(m: Model, level: bool) -> Option<Match> {
+    m.smallest(Table.from_bits(0) { _ => level })
+}
+
 /// The smallest inverter.
 pub fn Model.inverter(m: Model) -> Option<Match> {
-    if m.matches(Table.from_bits(1) { i => i == 0 }) is .Some(found) { .Some(found[0].clone()) } else { .None }
+    m.smallest(Table.from_bits(1) { i => i == 0 })
 }
 
 /// The delay of the smallest inverter driving four copies of itself, with the slew such a chain settles to.
