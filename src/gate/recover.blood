@@ -92,12 +92,14 @@ pub struct Recovery {
 
 /// Replaces the origins from ABC. A variable that computes the same function as some gate in `g` gets that
 /// gate's origins. Any other only exists to compute the matched ones it feeds, so it gets theirs. `owners`
-/// has the word-level node behind each output, for the few that nothing else explains.
-pub fn Mapped.recover(mut m: Mapped, g: Aig, owners: Vec<u64>) -> Recovery {
+/// has the word-level node behind each of the `outputs` of `g`, for the few that nothing else explains.
+pub fn Mapped.recover(mut m: Mapped, g: Aig, outputs: Vec<u64>, owners: Vec<u64>) -> Recovery {
     let before = signatures(g.inputs, g.left, g.right)
+    let is_used = g.reached(outputs)
     let known: Map<(u64, u64), Vec<u64>> = Map.new()
     for v in 1..g.len() {
-        if !g.is_and(v) { continue }
+        // Lowering leaves gates behind that it tried and didn't use.
+        if !g.is_and(v) || !is_used[v] { continue }
         let .Some(key) = before[v] else { continue }
         let origins = known.get_cloned(key) ?? []
         add_origins(mut origins, g.origins(v))

@@ -14,7 +14,7 @@ Take the prototype from single modules to a design such as Gemmini or the small 
 
 ## Where things stand (2026-12-29)
 
-- WS1 has started.
+- WS1 is built, and still has to be confirmed after routing.
 - Of the 250 circuits in LogikBench, 147 import. Of the 103 that fail, 40 need memories: 26 have arrays that are too large to build from registers, and 14 instantiate RAM macros from a library.
 - The importer flattens every design, and nothing is cached.
 
@@ -22,17 +22,27 @@ Take the prototype from single modules to a design such as Gemmini or the small 
 
 ### WS1 — Word-level clean-up
 
-**Status:** Started on 2026-12-29. First, because it needs nothing else and improves everything after it.
+**Status:** Built on 2026-12-29. Its results are from before placement, so routing still has to confirm them.
 
-Nested `case` and `if` logic reaches ABC much larger than it should be. For `ibex_compressed_decoder` we start with 4578 AND gates and Yosys with 1896, and ABC doesn't make up the difference. It's the one module that stays larger after routing when it aims for the speed of Yosys, by 14%.
+In the first prototype, nested `case` and `if` logic reached ABC much larger than it should be. For `ibex_compressed_decoder` we started with 4578 AND gates and Yosys with 1896, and ABC didn't make up the difference. It was the one module that stayed larger after routing when it aimed for the speed of Yosys, by 14%.
 
-- Remove select branches that can't be taken, and share equal ones.
-- Turn mux chains into `priority` nodes in a pass over the IR, instead of during lowering.
-- Recognise a rotate written as two shifts. Ours are over 30% larger than those of Yosys.
+- Done: remove select branches that can't be taken, and share equal ones. See [mapping](../architecture/mapping.md#lowering).
+- Done: recognise a rotate written as two shifts. Ours were over 30% larger than those of Yosys.
+- Dropped: turning mux chains into `priority` nodes in a pass over the IR. Working on single bits during lowering also finds values that are only partly equal, and conditions that share gates.
+
+Medians of five shuffled runs on ASAP7 before placement, as our result divided by that of Yosys:
+
+| | Delay at full speed | Area at equal speed, before | Area at equal speed, now |
+|---|---|---|---|
+| `ibex_compressed_decoder` | 0.93 | 1.14 (after routing) | 0.73 |
+| `rotl` | 0.79 | 1.34 | 0.76 |
+| `rotr` | 0.83 | 1.38 | 0.75 |
+
+We also tried keeping an inner select apart if it's ready before the condition around it. Over eight Ibex modules it changed delay and area by about 1%, within the noise, so we left it out.
 
 **Exit criteria:**
 
-- `ibex_compressed_decoder` and the LogikBench rotators are no larger than those of Yosys at equal speed, beyond the noise.
+- Met before placement, not yet after routing: `ibex_compressed_decoder` and the LogikBench rotators are no larger than those of Yosys at equal speed, beyond the noise.
 - No other module in the evaluation gets clearly worse, and all of them still pass the equivalence and origin checks.
 
 ### WS2 — Memories
