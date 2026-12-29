@@ -38,6 +38,7 @@ priv struct Drive {
     /// The data or enable pin.
     data: u64
     pub area: f64
+    pub leakage: f64
 }
 
 pub struct Timer {
@@ -74,7 +75,7 @@ priv fn Drive.new(m: synth.tech.Model, part: Part, x: synth.tech.Match) -> Drive
     let data = if part is .Gate { 0 } else { x.pins[1] }
     let paths = c.paths(x.output, x.pins)
     let starts = [paths.find_index { p => p.input >= k } ?? paths.len() for k in 0..x.pins.len() + 1]
-    Drive { cell: x.cell, loads: [c.pins[p].capacitance for p in x.pins], paths: move paths, starts, data, area: c.area }
+    Drive { cell: x.cell, loads: [c.pins[p].capacitance for p in x.pins], paths: move paths, starts, data, area: c.area, leakage: c.leakage }
 }
 
 /// The output of a cell, for its inputs and a load.

@@ -37,7 +37,7 @@ Mapping turns a checked module into a sized netlist of library cells in Verilog,
 - Copying a macro to get more read ports, and building memories from latches.
 - Macros with a combinational path, such as a RAM with an asynchronous read. They stop with an error.
 - Telling ABC when the outputs of a macro arrive. It restructures the logic after a RAM as if the data were there from the start of the cycle. Sizing does know.
-- Modules other than the first in the file.
+- Files with more than one module, which are refused.
 
 ## Lowering
 
@@ -131,7 +131,7 @@ The search repeats until it finds no more, because leaving a bit out can show th
 
 `flow.blood` builds up to 15 netlists for a module, in parallel. It first tries eight arithmetic styles with one ABC recipe, leaving out those that give the same logic as another. It then tries seven more recipes with the best style. The recipes differ in how much they restructure and how much delay they trade for area.
 
-Each candidate is buffered and sized before they're compared. The smallest that meets `--period` wins. If none does, or no period was given, the winner is the smallest within 2% of the fastest. The report lists them all.
+Each candidate is buffered and sized before they're compared. Of those that meet `--period`, the one with the lowest price wins. If none does, or no period was given, the winner has the lowest price of those within 2% of the fastest. The [price](#leakage) combines area and leakage. The report lists them all.
 
 ABC gets a generated library with one gate per function, with names of its own. Its delays come from the technology model.
 
@@ -150,14 +150,31 @@ A buffer takes the origin of its driver. Every cell in the Verilog has a `src` a
 1. Choose first sizes and add buffer trees, aiming to keep the delay from each load within one fanout-of-4 delay.
 2. Resize cells near the worst path until it stops helping.
 3. Put the relaxed sinks of critical nets behind a buffer, and resize again.
-4. Shrink cells that have time to spare.
+4. Where there's time to spare, change to cells that are smaller or leak less.
 
 After that, each constant pin and port bit gets a tie cell of its own, because routers don't take constants. If the library has no tie cell, the constant is written as `1'b0` or `1'b1`.
+
+### Leakage
+
+Libraries often have the same cells in several threshold voltages, with the same area. Cells of the same function form one family, whatever their size or threshold voltage, so sizing can mix them. If only area counted, nothing would favour the cells that leak less.
+
+The price of a netlist is area × leakage^weight, where `--leakage-weight` sets the weight. Sizing and the choice between candidates both use it. No exchange rate between area and power has to be set for each process.
+
+The default weight is 0.25. We compared it with a weight of 0 on eight small designs before placement (2026-12-29). The numbers are geometric means:
+
+| Library | Period | Area | Leakage |
+|---|---|---|---|
+| GT2N, all ten flavours | as fast as possible | +1.9% | -38% |
+| GT2N, all ten flavours | 300 ps | +2.6% | about 300 times less |
+| ASAP7, one threshold voltage | as fast as possible | +0.5% | -3% |
+| ASAP7, one threshold voltage | 600 ps | +0.4% | -11% |
+
+The mean delay changed by at most 0.3% when going as fast as possible. With a period, delay goes up to use the time there is. Weights of 0.5 and 1 cost more area and saved little or no more leakage. Dynamic power isn't considered.
 
 ## Command
 
 ```sh
-synth map [--abc PROGRAM] [--period PS] [--dont-use NAMES] [--work DIR] [--recipe TEXT] FILE OUTPUT LIBERTY...
+synth map [--abc PROGRAM] [--period PS] [--dont-use NAMES] [--work DIR] [--recipe TEXT] [--leakage-weight N] [--rams FILES] FILE OUTPUT LIBERTY...
 ```
 
 `--dont-use` takes a list with `*` wildcards. `--work` keeps the files exchanged with ABC.
@@ -187,3 +204,4 @@ Results on 2026-12-28:
 - [Decision 0001 — Separate synthesizer with its own two-level IR](decisions/0001-separate-synthesizer-with-its-own-two-level-ir.md)
 - [Decision 0002 — Do our own buffering and sizing, and recover origins by simulation](decisions/0002-do-our-own-buffering-and-sizing-and-recover-origins-by-simulation.md)
 - [Decision 0005 — Describe a RAM macro with ordinary RTL](decisions/0005-describe-a-ram-macro-with-ordinary-rtl.md)
+- [Decision 0006 — Keep modules in the IR and inline them in the mapper](decisions/0006-keep-modules-in-the-ir-and-inline-them-in-the-mapper.md)

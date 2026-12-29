@@ -83,9 +83,16 @@ priv fn Model.smallest(m: Model, wanted: Table) -> Option<Match> {
     if m.matches(wanted) is .Some(found) { .Some(found[0].clone()) } else { .None }
 }
 
-/// The smallest cell that drives a constant.
+/// The smallest cell that drives a constant, and the one that leaks least if several are that small.
 pub fn Model.tie_cell(m: Model, level: bool) -> Option<Match> {
-    m.smallest(Table.from_bits(0) { _ => level })
+    let .Some(found) = m.matches(Table.from_bits(0) { _ => level }) else { return .None }
+    let best: u64 = 0
+    for k in 1..found.len() {
+        let a = m.library.cells[found[k].cell]
+        let b = m.library.cells[found[best].cell]
+        if a.area == b.area && a.leakage < b.leakage { best = k }
+    }
+    .Some(found[best].clone())
 }
 
 /// The smallest inverter.

@@ -62,7 +62,7 @@ uv run tests/tech/compare_opensta.py build/synth "$(which sta)" my_library.lib
 uv run tests/tech/compare_scrambled.py build/synth my_library.lib
 ```
 
-Mapping needs [ABC](https://github.com/berkeley-abc/abc). It writes a Verilog netlist in which each cell has a `src` attribute, and prints the delay and area:
+Mapping needs [ABC](https://github.com/berkeley-abc/abc). It writes a Verilog netlist in which each cell has a `src` attribute, and prints the delay, area and leakage:
 
 ```sh
 build/synth map --abc abc my_module.ir my_module.v my_library.lib

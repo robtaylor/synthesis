@@ -219,8 +219,19 @@ pub fn Netlist.speed_up(mut n: Netlist, mut t: Timer, m: synth.tech.Model) {
     }
 }
 
-/// Makes cells smaller where there's time to spare, keeping the worst slack at `floor` or better.
-pub fn Netlist.shrink(mut n: Netlist, mut t: Timer, m: synth.tech.Model, floor: f64) {
+/// What a netlist costs: area * leakage^weight. It needs no exchange rate between the two that depends on the process.
+pub fn price(area: f64, leakage: f64, weight: f64) -> f64 {
+    if leakage > 0.0 { area * std.f64.pow(leakage, weight) } else { area }
+}
+
+/// How much area is worth a picowatt when the netlist changes a little: what keeps `price` the same.
+priv fn Netlist.leakage_rate(n: Netlist, m: synth.tech.Model, weight: f64) -> f64 {
+    let leakage = n.leakage(m)
+    if leakage > 0.0 { weight * n.area(m) / leakage } else { 0.0 }
+}
+
+/// Uses smaller cells and cells that leak less where there's time to spare, keeping the worst slack at `floor` or better.
+pub fn Netlist.shrink(mut n: Netlist, mut t: Timer, m: synth.tech.Model, floor: f64, weight: f64) {
     let span = t.around.period - floor
     // A step is only taken if it leaves this much spare, because neighbouring steps add up.
     let guard = 0.1 * span
@@ -229,6 +240,14 @@ pub fn Netlist.shrink(mut n: Netlist, mut t: Timer, m: synth.tech.Model, floor: 
         let times = t.save()
         let locked = Vec.filled(n.instances.len(), false)
         let saved: f64 = 0.0
+        // The price of every choice in each family, in area, with the cheapest first.
+        let rate = n.leakage_rate(m, weight)
+        let prices: Vec<Vec<(f64, u64)>> = []
+        for f in t.drives {
+            let list: Vec<(f64, u64)> = [(f[k].area + rate * f[k].leakage, k) for k in 0..f.len()]
+            list.sort()
+            prices.push(list)
+        }
         // Anything under the limit is refused, so the search can stop there. The step keeps equality allowed.
         let below = floor + guard - 1.0e-6
         let ranked = n.ranked(t, floor + guard, std.f64.INFINITY)
@@ -237,14 +256,15 @@ pub fn Netlist.shrink(mut n: Netlist, mut t: Timer, m: synth.tech.Model, floor: 
             if locked[i] { continue }
             let f = n.instances[i].family
             let now = n.instances[i].size
-            let choice = now
-            for k in 0..n.families[f].choices.len() {
-                let area = t.drives[f][k].area
-                if area < t.drives[f][choice].area && t.slack_with(n, m, i, k, below) >= floor + guard { choice = k }
+            let current = t.drives[f][now].area + rate * t.drives[f][now].leakage
+            for (cost, k) in prices[f] {
+                if cost >= current { break }
+                if t.slack_with(n, m, i, k, below) < floor + guard { continue }
+                saved += current - cost
+                n.instances[i].size = k
+                break
             }
-            if choice == now { continue }
-            saved += t.drives[f][now].area - t.drives[f][choice].area
-            n.instances[i].size = choice
+            if n.instances[i].size == now { continue }
             n.lock_around(t, i, mut locked)
         }
         t.update(n, m)
@@ -289,8 +309,8 @@ priv fn Netlist.isolate(mut n: Netlist, t: Timer, m: synth.tech.Model, buffer: u
     added
 }
 
-/// Buffers and sizes the netlist to meet the period in `around`, then saves area.
-pub fn Netlist.optimize(mut n: Netlist, m: synth.tech.Model, move around: Surroundings, buffer: u64, fo4: f64) -> Timer {
+/// Buffers and sizes the netlist to meet the period in `around`, then saves area and leakage.
+pub fn Netlist.optimize(mut n: Netlist, m: synth.tech.Model, move around: Surroundings, buffer: u64, fo4: f64, weight: f64) -> Timer {
     let t = Timer.new(n, m, move around)
     n.prepare(m, t, buffer, fo4)
     t.rebuild(n, m)
@@ -308,6 +328,6 @@ pub fn Netlist.optimize(mut n: Netlist, m: synth.tech.Model, move around: Surrou
             break
         }
     }
-    n.shrink(mut t, m, std.num.min(t.worst, 0.0))
+    n.shrink(mut t, m, std.num.min(t.worst, 0.0), weight)
     t
 }

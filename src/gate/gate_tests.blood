@@ -421,3 +421,47 @@ test "a memory becomes a RAM only where the RAM does the same" {
     let twice = PLAIN_RAM.replace("next %7", "next %9").replace("output", "%9 = mux %1, %10, %7 !0\n%10 = read %6, %3 !0\noutput")
     assert choose_ram(twice, "1", PLAIN_RAM)? == "memory m flops: a register takes the word in more than one case"
 }
+
+/// Two inverters of the same size. The quick one leaks more.
+const TWO_KINDS: str = r#"library (tiny) {
+  time_unit : "1ps"; capacitive_load_unit (1, ff); leakage_power_unit : "1pW";
+  cell (quick) { area : 1; cell_leakage_power : 100; INPUT pin (Y) { direction : output; function : "!A";
+    timing () { related_pin : "A"; timing_sense : negative_unate; cell_rise (scalar) { values ("10"); } cell_fall (scalar) { values ("10"); }
+      rise_transition (scalar) { values ("5"); } fall_transition (scalar) { values ("5"); } } } }
+  cell (slow) { area : 1; cell_leakage_power : 1; INPUT pin (Y) { direction : output; function : "!A";
+    timing () { related_pin : "A"; timing_sense : negative_unate; cell_rise (scalar) { values ("30"); } cell_fall (scalar) { values ("30"); }
+      rise_transition (scalar) { values ("5"); } fall_transition (scalar) { values ("5"); } } } }
+}"#
+
+/// The leakage of two quick inverters in a row after `shrink`.
+priv fn leakage_after(period: f64, weight: f64) -> f64 fails { synth.tech.LibertyError } {
+    let l = synth.tech.Library.new()
+    l.add(TWO_KINDS.replace("INPUT", "pin (A) { direction : input; capacitance : 1; }"))?
+    let m = synth.tech.Model.new(move l)
+    let choices: Vec<synth.tech.Match> = []
+    if m.matches(synth.tech.Table.from_bits(1) { k => k == 0 }) is .Some(found) { choices = [x.clone() for x in found] }
+    assert choices.len() == 2
+    let quick = choices.find_index { x => m.library.cells[x.cell].name == "quick" } ?? 9
+    let driver = choices[quick].clone()
+    let n = Netlist {
+        name: "two"
+        families: [Family { part: .Gate, choices, ties: [[], []] }]
+        instances: [Instance.unnamed(0, quick, [2], 3, [0]), Instance.unnamed(0, quick, [3], 4, [0])]
+        macros: []
+        nets: 5
+        ports: [NetPort { name: "a", is_input: true, node: 0, nets: [2] }, NetPort { name: "y", is_input: false, node: 1, nets: [4] }]
+    }
+    let t = Timer.new(n, m, Surroundings { driver: move driver, load: 1.0, period })
+    t.rebuild(n, m)
+    n.shrink(mut t, m, 0.0, weight)
+    assert t.worst >= 0.0
+    n.leakage(m)
+}
+
+test "cells that leak less are used where there's time" {
+    assert leakage_after(100.0, 0.25)? == 2.0
+    assert leakage_after(45.0, 0.25)? == 101.0
+    assert leakage_after(25.0, 0.25)? == 200.0
+    // Without a weight for leakage, both cells cost the same.
+    assert leakage_after(100.0, 0.0)? == 200.0
+}
