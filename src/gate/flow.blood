@@ -102,7 +102,7 @@ priv fn Setting.build(s: Setting, c: Candidate) -> Built needs { std.sys.Fs, std
     std.sys.Fs.make_dir_all(c.work)?
     let abc = Abc { program: s.options.abc.clone(), work: c.work.clone(), recipe: c.recipe.clone() }
     let mapped = abc.map(low, s.gates, low.input_names(s.module))?
-    let recovery = mapped.recover(low.graph, low.owners)
+    let recovery = mapped.recover(low.graph, low.outputs, low.owners)
     let n = assemble(s.module, low, s.gates, mapped, s.model)?
     let around = Surroundings { driver: s.driver.clone(), load: s.load, period: s.options.period }
     let t = n.optimize(s.model, move around, s.gates.buffer, s.gates.fo4.delay)

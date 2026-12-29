@@ -12,6 +12,7 @@ Mapping turns a checked module into a sized netlist of library cells in Verilog,
 |---|---|
 | And-inverter graph with origins | `aig.blood` |
 | Adders, multipliers and sums of products | `arith.blood` |
+| Nested selects | `select.blood` |
 | Word level to graph | `lower.blood`, `flops.blood`, `settle.blood` |
 | Files exchanged with ABC, and running it | `xaiger.blood`, `abc.blood` |
 | Origin recovery | `recover.blood` |
@@ -41,6 +42,12 @@ A sum with other uses keeps its own adder. With the `repeats` setting, its terms
 
 Products use plain partial products or radix-4 Booth recoding. Columns are reduced three bits at a time, always taking the earliest to arrive. The final adder is a prefix adder planned for the arrival time of each bit. Its `slack` setting allows extra depth in exchange for fewer cells, and its `fanout` setting limits how many longer spans share one. A comparison is a subtraction that keeps only the sign.
 
+Muxes and indexed selects, which `case` and `if` become, are built one bit at a time by `Selects`. A select that only feeds another select becomes part of it, as a list of conditions and the values they choose. Equal values are joined, and branches that can't be taken are left out. A bit that a condition fixes, such as an opcode bit inside its own `case` item, becomes a constant. This took the decoder of Ibex from 4578 ANDs to 1480. Chains of more than 4 muxes whose conditions can overlap are built as a balanced tree instead, and so are chains of more than 64. Selects inside those aren't joined with them.
+
+An OR of two opposite shifts whose amounts add up to the width becomes one rotation.
+
+Each AND records who asked for it only once something uses the result, because `Selects` tries conditions that it may not need.
+
 A register that needs a flop the library lacks can store its inverse, use the other clock edge through an inverter, or tie off controls it doesn't need. Enabled clocks become clock-gate cells. The edge of the registers behind a gate decides which kind, and a gate used on both edges is an error.
 
 ## Registers that do nothing
@@ -62,7 +69,7 @@ ABC gets a generated library with one gate per function, with names of its own. 
 
 ## Origins
 
-Restructuring in ABC blurs or drops origins, so `recover.blood` works them out again. It simulates the graph before and after ABC with the same 10,240 random input patterns. A signal that has the same function as one of our gates, or its inverse, gets that gate's origins. Any other signal gets the origins of what it feeds. Rare signals, which change in fewer than 8 patterns, must also depend on the same inputs to match.
+Restructuring in ABC blurs or drops origins, so `recover.blood` works them out again. It simulates the graph before and after ABC with the same 10,240 random input patterns. A signal that has the same function as one of our gates that's in use, or its inverse, gets that gate's origins. Any other signal gets the origins of what it feeds. Rare signals, which change in fewer than 8 patterns, must also depend on the same inputs to match.
 
 A buffer takes the origin of its driver. Every cell in the Verilog has a `src` attribute with up to 24 places. Flops also have a `register` attribute with the RTL name and bit, and `is_inverted` says whether the flop stores the inverse.
 
@@ -89,7 +96,7 @@ synth map [--abc PROGRAM] [--period PS] [--dont-use NAMES] [--work DIR] [--recip
 
 ## Tests
 
-`src/gate/gate_tests.blood` checks adders and sums of products against integer arithmetic, graph files, clock-gate edges, and origin recovery on a small example. The scripts in `tests/gate/` need Liberty files, the importer, ABC and Yosys:
+`src/gate/gate_tests.blood` checks adders and sums of products against integer arithmetic, nested selects against choosing one at a time, graph files, clock-gate edges, and origin recovery on a small example. The scripts in `tests/gate/` need Liberty files, the importer, ABC and Yosys:
 
 - `check_netlists.py` simulates each netlist next to its RTL, and has Yosys prove it equivalent to the IR. Its cell models come from Yosys's own reading of the library. A proof that takes over 40 seconds counts as simulated only.
 - `check_origins.py` takes the right answers from the graph that `synth map` gives to ABC, so it tests recovery but not the lowering before it. It measures how many gates name the right line, and fails if a gate names none, if fewer than 98% of the gates with a known function are right, or if fewer than 95% of the new ones are near.

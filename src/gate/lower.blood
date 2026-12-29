@@ -67,6 +67,11 @@ pub struct Lowered {
     pub ports: Vec<PortOut>
 }
 
+/// `Selects` builds chains of muxes up to this long. Its conditions get one level deeper with each mux, unless
+/// they exclude each other, but then its work still grows with the square of the length.
+const LONGEST_CHAIN: u64 = 4
+const LONGEST_EXCLUSIVE_CHAIN: u64 = 64
+
 /// One arm of a select: a condition and the bits it chooses.
 priv struct Arm {
     when: u64
@@ -86,6 +91,9 @@ priv struct Lowerer {
     needed: Vec<u64>
     /// Where each control literal is in `outputs`.
     exported: Map<u64, u64>
+    /// How often each bit of each node is read. Reading it as the value of a select counts once, anything else twice.
+    readers: Vec<Vec<u64>>
+    selects: Selects
 }
 
 priv fn is_signed(t: synth.ir.Type) -> bool { if t is .Data { signed, .. } { signed } else { false } }
@@ -325,13 +333,98 @@ priv fn Lowerer.chain(l: Lowerer, i: u64) -> Vec<u64> {
     out
 }
 
-/// Muxes in the middle of a chain are built with its head.
+/// Muxes in the middle of a long chain are built with its head. Others go to `Selects`.
 priv fn Lowerer.find_chains(mut l: Lowerer) {
     for i in 0..l.module.nodes.len() {
         if !(l.plain(i) is .Some(.Mux)) { continue }
         let next = l.module.nodes[i].args[2]
         if l.uses[next] == 1 && l.plain(next) is .Some(.Mux) { l.absorbed[next] = true }
     }
+    for i in 0..l.module.nodes.len() {
+        if !(l.plain(i) is .Some(.Mux)) || l.absorbed[i] { continue }
+        let chain = l.chain(i)
+        if chain.len() > LONGEST_EXCLUSIVE_CHAIN { continue }
+        if chain.len() > LONGEST_CHAIN && !l.exclusive([l.module.nodes[c].args[0] for c in chain]).0 { continue }
+        for c in chain { l.absorbed[c] = false }
+    }
+}
+
+/// Whether `Selects` builds this node.
+priv fn Lowerer.is_nested_select(l: Lowerer, i: u64) -> bool {
+    match l.plain(i) {
+        .Some(.Index) => true
+        .Some(.Mux) => !l.absorbed[i] && !l.absorbed[l.module.nodes[i].args[2]]
+        _ => false
+    }
+}
+
+/// Counts the readers of each bit. A select whose bit has just one other select as its reader can be built there.
+priv fn Lowerer.find_readers(mut l: Lowerer, order: Vec<u64>) {
+    for o in l.module.outputs { l.read_all(o.value) }
+    for i in 0..l.module.nodes.len() {
+        if l.module.nodes[i].op.is_reg() { for a in l.module.nodes[i].args.clone() { l.read_all(a) } }
+    }
+    for j in 0..order.len() {
+        let i = order[order.len() - 1 - j]
+        let node = l.module.nodes[i].clone()
+        if node.op.is_reg() { continue }
+        let counts = l.readers[i].clone()
+        match node.op {
+            .Slice { low } => { for k in 0..counts.len() { l.readers[node.args[0]][low + k] += counts[k] } }
+            .Plain(.Wrap) => l.read(node.args[0], counts)
+            .Plain(.Concat) => {
+                let low: u64 = 0
+                for k in 0..node.args.len() {
+                    let a = node.args[node.args.len() - 1 - k]
+                    l.read(a, counts.slice(low, low + l.width(a)))
+                    low += l.width(a)
+                }
+            }
+            _ => {
+                if !l.is_nested_select(i) {
+                    for a in node.args { l.read_all(a) }
+                    continue
+                }
+                l.read_all(node.args[0])
+                let seen: Set<u64> = Set.new()
+                let once = [std.num.min(c, 1) for c in counts]
+                for a in node.args.slice(1, node.args.len()) {
+                    if seen.insert(a) { l.read(a, once) }
+                }
+            }
+        }
+    }
+}
+
+priv fn Lowerer.read_all(mut l: Lowerer, i: u64) { for k in 0..l.readers[i].len() { l.readers[i][k] += 2 } }
+
+/// Reads a node continued to as many bits as `counts` has.
+priv fn Lowerer.read(mut l: Lowerer, i: u64, counts: Vec<u64>) {
+    let width = l.readers[i].len()
+    for k in 0..counts.len() {
+        if k < width { l.readers[i][k] += counts[k] } else if l.signed(i) { l.readers[i][width - 1] += counts[k] }
+    }
+}
+
+/// Builds a select, except for the bits that only another select reads.
+priv fn Lowerer.nested_select(mut l: Lowerer, i: u64) -> Vec<u64> {
+    let args = l.module.nodes[i].args.clone()
+    let width = l.width(i)
+    let index = l.values[args[0]].clone()
+    let values = [l.bits(a, width) for a in args.slice(1, args.len())]
+    let last = values.len() - 1
+    let is_mux = l.plain(i) is .Some(.Mux)
+    let out: Vec<u64> = []
+    for k in 0..width {
+        let x = Select {
+            index: index.clone()
+            choices: if is_mux { [values[1][k], values[0][k]] } else { [values[v][k] for v in 0..last] }
+            otherwise: values[last][k]
+        }
+        out.push(if l.readers[i][k] == 1 { l.selects.defer(x, i) } else { l.selects.build(mut l.out.graph, x, i) })
+    }
+    l.selects.forget()
+    out
 }
 
 priv fn Lowerer.lower_mux(mut l: Lowerer, i: u64) -> Vec<u64> {
@@ -342,20 +435,8 @@ priv fn Lowerer.lower_mux(mut l: Lowerer, i: u64) -> Vec<u64> {
     let conditions = [l.module.nodes[c].args[0] for c in chain]
     let arms: Vec<Arm> = []
     for c in chain { arms.push(Arm { when: l.values[l.module.nodes[c].args[0]][0], value: l.bits(l.module.nodes[c].args[1], width) }) }
-    if arms.len() == 1 { return l.mux_bits(arms[0].when, arms[0].value, otherwise) }
     let (is_exclusive, is_full) = l.exclusive(conditions)
-    l.select(arms, otherwise, is_exclusive && arms.len() > 2, is_full)
-}
-
-priv fn Lowerer.pick(mut l: Lowerer, index: Vec<u64>, choices: Vec<u64>, otherwise: Vec<u64>, low: u64, bit: u64) -> Vec<u64> {
-    if low >= choices.len() { return otherwise.clone() }
-    if bit == 0 { return l.bits(choices[low], otherwise.len()) }
-    let k = bit - 1
-    // An index bit too high to matter for the choices is only there to reach the default.
-    let step = if k < 40 { 1u64 << k } else { choices.len() }
-    let high = if low + step >= choices.len() { otherwise.clone() } else { l.pick(index, choices, otherwise, low + step, k) }
-    let rest = l.pick(index, choices, otherwise, low, k)
-    l.mux_bits(index[k], high, rest)
+    l.select(arms, otherwise, is_exclusive, is_full)
 }
 
 priv fn Lowerer.shift(mut l: Lowerer, i: u64, is_left: bool) -> Vec<u64> {
@@ -380,6 +461,96 @@ priv fn Lowerer.shift(mut l: Lowerer, i: u64, is_left: bool) -> Vec<u64> {
         now = l.mux_bits(amount[k], moved, now)
     }
     now.slice(0, width)
+}
+
+/// Whether shifting by `other` one way completes a rotation of `width` bits by `amount` the other way.
+priv fn Lowerer.completes(l: Lowerer, amount: u64, other: u64, width: u64) -> bool {
+    let n = l.width(amount)
+    let m = l.width(other)
+    if n > 32 || m > 32 || l.signed(amount) || l.signed(other) { return false }
+    let from = l.module.nodes[l.through_wraps(other, m)]
+    let .Sum { terms } = from.op else { return false }
+    let start: u64 = 0
+    let has_amount = false
+    for t in terms {
+        if t.right is .Some(_) { return false }
+        match t.left {
+            .Lit(c) => {
+                if t.negative || c.is_neg() || c.bit_len() > 32 { return false }
+                start += c.to_u64_wrapping()
+            }
+            .Arg(k) => {
+                if !t.negative || has_amount || from.args[k] != amount { return false }
+                has_amount = true
+            }
+        }
+    }
+    // Not shifting at all gives the same number twice, so an `other` that wraps from `width` to 0 is fine.
+    let room = 1u64 << m
+    has_amount && 1u64 << n <= width + 1 && width <= room && start % room == width % room
+}
+
+/// The number, the amount and the direction of a shift.
+priv fn Lowerer.plain_shift(l: Lowerer, i: u64) -> Option<(u64, u64, bool)> {
+    let n = l.module.nodes[i]
+    match n.op {
+        .Plain(.Shl) => .Some((n.args[0], n.args[1], true))
+        .Plain(.Shr) => .Some((n.args[0], n.args[1], false))
+        _ => .None
+    }
+}
+
+/// The node whose top bits this condition compares with 0, and how many bits it has below those.
+priv fn Lowerer.has_high_bits(l: Lowerer, condition: u64) -> Option<(u64, u64)> {
+    let at = condition
+    if l.plain(at) is .Some(.Ne) {
+        let args = l.module.nodes[at].args
+        if !(l.module.nodes[args[1]].op is .Const { value } && value.is_zero()) { return .None }
+        at = args[0]
+    } else if l.width(at) != 1 { return .None }
+    let .Slice { low } = l.module.nodes[at].op else { return .None }
+    let whole = l.module.nodes[at].args[0]
+    if low + l.width(at) == l.width(whole) { .Some((whole, low)) } else { .None }
+}
+
+/// Like `plain_shift`, but also sees through what the importer makes of a large amount. That's 0 if a bit of the
+/// amount is set that's worth at least `width`, and otherwise a shift by the bits below.
+priv fn Lowerer.shift_parts(l: Lowerer, i: u64, width: u64) -> Option<(u64, u64, bool)> {
+    let at = l.through_wraps(i, width)
+    if l.plain_shift(at) is .Some(x) { return .Some(x) }
+    if !(l.plain(at) is .Some(.Mux)) { return .None }
+    let args = l.module.nodes[at].args
+    let (whole, low) = l.has_high_bits(args[0]) ?? (return .None)
+    if !(l.module.nodes[args[1]].op is .Const { value } && value.is_zero()) || low >= 40 || 1u64 << low < width { return .None }
+    let (x, rest, is_left) = l.plain_shift(l.through_wraps(args[2], width)) ?? (return .None)
+    if !(l.plain(rest) is .Some(.Wrap)) || l.module.nodes[rest].args[0] != whole || l.width(rest) != low { return .None }
+    .Some((x, whole, is_left))
+}
+
+/// The number, the amount and the direction, if this OR of two shifts is a rotation.
+priv fn Lowerer.rotation(l: Lowerer, i: u64) -> Option<(u64, u64, bool)> {
+    let args = l.module.nodes[i].args
+    let width = l.width(i)
+    if args.len() != 2 { return .None }
+    let a = l.shift_parts(args[0], width) ?? (return .None)
+    let b = l.shift_parts(args[1], width) ?? (return .None)
+    if a.2 == b.2 || a.0 != b.0 || l.width(a.0) != width || l.signed(a.0) { return .None }
+    let x = a.0
+    let (up, down) = if a.2 { (a.1, b.1) } else { (b.1, a.1) }
+    if l.completes(up, down, width) { return .Some((x, up, true)) }
+    if l.completes(down, up, width) { .Some((x, down, false)) } else { .None }
+}
+
+priv fn Lowerer.rotate(mut l: Lowerer, x: u64, amount: u64, is_left: bool) -> Vec<u64> {
+    let now = l.values[x].clone()
+    let width = now.len()
+    let by = l.values[amount].clone()
+    for k in 0..by.len() {
+        let step = (1u64 << k) % width
+        let moved = [now[(b + if is_left { width - step } else { step }) % width] for b in 0..width]
+        now = l.mux_bits(by[k], moved, now)
+    }
+    now
 }
 
 /// Joins the same bit of every operand.
@@ -433,20 +604,16 @@ priv fn Lowerer.lower_plain(mut l: Lowerer, i: u64, op: synth.ir.Plain) -> Vec<u
         .Le => [not(l.less(args[1], args[0]))]
         .Shl => l.shift(i, true)
         .Shr => l.shift(i, false)
-        .And | .Or | .Xor => l.bitwise(i, op)
+        .Or => if l.rotation(i) is .Some((x, amount, is_left)) { l.rotate(x, amount, is_left) } else { l.bitwise(i, op) }
+        .And | .Xor => l.bitwise(i, op)
         .Not => [not(b) for b in l.values[args[0]]]
         .Concat => {
             let out: Vec<u64> = []
             for k in 0..args.len() { for b in l.values[args[args.len() - 1 - k]] { out.push(b) } }
             out
         }
-        .Mux => l.lower_mux(i)
-        .Index => {
-            let choices = args.slice(1, args.len() - 1)
-            let otherwise = l.bits(args[args.len() - 1], width)
-            let index = l.values[args[0]].clone()
-            l.pick(index, choices, otherwise, 0, index.len())
-        }
+        .Mux => if l.is_nested_select(i) { l.nested_select(i) } else { l.lower_mux(i) }
+        .Index => l.nested_select(i)
         .Priority => {
             let arms: Vec<Arm> = []
             for k in 0..args.len() / 2 { arms.push(Arm { when: l.values[args[2 * k]][0], value: l.bits(args[2 * k + 1], width) }) }
@@ -559,6 +726,8 @@ pub fn lower(m: synth.ir.Module, model: synth.tech.Model, style: Style, idle: Id
         absorbed: Vec.filled(count, false)
         needed: Vec.filled(count, 0u64)
         exported: Map.new()
+        readers: [Vec.filled(n.ty.width(), 0u64) for n in m.nodes]
+        selects: Selects.new()
     }
     for n in m.nodes { for a in n.args { l.uses[a] += 1 } }
     for o in m.outputs { l.uses[o.value] += 1 }
@@ -566,6 +735,7 @@ pub fn lower(m: synth.ir.Module, model: synth.tech.Model, style: Style, idle: Id
     l.find_needed(order)
     l.find_merged_sums(order)
     l.find_chains()
+    l.find_readers(order)
     // Registers and inputs come first, because the pass over the logic expects them to have values.
     for i in 0..count {
         l.out.graph.current = i

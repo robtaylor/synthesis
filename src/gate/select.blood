@@ -1,0 +1,269 @@
+/// Builds nested selects one bit at a time, as a list of conditions and the values that they choose.
+///
+/// Nested muxes repeat a value in every branch that leads to it. A list has it once, leaves out branches that
+/// can't be taken, and shares its conditions between bits.
+namespace synth.gate
+
+/// Marks a literal that stands for a select that's built as part of the one using it. No gate can take it.
+const DEFERRED: u64 = 0x4000_0000_0000_0000
+/// How many facts are drawn from one condition, and how deep to look for the value of a literal.
+const MOST_FACTS: u64 = 64
+const DEEPEST: u64 = 6
+
+/// One bit of a select. The values can be deferred selects, but the index bits can't.
+pub struct Select {
+    pub index: Vec<u64>
+    pub choices: Vec<u64>
+    /// For an index beyond the last choice.
+    pub otherwise: u64
+}
+
+priv struct Waiting {
+    select: Select
+    owner: u64
+}
+
+/// A place in nested selects.
+priv struct Context {
+    /// True when we get here.
+    when: u64
+    /// What `when` is the AND of.
+    conditions: Vec<u64>
+    /// What's certain here, by variable.
+    facts: Map<u64, bool>
+    /// The first variable that `facts` has. Nothing before it can depend on them.
+    first: u64
+}
+
+/// A value, and when it's chosen. `owner` is the word-level node that chooses it.
+@derive(Copy)
+priv struct Case {
+    when: u64
+    value: u64
+    owner: u64
+}
+
+pub struct Selects {
+    priv waiting: Vec<Waiting>
+    priv contexts: Vec<Context>
+    /// The context that a condition leads to, by context and condition.
+    priv steps: Map<u64, u64>
+}
+
+pub fn Selects.new() -> Selects {
+    Selects { waiting: [], contexts: [Context { when: TRUE, conditions: [], facts: Map.new(), first: std.u64.MAX }], steps: Map.new() }
+}
+
+/// Forgets the contexts. They mostly help between the bits of one node.
+pub fn Selects.forget(mut s: Selects) {
+    s.contexts.truncate(1)
+    s.steps = Map.new()
+}
+
+/// Leaves a select to the only one that uses it.
+pub fn Selects.defer(mut s: Selects, move x: Select, owner: u64) -> u64 {
+    s.waiting.push(Waiting { select: x, owner })
+    DEFERRED | (s.waiting.len() - 1)
+}
+
+priv fn is_deferred(value: u64) -> bool { value & DEFERRED != 0 }
+
+/// Records that `lit` is true, and what follows from it. Returns the first variable that this is about.
+priv fn learn(g: Aig, mut facts: Map<u64, bool>, lit: u64) -> u64 {
+    let left: Vec<u64> = [lit]
+    let count: u64 = 0
+    let first = std.u64.MAX
+    while !left.is_empty() && count < MOST_FACTS {
+        let x = left.pop() ?? break
+        let v = x >> 1
+        if v == 0 { continue }
+        facts.insert(v, x & 1 == 0)
+        first = std.num.min(first, v)
+        count += 1
+        if x & 1 == 0 && g.is_and(v) {
+            left.push(g.left[v])
+            left.push(g.right[v])
+        }
+    }
+    first
+}
+
+/// The constant that a literal equals if the facts hold, or the literal itself.
+priv fn settled(g: Aig, facts: Map<u64, bool>, lit: u64, depth: u64) -> u64 {
+    if is_constant(lit) { return lit }
+    let v = lit >> 1
+    if facts.lookup(v) is .Some(b) { return flip(if b { TRUE } else { FALSE }, lit & 1 == 1) }
+    if depth == 0 || !g.is_and(v) { return lit }
+    let a = settled(g, facts, g.left[v], depth - 1)
+    if a == FALSE { return flip(FALSE, lit & 1 == 1) }
+    let b = settled(g, facts, g.right[v], depth - 1)
+    if b == FALSE || (a == TRUE && b == TRUE) { return flip(b, lit & 1 == 1) }
+    lit
+}
+
+priv fn Selects.settle(s: Selects, g: Aig, at: u64, lit: u64) -> u64 {
+    if lit >> 1 < s.contexts[at].first { lit } else { settled(g, s.contexts[at].facts, lit, DEEPEST) }
+}
+
+/// The context inside a branch of `at` that's taken when `condition` is true.
+priv fn Selects.enter(mut s: Selects, mut g: Aig, at: u64, condition: u64) -> u64 {
+    if condition == TRUE { return at }
+    let key = (at << 32) | condition
+    if s.steps.lookup(key) is .Some(c) {
+        g.share(s.contexts[c].when >> 1)
+        return c
+    }
+    let alone: Map<u64, bool> = Map.new()
+    learn(g, mut alone, condition)
+    let outer = s.contexts[at].clone()
+    // `x == 2` already says that `x == 1` is false.
+    let kept = [c for c in outer.conditions if settled(g, alone, c, DEEPEST) != TRUE]
+    let when = if kept.len() == outer.conditions.len() { g.and(outer.when, condition) } else { g.and(g.and_all(kept), condition) }
+    kept.push(condition)
+    let facts = outer.facts
+    let first = std.num.min(outer.first, learn(g, mut facts, condition))
+    let next = s.contexts.len()
+    s.contexts.push(Context { when, conditions: kept, facts, first })
+    s.steps.insert(key, next)
+    next
+}
+
+/// True if the index is one of `values`, which are in order, or is at least `rest`. Looks at the `bit` low bits
+/// of the index, for values from `low` up.
+priv fn is_one_of(mut g: Aig, index: Vec<u64>, values: Vec<u64>, rest: u64, low: u64, bit: u64) -> u64 {
+    if low >= rest { return TRUE }
+    // All of these are below 2^40, because no more choices than that fit in memory.
+    let size = if bit < 40 { 1u64 << bit } else { 1u64 << 40 }
+    if values.is_empty() && low + size <= rest { return FALSE }
+    if bit == 0 { return TRUE }
+    if values.len() == 1 && low + size <= rest {
+        return g.and_all([flip(index[k], k >= 40 || (values[0] >> k) & 1 == 0) for k in 0..bit])
+    }
+    let k = bit - 1
+    let middle = low + if k < 40 { 1u64 << k } else { 1u64 << 40 }
+    let high = is_one_of(mut g, index, [v for v in values if v >= middle], rest, middle, k)
+    let same = is_one_of(mut g, index, [v for v in values if v < middle], rest, low, k)
+    g.mux(index[k], high, same)
+}
+
+/// The places of each number in a list of numbers below `count`.
+priv fn places(numbers: Vec<u64>, count: u64) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = [[] for _ in 0..count]
+    for k in 0..numbers.len() { out[numbers[k]].push(k) }
+    out
+}
+
+/// The condition for each group. `numbers` has the group of each index, and if `has_rest`, the last one is for all
+/// higher ones too.
+priv fn group_conditions(mut g: Aig, index: Vec<u64>, numbers: Vec<u64>, count: u64, has_rest: bool) -> Vec<u64> {
+    let last = numbers.len() - 1
+    let members = places(numbers, count)
+    let out: Vec<u64> = []
+    for k in 0..count {
+        let rest = if has_rest && numbers[last] == k { last } else { std.u64.MAX }
+        out.push(is_one_of(mut g, index, members[k], rest, 0, index.len()))
+    }
+    out
+}
+
+/// Numbers equal values alike. Returns the number of each one, and the different values.
+priv fn number_values(values: Vec<u64>) -> (Vec<u64>, Vec<u64>) {
+    let known: Map<u64, u64> = Map.new()
+    let different: Vec<u64> = []
+    let numbers: Vec<u64> = []
+    for x in values {
+        let n = known.lookup(x) ?? different.len()
+        if n == different.len() {
+            known.insert(x, n)
+            different.push(x)
+        }
+        numbers.push(n)
+    }
+    (numbers, different)
+}
+
+/// The cases of a value in context `at`. Exactly one of them holds whenever the context does.
+priv fn Selects.cases(mut s: Selects, mut g: Aig, value: u64, at: u64, owner: u64) -> Vec<Case> {
+    if !is_deferred(value) { return [Case { when: s.contexts[at].when, value: s.settle(g, at, value), owner }] }
+    let inner = s.waiting[value ^ DEFERRED].clone()
+    let out = s.branches(mut g, inner.select, at, inner.owner)
+    g.current = owner
+    out
+}
+
+/// Leaves `g.current` at `owner`.
+priv fn Selects.branches(mut s: Selects, mut g: Aig, x: Select, at: u64, owner: u64) -> Vec<Case> {
+    g.current = owner
+    let index = [s.settle(g, at, b) for b in x.index]
+    let room = if index.len() < 40 { 1u64 << index.len() } else { std.u64.MAX }
+    let count = std.num.min(x.choices.len(), room)
+    let has_rest = count < room
+    let values = x.choices.slice(0, count)
+    // An index bit that's also a value is known in each branch.
+    for v in 0..count {
+        for k in 0..std.num.min(index.len(), 40) {
+            if !is_constant(index[k]) && values[v] >> 1 == index[k] >> 1 { values[v] = flip((v >> k) & 1, values[v] != index[k]) }
+        }
+    }
+    if has_rest { values.push(x.otherwise) }
+    let (numbers, different) = number_values(values)
+    let conditions = group_conditions(mut g, index, numbers, different.len(), has_rest)
+    let found: Vec<Vec<Case>> = []
+    // Branches that turn out to give one value everywhere can be joined with others that give the same.
+    let whole: Vec<u64> = []
+    for k in 0..different.len() {
+        let cases: Vec<Case> = if conditions[k] == FALSE { [] } else {
+            let inside = s.enter(mut g, at, conditions[k])
+            s.cases(mut g, different[k], inside, owner)
+        }
+        whole.push(if cases.len() == 1 { cases[0].value } else { std.u64.MAX - k })
+        found.push(cases)
+    }
+    let (joined, results) = number_values(whole)
+    if results.len() == 1 && found[0].len() == 1 { return [Case { when: s.contexts[at].when, value: results[0], owner }] }
+    if results.len() < different.len() {
+        conditions = group_conditions(mut g, index, [joined[n] for n in numbers], results.len(), has_rest)
+    }
+    let members = places(joined, results.len())
+    let out: Vec<Case> = []
+    for r in 0..results.len() {
+        if members[r].len() == 1 {
+            for c in found[members[r][0]] { out.push(c) }
+        } else {
+            let inside = s.enter(mut g, at, conditions[r])
+            out.push(Case { when: s.contexts[inside].when, value: results[r], owner })
+        }
+    }
+    out
+}
+
+/// Builds a select, with those that were deferred to it.
+pub fn Selects.build(mut s: Selects, mut g: Aig, x: Select, owner: u64) -> u64 {
+    g.try_logic()
+    let cases = s.branches(mut g, x, 0, owner)
+    let out = combine(mut g, cases, owner)
+    g.keep(out)
+    out
+}
+
+/// The value of the case that holds. Leaves `g.current` at `owner`.
+priv fn combine(mut g: Aig, cases: Vec<Case>, owner: u64) -> u64 {
+    g.current = owner
+    let (numbers, values) = number_values([c.value for c in cases])
+    if values.len() == 1 { return values[0] }
+    let members = places(numbers, values.len())
+    let parts: Vec<u64> = []
+    for k in 0..values.len() {
+        if values[k] == FALSE { continue }
+        // One case always holds, so the other cases say as much. Use the shorter list.
+        let is_most = members[k].len() * 2 > cases.len()
+        let which = if is_most { [n for n in 0..cases.len() if numbers[n] != k] } else { members[k].clone() }
+        let when = flip(g.or_all([cases[n].when for n in which]), is_most)
+        if values.len() == 2 { return g.mux(when, values[k], values[1 - k]) }
+        // The gate belongs to the select that names the value.
+        g.current = cases[members[k][members[k].len() - 1]].owner
+        parts.push(g.and(when, values[k]))
+        g.current = owner
+    }
+    g.or_all(parts)
+}

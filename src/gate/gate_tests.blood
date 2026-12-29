@@ -125,6 +125,9 @@ test "restructured logic gets the origins of the same function, and new logic th
     let first = g.and(g.and(a, b), c)
     g.current = 11
     let second = g.or(first, d)
+    // The same function as the first AND, but nothing uses it.
+    g.current = 13
+    g.and(a, g.and(b, c))
     // The same functions, but with the first AND taken as a & (b & c). Variables 1 to 4 are the inputs.
     let m = Mapped {
         inputs: 4
@@ -136,7 +139,7 @@ test "restructured logic gets the origins of the same function, and new logic th
         instances: []
     }
     assert second & 1 == 1
-    let counts = m.recover(g, [12])
+    let counts = m.recover(g, [second], [12])
     assert m.origins[7] == [11]
     assert m.origins[6] == [10]
     assert m.origins[5] == [10]
@@ -185,4 +188,74 @@ test "a clock gate suits the edge of the registers behind it, through other gate
     assert gate_edges("posedge", "posedge")? == "false false"
     assert gate_edges("negedge", "negedge")? == "true true"
     assert gate_edges("negedge", "posedge")?.contains("both edges")
+}
+
+/// The literal that a select chooses, following those that were deferred.
+priv fn chosen(values: Vec<bool>, selects: Map<u64, Select>, lit: u64) -> bool {
+    match selects.get_cloned(lit) {
+        .None => value(values, lit)
+        .Some(x) => {
+            let n = number_of(values, x.index)
+            chosen(values, selects, if n < x.choices.len() { x.choices[n] } else { x.otherwise })
+        }
+    }
+}
+
+priv fn any_of(mut t: std.rand.Rng, lits: Vec<u64>) -> u64 { flip(lits[t.below(lits.len())], t.below(2) == 1) }
+
+/// An unused select, or a plain literal.
+priv fn choice(mut t: std.rand.Rng, plain: Vec<u64>, mut left: Vec<u64>) -> u64 {
+    if left.is_empty() || t.below(2) == 0 { return any_of(mut t, plain) }
+    left.pop() ?? FALSE
+}
+
+test "nested selects choose the same as one at a time" {
+    let t = std.rand.seeded(7)
+    for _ in 0..300 {
+        let g = Aig.new()
+        let s = Selects.new()
+        let inputs = [g.input() for _ in 0..7]
+        // Some conditions depend on others, as `case` items do.
+        let plain: Vec<u64> = [FALSE, TRUE]
+        for x in inputs { plain.push(x) }
+        for _ in 0..8 { plain.push(g.and(any_of(mut t, plain), any_of(mut t, plain))) }
+        let selects: Map<u64, Select> = Map.new()
+        let left: Vec<u64> = []
+        for n in 0..8u64 {
+            let count = 1 + t.below(9)
+            let x = Select {
+                index: [any_of(mut t, plain) for _ in 0..1 + t.below(3)]
+                choices: [choice(mut t, plain, mut left) for _ in 0..count]
+                otherwise: choice(mut t, plain, mut left)
+            }
+            if n < 7 {
+                let lit = s.defer(x.clone(), n)
+                selects.insert(lit, x)
+                left.push(lit)
+                continue
+            }
+            let out = s.build(mut g, x, n)
+            selects.insert(std.u64.MAX, x)
+            for v in 0..128u64 {
+                let values = g.evaluate([(v >> k) & 1 == 1 for k in 0..7u64])
+                assert value(values, out) == chosen(values, selects, std.u64.MAX)
+            }
+        }
+    }
+}
+
+test "only logic that's kept gets origins from a trial" {
+    let g = Aig.new()
+    let (a, b, c) = (g.input(), g.input(), g.input())
+    g.current = 1
+    g.try_logic()
+    let dropped = g.and(a, b)
+    g.current = 2
+    let kept = g.and(b, c)
+    g.keep(kept)
+    g.current = 3
+    assert g.origins(kept >> 1) == [2]
+    // The first one to use what was dropped becomes its origin.
+    assert g.and(a, b) == dropped
+    assert g.origins(dropped >> 1) == [3]
 }

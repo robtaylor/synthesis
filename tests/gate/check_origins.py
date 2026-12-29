@@ -29,7 +29,8 @@ sys.path.insert(0, str(ROOT / "importer/tests"))
 
 from check_netlists import cell_models, map_design
 
-PATTERNS = 6000
+# With 6000, some signals in the decoder of Ibex looked the same without being so.
+PATTERNS = 24000
 MASK = (1 << PATTERNS) - 1
 # A signal that changes less often than this could match another by accident.
 RARE = 12
