@@ -33,6 +33,9 @@ ONLY_SIMULATED = (TOO_SLOW, TWO_CLOCKS)
 
 TIMED_OUT = -1
 
+# Keeps modules apart. The check inlines them again, and compares that with the RTL.
+KEEP = "--best-effort-hierarchy"
+
 
 def run(*command: str, seconds: int = 300) -> subprocess.CompletedProcess:
     # In a session of its own, so that a timeout also stops what the command started, such as ABC under Yosys.
@@ -76,6 +79,11 @@ def check(importer: list[str], synth: str, rtl: Path) -> str:
             result = run(synth, command, str(ir))
             if result.returncode:
                 return result.stdout + result.stderr
+        if text.count("\nmodule ") > 1:
+            result = run(synth, "flatten", str(ir))
+            if result.returncode:
+                return result.stdout + result.stderr
+            text = result.stdout
         top = re.search(r'^module "(.*)"', text, re.M).group(1)
         return simulate(rtl, top, text, directory) or prove(rtl, top, text, directory)
 
@@ -252,8 +260,15 @@ def main() -> int:
     importer, synth, *files = sys.argv[1:]
     paths = [Path(f) for f in files] or sorted(Path(__file__).parent.glob("rtl/*.sv"))
     assert paths, "no test files"
-    return report({p.name: partial(rejected, importer, p) if p.name.startswith("bad_")
-                   else partial(check, [importer, str(p)], synth, p) for p in paths})
+    jobs = {}
+    for p in paths:
+        if p.name.startswith("bad_"):
+            jobs[p.name] = partial(rejected, importer, p)
+            continue
+        jobs[p.name] = partial(check, [importer, str(p)], synth, p)
+        if p.read_text().count("endmodule") > 1:
+            jobs[f"{p.name}, with its hierarchy"] = partial(check, [importer, KEEP, str(p)], synth, p)
+    return report(jobs)
 
 
 if __name__ == "__main__":

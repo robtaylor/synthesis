@@ -6,13 +6,14 @@
 
 ## Implementation status
 
-**Implemented:** one top-level module with its instances flattened, all synthesizable operators except division, registers with enables and one reset, structs, enums, arrays, memories, black boxes, functions and loops.
+**Implemented:** one top-level module, with its instances flattened or [kept](#hierarchy), all synthesizable operators except division, registers with enables and one reset, structs, enums, arrays, memories, black boxes, functions and loops.
 
 **Rejected with an RTL location:** latches, combinational loops, arrays over 4,096 bits that can't be a memory, division, tristates, `inout` ports, black boxes with parameters, registers on both clock edges, registers with an asynchronous set and reset, and signals with several drivers that something reads.
 
 **Not done:**
 
-- Kept hierarchy, which needs IR support first.
+- Flattening the instances that can't be kept because of a hierarchical reference, or a reset value that comes from a port. Both are errors.
+- Large arrays of registers with an enable for each bit. A 512 × 8 RAM with a bit mask takes over a minute as registers, because the time grows much faster than the number of words.
 - Arrays with several dimensions as one memory. `m[4][256]` becomes 4 very wide words, because only the first index is an address.
 - `case` as `index` or `priority`. A `case` becomes a chain of `mux` nodes, unless `sv-elab` turns it into a table.
 - Facts from `unique` and `priority`. They're ignored, or trusted with `--trust-unique`, but never recorded as facts.
@@ -48,9 +49,18 @@ A port used as both a clock and a reset becomes a clock, with explicit conversio
 
 A synchronous reset that an enable can block also stays as logic, because a reset wins over the enable in the IR.
 
+## Hierarchy
+
+`--best-effort-hierarchy` keeps modules apart. Without it, everything is flattened into the top module. Rationale: [Decision 0006](decisions/0006-keep-modules-in-the-ir-and-inline-them-in-the-mapper.md).
+
+- **Names.** A module gets its RTL name and the values of the integer parameters that were set, such as `fifo_DEPTH4`. If that's over 60 characters, it only gets its RTL name. Modules with the same name and different content are numbered, and those with the same content become one.
+- **Order.** `sv-elab` builds every instance separately. `lower.cc` then goes through them with children first, so the kinds of a module's ports are known when something uses it. A port that a module uses as a clock or reset has that type for its parent as well.
+- **Outputs.** A `pin` is always data, so a clock or reset that leaves a module goes out as its level. `synth flatten` and `synth map` cancel the conversions when they inline the module.
+- **What's flattened anyway.** Instances with interface ports, `ref` ports or ports made of several signals, and those marked `(* keep_hierarchy = 0 *)`. That attribute also gets around the two errors listed above.
+
 ## Source locations
 
-Each node takes the source range of its expression. The logic of an `if` or `case` takes the range of its condition. When a `mux` becomes an enable or a reset, the register keeps the range of the `mux` as a contributor. Code from a macro counts as coming from where the macro is used. `sv-elab` doesn't pass a location for `if` and `case`, so `importer/patches/sv-elab.patch` adds it. The patch also makes `unique` and `priority` untrusted by default.
+Each node takes the source range of its expression. The logic of an `if` or `case` takes the range of its condition. When a `mux` becomes an enable or a reset, the register keeps the range of the `mux` as a contributor. Code from a macro counts as coming from where the macro is used. `sv-elab` doesn't pass a location for `if` and `case`, so `importer/patches/sv-elab.patch` adds it. The patch also makes `unique` and `priority` untrusted by default, and passes on the names of kept instances.
 
 `sv-elab` doesn't accept contributions written with AI, so the patch stays here.
 
@@ -63,9 +73,13 @@ Each node takes the source range of its expression. The logic of an `if` or `cas
 
 The proof turns the pins of a black box into ports, so it covers the logic around the box. The simulation uses the box's model from the RTL.
 
-`importer/tests/check_designs.py` does the same for 20 Ibex modules and `mock-alu`. A proof that takes over 40 seconds is reported as `part`, meaning the design was only simulated.
+Files with several modules are also imported with their hierarchy. `synth flatten` puts them together again before the comparison.
+
+`importer/tests/check_designs.py` does the same for 20 Ibex modules and `mock-alu`. A proof that takes over 40 seconds is reported as `part`, meaning the design was only simulated. `--keep-hierarchy` does it with kept modules.
 
 `importer/tests/check_logikbench.py` imports the LogikBench circuits and simulates them with Verilator, without a proof. It compares every output and up to 1,000 registers, and says how many of their bits ever changed.
+
+On 2026-12-29, the 186 LogikBench circuits that import flat also imported with their hierarchy, except for three that ran out of time because of the slow case above. 51 of the others have several modules left. Inlined again, those have the same registers, memories and black boxes as the flat import. `gemm_layer` has 420 instances of 21 modules, and its file is 18 times smaller.
 
 ## Decisions behind this
 

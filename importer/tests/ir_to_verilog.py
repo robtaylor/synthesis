@@ -76,7 +76,7 @@ def convert(text: str, rename: str = "") -> str:
 
 
 def ref(value: str) -> str:
-    return "n" + value[1:]
+    return "n$" + value[1:]  # RTL seldom has such names
 
 
 def result_type(op: str, args: list[str], values: dict[str, Value]) -> Value | None:

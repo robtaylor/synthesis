@@ -83,12 +83,91 @@ priv fn Op.inside(move op: Op, prefix: str) -> Op {
     }
 }
 
+/// What a node stands for in the end.
+priv fn driver(instead: Vec<Option<u64>>, i: u64) -> u64 {
+    let at = i
+    while instead[at] is .Some(next) { at = next }
+    at
+}
+
+/// The nodes below `limit` on the circle of wires that goes through `start`.
+priv fn around(instead: Vec<Option<u64>>, start: u64, limit: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at = start
+    while true {
+        if at < limit { out.push(at) }
+        at = instead[at] ?? start
+        if at == start { return out }
+    }
+    out
+}
+
+/// Makes a slice of joined bits read the part that it needs. Ports that join unrelated signals would otherwise look
+/// like loops when one of the signals goes out of a module and another comes back in.
+priv fn see_through(mut nodes: Vec<Node>, mut instead: Vec<Option<u64>>, mut goes: Vec<bool>) {
+    let work: Vec<u64> = [i for i in 0..nodes.len() if !goes[i] && nodes[i].op is .Slice(_)]
+    while true {
+        let i = work.pop() ?? break
+        // In a real loop this could go round for ever. It's found later, whatever this leaves.
+        for _ in 0..nodes.len() {
+            let .Slice(low) = nodes[i].op else { break }
+            let a = driver(instead, nodes[i].args[0])
+            if nodes[a].op is .Slice(inner) {
+                nodes[i].op = .Slice { low: low + inner }
+                nodes[i].args = nodes[a].args.clone()
+                continue
+            }
+            if !(nodes[a].op is .Plain(op) && op is .Concat) { break }
+            let width = nodes[i].ty.width()
+            // The parts that it covers, lowest first: each with its own first bit and how many bits are needed.
+            let parts: Vec<(u64, u64, u64)> = []
+            let start: u64 = 0
+            for k in 0..nodes[a].args.len() {
+                let part = driver(instead, nodes[a].args[nodes[a].args.len() - 1 - k])
+                let end = start + nodes[part].ty.width()
+                let from = std.num.max(start, low)
+                let to = std.num.min(end, low + width)
+                if from < to { parts.push((part, from - start, to - from)) }
+                start = end
+            }
+            if parts.len() > 1 {
+                let args: Vec<u64> = []
+                for (part, first, count) in parts {
+                    if count == nodes[part].ty.width() {
+                        args.push(part)
+                        continue
+                    }
+                    args.push(nodes.len())
+                    work.push(nodes.len())
+                    nodes.push(Node { op: .Slice { low: first }, ty: .Data { signed: false, width: count }, args: [part], from: nodes[i].from.clone() })
+                    instead.push(.None)
+                    goes.push(false)
+                }
+                args.reverse()
+                nodes[i].op = .Plain { op: .Concat }
+                nodes[i].args = args
+                break
+            }
+            let (part, first, _) = parts[0]
+            if part == i { break }
+            if nodes[part].ty == nodes[i].ty {
+                goes[i] = true
+                instead[i] = .Some(part)
+                break
+            }
+            nodes[i].op = .Slice { low: first }
+            nodes[i].args = [part]
+        }
+    }
+}
+
 /// Copies the insides of every instance of a module in `flat` into this one, and the module's facts with them.
 /// The names of what holds state get the instance's name in front. Every module in `flat` has to be flat itself,
-/// and the connections have to be right.
+/// the connections have to be right, and all types known.
 ///
 /// Fails if some instances are only wired to each other in a circle, because then nothing drives the wire.
 pub fn Module.inline(m: Module, flat: Map<str, Module>) -> Module fails { Loop } {
+    if !m.nodes.any({ x => x.op is .Inst(inst) && flat.contains(inst.of) }) { return m.clone() }
     let nodes: Vec<Node> = []
     let facts: Vec<Fact> = m.facts.clone()
     // What stands for a node that goes away: an input of the module inside, or an output of its instance.
@@ -134,18 +213,40 @@ pub fn Module.inline(m: Module, flat: Map<str, Module>) -> Module fails { Loop }
     }
     // Follow the wires to what drives them.
     for i in 0..nodes.len() {
-        let path: Vec<u64> = []
         let at = i
+        let steps: u64 = 0
         while instead[at] is .Some(next) {
-            path.push(at)
-            if path.len() > nodes.len() {
-                let around: Vec<u64> = []
-                for k in path { if k < m.nodes.len() && !around.contains(k) { around.push(k) } }
-                fail Loop { nodes: around }
-            }
             at = next
+            steps += 1
+            if steps > nodes.len() { fail Loop { nodes: around(instead, at, m.nodes.len()) } }
         }
-        for p in path { instead[p] = .Some(at) }
+        // Point the whole path at the end, so that no part of it is walked again.
+        let on = i
+        while instead[on] is .Some(next) {
+            instead[on] = .Some(at)
+            on = next
+        }
+    }
+    // A pin is always data, so a clock that leaves a module becomes a level and then a clock again. The two cancel.
+    let levels: Vec<u64> = []
+    for i in 0..nodes.len() {
+        if goes[i] || !(nodes[i].op is .Plain(op) && op is .AsClock | .AsReset) { continue }
+        let level = driver(instead, nodes[i].args[0])
+        if !(nodes[level].op is .Plain(inner) && inner is .ClockLevel | .ResetLevel) { continue }
+        let source = driver(instead, nodes[level].args[0])
+        if source == i || nodes[source].ty != nodes[i].ty { continue }
+        goes[i] = true
+        instead[i] = .Some(source)
+        levels.push(level)
+    }
+    see_through(mut nodes, mut instead, mut goes)
+    for i in 0..nodes.len() { if instead[i] is .Some(_) { instead[i] = .Some(driver(instead, i)) } }
+    if !levels.is_empty() {
+        let used = Vec.filled(nodes.len(), false)
+        for i in 0..nodes.len() { if !goes[i] { for a in nodes[i].args { used[instead[a] ?? a] = true } } }
+        for f in facts { for a in f.args { used[instead[a] ?? a] = true } }
+        for o in m.outputs { used[instead[o.value] ?? o.value] = true }
+        for l in levels { if !used[l] { goes[l] = true } }
     }
     let position = Vec.filled<u64>(nodes.len(), 0)
     let kept: Vec<Node> = []

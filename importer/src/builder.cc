@@ -24,8 +24,11 @@ namespace slang_frontend {
 
 bool trust_unique = false;
 
-std::unique_ptr<BackendGraphBuilder> BackendGraphBuilder::start_new_graph(std::string_view) {
-    unsupported("module instances");
+std::unique_ptr<BackendGraphBuilder> BackendGraphBuilder::start_new_graph(std::string_view graph_name) {
+    auto out = std::make_unique<BackendGraphBuilder>();
+    out->name = graph_name;
+    out->max_array_bits = max_array_bits;
+    return out;
 }
 
 std::string BackendGraphBuilder::new_id(const std::string &base) {
@@ -196,8 +199,9 @@ void BackendGraphBuilder::add_dffsre(std::string_view, const ir::Net, const ir::
     unsupported("registers with both an asynchronous set and reset");
 }
 
-void BackendGraphBuilder::add_instance(std::string_view, std::vector<PortConnection>) {
-    unsupported("module instances");
+void BackendGraphBuilder::add_instance(std::string_view cell_type, std::string_view name,
+                                       std::vector<PortConnection> ports) {
+    instantiate_blackbox(cell_type, name, ports, {});
 }
 
 void BackendGraphBuilder::instantiate_blackbox(std::string_view cell_type, std::string_view name,

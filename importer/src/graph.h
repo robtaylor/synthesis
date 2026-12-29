@@ -61,6 +61,14 @@ struct ClockEdge {
     bool operator==(const ClockEdge &) const = default;
 };
 
+// A port of a module that has been lowered.
+struct Port {
+    enum Kind { Data, Clock, ResetLow, ResetHigh } kind;
+    std::string name;
+    bool is_signed;
+    uint32_t width;
+};
+
 struct Node {
     enum Kind { Constants, Input, Const, Any, Sum, Wrap, Slice, Concat, Plain, Shift, Select, Reg, Mem, Inst, Pin } kind;
     Type type;
@@ -86,6 +94,7 @@ struct Node {
     // Inst: the name of its cell, and of each port in `args` and then in `clocks`.
     std::string cell = {};
     std::vector<std::string> ports = {};
+    std::vector<Port::Kind> kinds = {}; // what each of `args` has to be, or empty for a black box
 
     SourceId source = 0;
     std::set<SourceId> others = {};

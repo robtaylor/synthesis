@@ -3,6 +3,7 @@
 #include <fstream>
 #include <iostream>
 #include <optional>
+#include <set>
 
 #include <pthread.h>
 
@@ -12,6 +13,7 @@
 #include "slang/ast/Compilation.h"
 #include "slang/ast/symbols/CompilationUnitSymbols.h"
 #include "slang/ast/symbols/InstanceSymbols.h"
+#include "slang/ast/symbols/ParameterSymbols.h"
 #include "slang/diagnostics/DiagnosticEngine.h"
 #include "slang/driver/Driver.h"
 
@@ -39,6 +41,24 @@ void report_issued(slang::driver::Driver &driver, NetlistContext &netlist) {
     for (size_t i = 0; i < issued.size(); i++)
         if (i == 0 || !(issued[i] == issued[i - 1]))
             driver.diagEngine.issue(issued[i]);
+}
+
+// The definition's name, with the value of each parameter that was set if that isn't too long. Modules that differ
+// but get the same name are numbered.
+std::string module_name(const slang::ast::InstanceBodySymbol &body) {
+    std::string out(body.name);
+    for (auto *p : body.getParameters()) {
+        if (p->symbol.kind != slang::ast::SymbolKind::Parameter)
+            continue;
+        auto &parameter = p->symbol.as<slang::ast::ParameterSymbol>();
+        auto &value = parameter.getValue();
+        if (parameter.isLocalParam() || !parameter.isOverridden() || !value.isInteger() || value.integer().hasUnknown())
+            continue;
+        std::string digits = value.integer().toString(slang::LiteralBase::Decimal, false);
+        std::replace(digits.begin(), digits.end(), '-', 'm');
+        out += "_" + std::string(parameter.name) + digits;
+    }
+    return out.size() > 60 ? std::string(body.name) : out;
 }
 
 int run(int argc, char **argv) {
@@ -77,6 +97,7 @@ int run(int argc, char **argv) {
         return 2;
     }
     fixup_options(settings, driver);
+    settings.disable_instance_caching = true; // the names of modules rely on this
     if (!driver.processOptions())
         return 2;
     catch_forbidden_options(driver);
@@ -101,26 +122,46 @@ int run(int argc, char **argv) {
         return 1;
     }
     auto &engine = driver.diagEngine;
-    NetlistContext netlist(std::make_unique<BackendGraphBuilder>(), settings, *compilation, *tops[0]);
+    HierarchyQueue queue;
+    NetlistContext top(std::make_unique<BackendGraphBuilder>(), settings, *compilation, *tops[0]);
+    top.backend->max_array_bits = array_bits.value_or(top.backend->max_array_bits);
     std::string text;
-    try {
-        HierarchyQueue queue;
-        auto &definition = tops[0]->body.getDefinition();
-        netlist.backend->name = tops[0]->name;
-        netlist.backend->max_array_bits = array_bits.value_or(netlist.backend->max_array_bits);
+    auto report_all = [&] {
+        report_issued(driver, top);
+        for (auto *netlist : queue.queue)
+            report_issued(driver, *netlist);
+    };
+    auto populate = [&](NetlistContext &netlist) {
         // For anything that sv-elab builds without saying what it's for.
+        auto &definition = netlist.realm.getDefinition();
         netlist.backend->source = {definition.location, definition.location + definition.name.size()};
         populate_netlist(queue, netlist);
-        report_issued(driver, netlist);
-        if (!engine.getNumErrors())
-            text = importer::lower(*netlist.backend, driver.sourceManager, [&](auto range, auto &message) {
-                issue(engine, Undriven, range, message);
+    };
+    try {
+        populate(top);
+        // Each module adds the instances that it keeps to the end of the queue.
+        for (size_t i = 0; i < queue.queue.size(); i++)
+            populate(*queue.queue[i]);
+        report_all();
+        if (!engine.getNumErrors()) {
+            std::set<std::pair<slang::SourceLocation, std::string>> warned; // each bit and each instance warns
+            importer::Design design(driver.sourceManager, [&](auto range, auto &message) {
+                if (warned.emplace(range.start(), message).second)
+                    issue(engine, Undriven, range, message);
             });
+            for (size_t i = queue.queue.size(); i-- > 0;) {
+                auto &netlist = *queue.queue[i];
+                design.add(*netlist.backend, module_type_id(netlist.realm), module_name(netlist.realm), false);
+                netlist.backend.reset(); // it can be large, and nothing reads it again
+            }
+            design.add(*top.backend, "", std::string(tops[0]->name), true);
+            text = design.text();
+        }
     } catch (const Unsupported &e) {
-        report_issued(driver, netlist);
+        report_all();
         issue(engine, NotSupported, e.range, e.what());
     } catch (const InternalError &e) {
-        report_issued(driver, netlist);
+        report_all();
         issue(engine, NotSupported, e.range, e.what());
     }
     if (!driver.reportDiagnostics(true))
