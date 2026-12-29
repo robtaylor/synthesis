@@ -44,10 +44,13 @@ public:
             const Recorded &op = ops[i];
             at(op.source);
             if (op.kind == Recorded::Signal && op.is_input) {
+                for (uint32_t b = 0; b < op.width; b++)
+                    if (op.has_conflict || op.driver[b] != ir::Net(i, b))
+                        throw Unsupported(op.source, "input '" + op.name + "' has more than one driver");
                 Node n{Node::Input, {op.is_signed, op.width}};
                 n.text = op.name;
                 finish(i, whole(add(std::move(n))));
-            } else if (op.kind == Recorded::Register) {
+            } else if (op.kind == Recorded::Register && !is_loop_variable(op)) {
                 // The declaration is the primary source, and the process contributes.
                 const Recorded &signal = ops[op.target[0].op];
                 SourceId process = here;
@@ -57,11 +60,19 @@ public:
                 n.text = op.name;
                 n.others.insert(process);
                 finish(i, whole(add(std::move(n))));
+            } else if (op.kind == Recorded::Memory) {
+                Node n{Node::Mem, {false, op.width}};
+                n.text = op.name;
+                n.words = op.words;
+                n.low = op.first_address;
+                finish(i, {{add(std::move(n)), 0}});
             }
         }
         for (uint32_t i = 0; i < ops.size(); i++)
-            if (ops[i].kind == Recorded::Register)
+            if (ops[i].kind == Recorded::Register && !is_loop_variable(ops[i]))
                 lower_register(i);
+            else if (ops[i].kind == Recorded::Memory)
+                lower_memory(i);
         std::vector<uint32_t> roots;
         std::vector<SourceId> port_sources;
         for (auto &o : recording.outputs) {
@@ -619,6 +630,8 @@ private:
         }
         if (op.is_input)
             return results[net.op][net.bit];
+        if (op.has_conflict)
+            throw Unsupported(op.source, "'" + op.name + "' has more than one driver");
         if (signal_state[net.op].empty()) {
             signal_state[net.op].resize(op.width);
             results[net.op].resize(op.width);
@@ -665,6 +678,13 @@ private:
         case Recorded::Unary: out = unary(op, in[0]); break;
         case Recorded::Binary: out = binary(op, in[0], in[1]); break;
         case Recorded::Shift: out = shift_right(in[0], in[1], op.b_signed, op.width); break;
+        case Recorded::Read: {
+            Node n{Node::Plain, {false, op.width}};
+            n.text = "read";
+            n.args = {results[op.memory][0].node, address(in[0])};
+            out = whole(add_shared(std::move(n)));
+            break;
+        }
         case Recorded::Demux:
             for (uint32_t k = 0; k < (1u << in[1].size()); k++) {
                 Bits index;
@@ -1028,6 +1048,10 @@ private:
         }
     }
 
+    // Verilog often shares one `integer i` between the loops of several processes, and each of them
+    // drives it. Nothing outside those processes reads it, or `lower` reports the conflict.
+    bool is_loop_variable(const Recorded &reg) const { return ops[reg.target[0].op].has_conflict; }
+
     void lower_register(uint32_t i) {
         const Recorded &op = ops[i];
         uint32_t q = results[i][0].node;
@@ -1040,8 +1064,7 @@ private:
         Node reg = nodes[q];
         if (clock.is_const())
             throw Unsupported(op.source, "'" + op.name + "' has a constant clock");
-        reg.clock = clock;
-        reg.posedge = op.posedge;
+        reg.clocks = {{clock, op.posedge}};
         if (op.in.size() == 2) {
             Bits value = lower(op.in[1]);
             for (Bit &b : value) {
@@ -1087,6 +1110,86 @@ private:
         nodes[q] = std::move(reg);
     }
 
+    // --- Memories
+
+    uint32_t address(const Bits &v) { return node_of(number(v, false)); }
+
+    // A write with every bit lowered. Data is X where the enable is 0.
+    struct Write {
+        SourceId source;
+        ClockEdge edge;
+        Bits enable, address, data;
+    };
+
+    // One enable for each part of the word, with as few equal parts as possible.
+    static Bits shared_enables(const Bits &enable) {
+        for (size_t parts = 1;; parts++) {
+            if (enable.size() % parts)
+                continue;
+            size_t size = enable.size() / parts;
+            bool same = true;
+            for (size_t i = 0; i < enable.size() && same; i++)
+                same = enable[i] == enable[i / size * size];
+            if (!same)
+                continue;
+            Bits out;
+            for (size_t k = 0; k < parts; k++)
+                out.push_back(enable[k * size]);
+            return out;
+        }
+    }
+
+    void lower_memory(uint32_t i) {
+        const Recorded &op = ops[i];
+        uint32_t node = results[i][0].node;
+        std::vector<Write> writes;
+        for (const Recorded::Write &w : op.writes) {
+            at(w.source);
+            ClockEdge edge{lower(w.clock), w.posedge};
+            if (edge.clock.is_const())
+                throw Unsupported(w.source, "'" + op.name + "' has a constant clock");
+            Bits enable = lower(w.enable), target = lower(w.address);
+            nodes[node].others.insert(here);
+            std::vector<uint32_t> written;
+            for (uint32_t b = 0; b < op.width; b++)
+                if (!enable[b].is(0))
+                    written.push_back(b);
+            // Writes to one address that change different bits are joined, such as those of a loop over bytes.
+            bool joins = !writes.empty() && writes.back().edge == edge && writes.back().address == target &&
+                         std::all_of(written.begin(), written.end(),
+                                     [&](uint32_t b) { return writes.back().enable[b].is(0); });
+            if (!joins)
+                writes.push_back({here, edge, Bits(op.width, ZERO), target, Bits(op.width, X)});
+            for (uint32_t b : written) {
+                writes.back().enable[b] = enable[b];
+                writes.back().data[b] = lower(w.data[b]);
+            }
+        }
+        // Building an operand can move the nodes, so the memory is filled in at the end.
+        std::vector<uint32_t> args;
+        std::vector<ClockEdge> clocks;
+        for (const Write &w : writes) {
+            here = w.source;
+            Bits enable = shared_enables(w.enable);
+            if (enable.size() == 1 && enable[0].is(0))
+                continue;
+            clocks.push_back(w.edge);
+            args.push_back(address(w.address));
+            args.push_back(bits_node(w.data));
+            args.push_back(bits_node(enable));
+        }
+        nodes[node].args = std::move(args);
+        nodes[node].clocks = std::move(clocks);
+        if (std::all_of(op.init.begin(), op.init.end(), [](ir::Net n) { return n == ir::Net(); }))
+            return;
+        for (size_t w = 0; w < op.words; w++) {
+            Bits word;
+            for (size_t b = 0; b < op.width; b++)
+                word.push_back({0, op.init[w * op.width + b].bit}); // `constant` reads X as 0
+            nodes[node].contents.push_back(constant(word, false));
+        }
+    }
+
     // --- Clocks and resets
 
     // Ports used as clocks, and as resets with their active level.
@@ -1099,8 +1202,9 @@ private:
     // reset, or the other way round. A port that's used as both is a clock.
     void convert_controls() {
         for (const Node &n : nodes)
-            if (n.kind == Node::Reg && is_port_bit(n.clock))
-                clock_ports.insert(n.clock.node);
+            for (const ClockEdge &e : n.clocks)
+                if (is_port_bit(e.clock))
+                    clock_ports.insert(e.clock.node);
         for (const Node &n : nodes)
             if (n.kind == Node::Reg && n.has_reset && is_port_bit(n.reset) && !clock_ports.count(n.reset.node))
                 reset_ports.try_emplace(n.reset.node, n.reset_high);
@@ -1111,13 +1215,14 @@ private:
             return {add_shared(std::move(n)), 0};
         };
         for (uint32_t i = 1, end = uint32_t(nodes.size()); i < end; i++) {
+            here = nodes[i].source;
+            for (size_t k = 0; k < nodes[i].clocks.size(); k++)
+                if (!clock_ports.count(nodes[i].clocks[k].clock.node)) {
+                    Bit clock = convert(nodes[i].clocks[k].clock, "as_clock");
+                    nodes[i].clocks[k].clock = clock;
+                }
             if (nodes[i].kind != Node::Reg)
                 continue;
-            here = nodes[i].source;
-            if (!clock_ports.count(nodes[i].clock.node)) {
-                Bit clock = convert(nodes[i].clock, "as_clock");
-                nodes[i].clock = clock;
-            }
             auto port = reset_ports.find(nodes[i].reset.node);
             if (nodes[i].has_reset && (port == reset_ports.end() || port->second != nodes[i].reset_high)) {
                 Bit reset = convert(nodes[i].reset, nodes[i].reset_high ? "as_reset high" : "as_reset low");
@@ -1149,11 +1254,10 @@ private:
 
     std::vector<uint32_t> operands(const Node &n) const {
         std::vector<uint32_t> out = n.args;
-        if (n.kind == Node::Reg) {
-            out.push_back(n.clock.node);
-            if (n.has_reset)
-                out.push_back(n.reset.node);
-        }
+        for (const ClockEdge &e : n.clocks)
+            out.push_back(e.clock.node);
+        if (n.has_reset)
+            out.push_back(n.reset.node);
         return out;
     }
 
@@ -1161,7 +1265,7 @@ private:
         std::vector<bool> live(nodes.size());
         std::vector<uint32_t> work = roots;
         for (uint32_t i = 1; i < nodes.size(); i++)
-            if (nodes[i].kind == Node::Reg || nodes[i].kind == Node::Input)
+            if (nodes[i].kind == Node::Reg || nodes[i].kind == Node::Mem || nodes[i].kind == Node::Input)
                 work.push_back(i);
         while (!work.empty()) {
             uint32_t i = work.back();
@@ -1264,6 +1368,8 @@ private:
 
     static std::string text(const Operand &o) { return o.node ? name(o.node) : decimal(o.value); }
 
+    static std::string text(const ClockEdge &e) { return (e.posedge ? "posedge " : "negedge ") + name(e.clock.node); }
+
     static std::string list(const Node &n, size_t from, size_t to) {
         std::string out;
         for (size_t k = from; k < to; k++)
@@ -1305,13 +1411,29 @@ private:
             return "index " + name(n.args[0]) + " [" + list(n, 1, n.args.size() - 1) + "] else " + name(n.args.back());
         case Node::Reg: {
             std::string out = "reg " + quote(n.text) + " " + n.type.text() + " clock " +
-                              (n.posedge ? "posedge " : "negedge ") + name(n.clock.node) + " next " + name(n.args[0]);
+                              text(n.clocks[0]) + " next " + name(n.args[0]);
             if (n.args.size() == 2)
                 out += " enable " + name(n.args[1]);
             if (n.has_reset)
                 out += std::string(" reset ") + (n.async_reset ? "async " : "sync ") + name(n.reset.node) + " to " +
                        decimal(n.reset_value);
             return out + " init " + (n.init ? decimal(*n.init) : "any");
+        }
+        case Node::Mem: {
+            std::string out = "mem " + quote(n.text) + " " + n.type.text() + " words " + std::to_string(n.low) + " to " +
+                              std::to_string(n.low + n.words - 1);
+            for (size_t k = 0; k < n.clocks.size(); k++)
+                out += " write " + text(n.clocks[k]) +
+                       " at " + name(n.args[3 * k]) + " data " + name(n.args[3 * k + 1]) + " enable " +
+                       name(n.args[3 * k + 2]);
+            if (n.contents.empty())
+                return out + " init any";
+            std::string sep = " init [";
+            for (const Int &word : n.contents) {
+                out += sep + decimal(word);
+                sep = ", ";
+            }
+            return out + "]";
         }
         case Node::Constants: break;
         }

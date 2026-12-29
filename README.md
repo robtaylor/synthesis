@@ -2,7 +2,7 @@
 
 An experimental RTL synthesis tool for ASICs, meant for open-source flows that give RTL engineers feedback.
 
-**This is an early prototype.** It takes one SystemVerilog module without memories to a sized netlist of standard cells, using ABC for part of the work. Hierarchy is flattened, and timing ignores wires. Nothing has been through place and route yet.
+**This is an early prototype.** It takes one SystemVerilog module to a sized netlist of standard cells, using ABC for part of the work. Hierarchy is flattened, memories are built from flops, and timing ignores wires. Small modules have been [compared with Yosys after place and route](docs/plans/archive/first-prototype.md).
 
 The plan rests on three ideas:
 

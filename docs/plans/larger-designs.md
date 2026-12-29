@@ -14,15 +14,16 @@ Take the prototype from single modules to a design such as Gemmini or the small 
 
 ## Where things stand (2026-12-29)
 
-- WS1 is built, and still has to be confirmed after routing.
-- Of the 250 circuits in LogikBench, 147 import. Of the 103 that fail, 40 need memories: 26 have arrays that are too large to build from registers, and 14 instantiate RAM macros from a library.
+- WS1 is done, and routing confirmed it.
+- WS2 has memories in the IR, the importer and the mapper, which builds them from flops. RAM macros are next.
+- Of the 250 circuits in LogikBench, 186 import, up from 147. None of the others fails because of a memory. Most of them use gate primitives, which the importer rejects.
 - The importer flattens every design, and nothing is cached.
 
 ## Workstreams
 
 ### WS1 — Word-level clean-up
 
-**Status:** Built on 2026-12-29. Its results are from before placement, so routing still has to confirm them.
+**Status:** Done on 2026-12-29.
 
 In the first prototype, nested `case` and `if` logic reached ABC much larger than it should be. For `ibex_compressed_decoder` we started with 4578 AND gates and Yosys with 1896, and ABC didn't make up the difference. It was the one module that stayed larger after routing when it aimed for the speed of Yosys, by 14%.
 
@@ -38,24 +39,43 @@ Medians of five shuffled runs on ASAP7 before placement, as our result divided b
 | `rotl` | 0.79 | 1.34 | 0.76 |
 | `rotr` | 0.83 | 1.38 | 0.75 |
 
+Medians of five shuffled runs on ASAP7 after routing, at equal speed. No delay differs by more than the noise:
+
+| | Our area divided by that of Yosys |
+|---|---|
+| `ibex_alu` | 0.78 |
+| `rotr` | 0.79 |
+| `ibex_compressed_decoder` | 0.80 |
+| `rotl` | 0.80 |
+| `ibex_multdiv_slow` | 0.82 |
+| `ibex_fetch_fifo` | 0.89 |
+| `ibex_load_store_unit` | 0.91 |
+| `ibex_id_stage` | 1.03, within the noise |
+
 We also tried keeping an inner select apart if it's ready before the condition around it. Over eight Ibex modules it changed delay and area by about 1%, within the noise, so we left it out.
 
 **Exit criteria:**
 
-- Met before placement, not yet after routing: `ibex_compressed_decoder` and the LogikBench rotators are no larger than those of Yosys at equal speed, beyond the noise.
+- Met: `ibex_compressed_decoder` and the LogikBench rotators are no larger than those of Yosys at equal speed, beyond the noise.
 - No other module in the evaluation gets clearly worse, and all of them still pass the equivalence and origin checks.
 
 ### WS2 — Memories
 
-**Status:** Not started.
+**Status:** In progress. Memories work from RTL to netlist, built from flops.
 
-- Add memories to the IR, with ports, masks and the result of reading and writing one address at once.
-- Recognise them in the importer, and treat known RAM macros as black boxes with timing from Liberty.
-- Choose between macros, flops and latches from the technology model.
+- Done: add memories to the IR, with ports, masks and the result of reading and writing one address at once. See [Decision 0003](../architecture/decisions/0003-a-memory-owns-its-writes-and-reads-are-not-clocked.md).
+- Done: recognise them in the importer. The RAMs that LogikBench takes from `lambdalib` are ordinary RTL, so they go the same way.
+- Next: treat known RAM macros as black boxes with timing from Liberty.
+- Next: choose between macros, flops and latches from the technology model.
+- Later: arrays with several dimensions as one memory.
+
+We simulated the 39 circuits that newly import against their RTL with `importer/tests/check_logikbench.py`, and 37 match. The other two, `koios/lstm` and `koios/spmv`, access words past the end of an array. Verilator wraps those writes, and the standard ignores them. Both match once the RTL guards such accesses.
+
+Random inputs don't exercise every design. In `large/vortex`, `large/rocket`, `large/blackparrot` and `blocks/hft`, few output bits ever change, so those results are weak.
 
 **Exit criteria:**
 
-- All LogikBench circuits that fail only because of memories import, and pass simulation against their RTL.
+- Met, with the limits above: all LogikBench circuits that fail only because of memories import, and pass simulation against their RTL.
 - A design with a macro goes through routing.
 
 ### WS3 — Hierarchy

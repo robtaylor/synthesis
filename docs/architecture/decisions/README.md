@@ -40,6 +40,7 @@ Write all three in the same present tense and a reader can't tell *why we did it
 |---|---|---|
 | [0001](0001-separate-synthesizer-with-its-own-two-level-ir.md) | Separate synthesizer with its own two-level IR | Accepted (partial) (2026-12-29) |
 | [0002](0002-do-our-own-buffering-and-sizing-and-recover-origins-by-simulation.md) | Do our own buffering and sizing, and recover origins by simulation | Accepted (2026-12-28) |
+| [0003](0003-a-memory-owns-its-writes-and-reads-are-not-clocked.md) | A memory owns its writes and reads are not clocked | Accepted (2026-12-29) |
 
 (Replace the example row with real entries as you write them; `new decision` appends rows for you. `uv run docs/scripts/doctool.py lint` checks this table against the files.)
 

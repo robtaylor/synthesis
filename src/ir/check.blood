@@ -112,6 +112,7 @@ priv fn is_bit(t: Type) -> bool { t == Type.bit() }
 priv fn is_data(t: Type) -> bool { t.is_data() }
 priv fn is_unsigned(t: Type) -> bool { t is .Data { signed: false, .. } }
 priv fn is_clock(t: Type) -> bool { t is .Clock }
+priv fn is_memory(t: Type) -> bool { t is .Memory { .. } }
 priv fn is_reset(t: Type) -> bool { t is .Reset { .. } }
 
 /// Problems with the node being checked.
@@ -177,6 +178,27 @@ priv fn Problems.register(mut p: Problems, r: Register, ty: Type, types: Vec<Typ
     if r.init is .Some(value) { p.constant(ty, value, "initial value") }
 }
 
+priv fn Problems.memory(mut p: Problems, mem: Memory, ty: Type, types: Vec<Type>) {
+    let .Memory { width, words } = ty else { return }
+    for k in 0..mem.negedges.len() {
+        let at = 4 * k
+        p.operands(types, at, at + 1, "a clock", is_clock)
+        p.operands(types, at + 1, at + 2, "an unsigned address", is_unsigned)
+        p.operands(types, at + 3, at + 4, "an unsigned enable", is_unsigned)
+        let (data, enable) = (types[at + 2], types[at + 3])
+        if data != (Type.Data { signed: false, width }) && !(data is .Unknown) {
+            p.found.push("the data is ${data.text()}, but the words are u$width")
+        }
+        if enable.is_data() && width % enable.width() != 0 {
+            p.found.push("${enable.width()} enable bits can't cover $width bits of data equally")
+        }
+    }
+    if mem.init is .Some(values) {
+        p.unless(values.len() == words, "there are ${values.len()} initial values for $words words")
+        for v in values { p.constant(.Data { signed: false, width }, v, "initial value") }
+    }
+}
+
 priv fn sorted(xs: Vec<u64>) -> Vec<u64> {
     let out = xs.clone()
     out.sort()
@@ -217,6 +239,10 @@ priv fn Module.check_node(m: Module, i: u64, mut p: Problems) -> Type {
         }
         .Reg(reg) => {
             p.register(reg, node.ty, types)
+            node.ty
+        }
+        .Mem(mem) => {
+            p.memory(mem, node.ty, types)
             node.ty
         }
         .Plain(op) => m.check_plain(i, op, types, mut p)
@@ -276,6 +302,11 @@ priv fn Module.check_plain(m: Module, i: u64, op: Plain, types: Vec<Type>, mut p
             let values: Vec<Type> = [types[k] for k in 0..n if k % 2 == 1 || k == n - 1]
             p.shared(values, 0, 1)
         }
+        .Read => {
+            p.operands(types, 0, 1, "a memory", is_memory)
+            p.operands(types, 1, 2, "an unsigned address", is_unsigned)
+            if types[0] is .Memory { width, .. } { .Data { signed: false, width } } else { .Unknown }
+        }
         .Gate => {
             p.operands(types, 0, 1, "a clock", is_clock)
             p.operands(types, 1, 2, "a u1 enable", is_bit)
@@ -332,14 +363,15 @@ priv fn Module.check_fact(m: Module, f: Fact, mut p: Problems) {
     }
 }
 
-/// Port names are unique, and so are register names. Reports rely on both.
+/// Port names are unique, and so are the names of registers and memories. Reports rely on both.
 priv fn Module.check_names(m: Module, places: Vec<str>, mut out: Vec<Finding>) {
     let ports: Set<str> = Set.new()
-    let registers: Set<str> = Set.new()
+    let states: Set<str> = Set.new()
     for node in m.nodes {
         let fresh = match node.op {
             .Input(name) => ports.insert(name.clone())
-            .Reg(reg) => registers.insert(reg.name.clone())
+            .Reg(reg) => states.insert(reg.name.clone())
+            .Mem(mem) => states.insert(mem.name.clone())
             _ => true
         }
         if !fresh { out.push(error(places[node.from.primary], "this name is already used")) }
@@ -354,6 +386,7 @@ pub fn Module.name_of(m: Module, i: u64) -> str {
     match m.nodes[i].op {
         .Input(name) => name.clone()
         .Reg(reg) => reg.name.clone()
+        .Mem(mem) => mem.name.clone()
         .Const(_) => "const"
         .Sum(_) => "sum"
         .Slice(_) => "slice"
@@ -385,6 +418,7 @@ priv fn Node.is_well_formed(node: Node, facts: u64) -> bool {
             if reg.reset is .Some(_) { wanted += 1 }
             n == wanted && has_data
         }
+        .Mem(mem) => n == 4 * mem.negedges.len() && node.ty is .Memory { width, words } && width >= 1 && width <= MAX_WIDTH && words >= 1
         .Plain(op) => {
             let form = op.form()
             form.takes(n) && match form.declares {
@@ -447,8 +481,8 @@ priv fn check_module(mut m: Module, places: Vec<str>, mut out: Vec<Finding>) {
         }
     }
     for i in order.nodes {
-        // A register's operands may not have types yet, so registers are checked below.
-        if !m.nodes[i].op.is_reg() {
+        // The operands of a register or memory may not have types yet, so those are checked below.
+        if !m.nodes[i].op.holds_state() {
             let p = Problems { found: [] }
             let ty = m.check_node(i, mut p)
             m.nodes[i].ty = ty
@@ -456,7 +490,7 @@ priv fn check_module(mut m: Module, places: Vec<str>, mut out: Vec<Finding>) {
         }
     }
     for i in 0..m.nodes.len() {
-        if m.nodes[i].op.is_reg() {
+        if m.nodes[i].op.holds_state() {
             let p = Problems { found: [] }
             let _ = m.check_node(i, mut p)
             m.report(i, p, places, mut out)
@@ -466,6 +500,9 @@ priv fn check_module(mut m: Module, places: Vec<str>, mut out: Vec<Finding>) {
         let p = Problems { found: [] }
         m.check_fact(f, mut p)
         for message in p.found { out.push(error(places[f.from.primary], "fact: $message")) }
+    }
+    for o in m.outputs {
+        if is_memory(m.nodes[o.value].ty) { out.push(error(places[o.from.primary], "output ${o.name} is a memory, and only a read can use one")) }
     }
     if out.len() > before { return }
     for i in 0..m.nodes.len() {

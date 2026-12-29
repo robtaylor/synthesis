@@ -178,7 +178,7 @@ priv fn best_of(built: Vec<Built>, period: f64) -> u64 {
 
 /// Maps the first module of a checked design.
 pub fn map(d: synth.ir.Design, move model: synth.tech.Model, move options: Options) -> Result needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { MapError, FormatError, synth.ir.Loop, std.sys.IoError } {
-    let module = d.modules[0].clone()
+    let module = build_memories(d.modules[0])?
     let gates = Gates.new(model)?
     // Inputs come from a small buffer, and each output drives four of them.
     let driver = gates.families[gates.buffer].choices[0].clone()
@@ -213,9 +213,17 @@ pub fn map(d: synth.ir.Design, move model: synth.tech.Model, move options: Optio
         report.push("${if k == best { "chosen" } else { "candidate" }} ${s.logics[x.way.logic].style.name()} delay ${x.delay} area ${x.area} files ${x.way.work} recipe '${x.way.recipe}'\n")
     }
     let warnings = idle.report(d, s.module)
-    for i in 0..s.module.nodes.len() {
-        if s.module.nodes[i].op is .Reg(reg) && reg.init is .Some(_) {
-            warnings.push("${d.place_of(s.module, i)}: warning: ${reg.name} has a power-up value, and a flop can't keep one")
+    // The module as it was read, so that a memory gives one warning and not one for each word.
+    let original = d.modules[0]
+    for i in 0..original.nodes.len() {
+        let is_lost = match original.nodes[i].op {
+            .Reg(reg) => reg.init is .Some(_)
+            // Without writes it becomes constants, which are always right.
+            .Mem(mem) => mem.init is .Some(_) && mem.negedges.len() > 0
+            _ => false
+        }
+        if is_lost {
+            warnings.push("${d.place_of(original, i)}: warning: ${original.name_of(i)} has a power-up value, and a flop can't keep one")
         }
     }
     Result { warnings, verilog: b.netlist.verilog(d, s.module, s.model), report: std.text.join(report, "") }

@@ -55,23 +55,33 @@ struct Term {
 // Sources are numbered in the order they're first used.
 using SourceId = uint32_t;
 
+struct ClockEdge {
+    Bit clock;
+    bool posedge = true;
+    bool operator==(const ClockEdge &) const = default;
+};
+
 struct Node {
-    enum Kind { Constants, Input, Const, Any, Sum, Wrap, Slice, Concat, Plain, Shift, Select, Reg } kind;
+    enum Kind { Constants, Input, Const, Any, Sum, Wrap, Slice, Concat, Plain, Shift, Select, Reg, Mem } kind;
     Type type;
-    // Data operands. Clocks and resets are kept apart, in `clock` and `reset`.
+    // Data operands. Clocks and resets are kept apart, in `clocks` and `reset`.
     std::vector<uint32_t> args = {};
+    std::vector<ClockEdge> clocks = {}; // one for a Reg, and one for each write of a Mem
     std::string text = {}; // an operation or port name
     Int value = {};        // Const
     std::vector<Term> terms = {};
-    uint32_t low = 0; // Slice
+    uint32_t low = 0; // Slice, or the first address of a Mem
     // Select: what each value of the selector gives, and the selector.
     std::vector<Bits> choices = {};
     Bits selector = {};
     // Reg: args are {next, enable?}.
-    Bit clock = {}, reset = {};
-    bool posedge = true, has_reset = false, async_reset = false, reset_high = true;
+    Bit reset = {};
+    bool has_reset = false, async_reset = false, reset_high = true;
     Int reset_value = {};
     std::optional<Int> init = {};
+    // Mem: args are {address, data, enable} for each write, and `type` is that of a word.
+    uint32_t words = 0;
+    std::vector<Int> contents = {}; // empty if unknown
 
     SourceId source = 0;
     std::set<SourceId> others = {};

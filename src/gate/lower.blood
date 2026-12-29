@@ -620,6 +620,7 @@ priv fn Lowerer.lower_plain(mut l: Lowerer, i: u64, op: synth.ir.Plain) -> Vec<u
             let (is_exclusive, is_full) = l.exclusive([args[2 * k] for k in 0..args.len() / 2])
             l.select(arms, l.bits(args[args.len() - 1], width), is_exclusive, is_full)
         }
+        .Read => fail MapError { node: .Some(i), message: "internal error: a memory is left" }
         .Gate => {
             l.out.gates.push(Gated { node: i, clock: args[0], enable: l.export(l.values[args[1]][0]), is_negedge: false })
             []
@@ -754,6 +755,7 @@ pub fn lower(m: synth.ir.Module, model: synth.tech.Model, style: Style, idle: Id
         l.out.graph.current = i
         let value = match m.nodes[i].op {
             .Input(_) | .Reg(_) => continue
+            .Mem(_) => fail MapError { node: .Some(i), message: "internal error: a memory is left" }
             .Const { value } => constant_bits(value, l.width(i))
             .Sum(_) => l.lower_sum(i)
             .Slice { low } => [l.values[m.nodes[i].args[0]][low + k] for k in 0..l.width(i)]

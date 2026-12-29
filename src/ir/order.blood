@@ -1,14 +1,14 @@
-/// Evaluation order for the logic between registers.
+/// Evaluation order for the logic between registers and memories.
 namespace synth.ir
 
 pub struct Order {
-    /// Node indices with operands first. Registers don't wait for their operands.
+    /// Node indices with operands first. Registers and memories don't wait for their operands.
     pub nodes: Vec<u64>
-    /// Levels of logic from an input, constant or register, by node index.
+    /// Levels of logic from an input, constant, register or memory, by node index.
     pub depth: Vec<u64>
 }
 
-/// Nodes that depend on each other without a register in between.
+/// Nodes that depend on each other without a register or memory in between.
 pub struct Loop { pub nodes: Vec<u64> }
 
 pub fn Module.order(m: Module) -> Order fails { Loop } {
@@ -17,7 +17,7 @@ pub fn Module.order(m: Module) -> Order fails { Loop } {
     // Users of each node, as one array of lists: a million small vectors would be slow.
     let start = Vec.filled<u64>(n + 1, 0)
     for i in 0..n {
-        if !m.nodes[i].op.is_reg() {
+        if !m.nodes[i].op.holds_state() {
             pending[i] = m.nodes[i].args.len()
             for a in m.nodes[i].args { start[a + 1] += 1 }
         }
@@ -26,7 +26,7 @@ pub fn Module.order(m: Module) -> Order fails { Loop } {
     let fill = start.clone()
     let users = Vec.filled<u64>(start[n], 0)
     for i in 0..n {
-        if !m.nodes[i].op.is_reg() {
+        if !m.nodes[i].op.holds_state() {
             for a in m.nodes[i].args {
                 users[fill[a]] = i
                 fill[a] += 1

@@ -21,7 +21,7 @@ struct Unsupported : std::runtime_error {
 };
 
 struct Recorded {
-    enum Kind { Constants, Signal, Register, Unary, Binary, Demux, Select, BitSelect, Shift } kind;
+    enum Kind { Constants, Signal, Register, Unary, Binary, Demux, Select, BitSelect, Shift, Memory, Read } kind;
     uint32_t width;
     slang::SourceRange source;
     std::vector<ir::Value> in = {};
@@ -34,6 +34,7 @@ struct Recorded {
     bool is_signed = false;
     bool is_array = false;
     bool is_input = false;
+    bool has_conflict = false; // more than one driver, which is only an error if something reads it
     ir::Value driver = {}; // one per bit; the op's own bit while undriven
     ir::Value init = {};   // constants, or empty
 
@@ -41,6 +42,25 @@ struct Recorded {
     ir::Net clock = {}, enable = {}, trigger = {};
     bool posedge = true, enable_high = true, trigger_high = true;
     ir::Value target = {}; // the signal bits it drives
+
+    // Memories only, along with `name`. `width` is that of a word. `init` has every word, the one at `first_address` first.
+    struct Write {
+        slang::SourceRange source;
+        ir::Net clock;
+        bool posedge;
+        ir::Value enable, address, data; // one enable for each bit of data
+    };
+    uint32_t words = 0, first_address = 0;
+    std::vector<Write> writes = {}; // where two writes collide, the later one wins
+
+    // Reads only. `in` is {address}.
+    uint32_t memory = 0;
+};
+
+// How sv-elab refers to a memory that was recorded.
+struct RecordedMemory : ir::Memory {
+    uint32_t op;
+    explicit RecordedMemory(uint32_t op) : op(op) {}
 };
 
 struct RecordedOutput {
@@ -60,8 +80,14 @@ public:
     bool symbol_is_signed = false;
     bool symbol_is_array = false;
 
-    // Arrays of registers with more bits than this need a memory.
+    // Arrays with more bits than this become memories.
     uint32_t max_array_bits = 4096;
+
+    // Whether an array that can be a memory should be one. The patched sv-elab asks this. `is_shared`
+    // says that two processes can write one word, which no register allows.
+    bool wants_memory(uint64_t bits, int64_t first_address, bool has_hint, bool is_shared) const {
+        return first_address >= 0 && (bits > max_array_bits || has_hint || is_shared);
+    }
 
     std::unique_ptr<BackendGraphBuilder> start_new_graph(std::string_view graph_name);
     void finalize() {}
@@ -93,6 +119,13 @@ public:
                     const ir::Value &d, const ir::Value &q, const ir::Value &loaded, bool posedge,
                     bool enable_high, bool trigger_high) override;
 
+    ir::Memory *add_memory(std::string_view name, uint64_t width, slang::ConstantRange range) override;
+    void add_read_port(ir::Memory *memory, ir::Value address, ir::Value data) override;
+    ir::WritePort *add_write_port(ir::Memory *memory, std::span<ir::WritePort *> preceding, bool clocked,
+                                  bool posedge, ir::Net clock, const ir::Value &enable, const ir::Value &address,
+                                  const ir::Value &data) override;
+    void add_memory_init(ir::Memory *memory, uint64_t bit_offset, bool ascending, TritVector data) override;
+
     // Not in version 0.
     void add_dual_edge_aldff(const std::string &, ir::Net, ir::Net, const ir::Value &, const ir::Value &,
                              const ir::Value &, bool) override;
@@ -101,14 +134,12 @@ public:
     void add_instance(std::string_view cell_type, std::vector<PortConnection>) override;
     void instantiate_blackbox(std::string_view cell_type, std::string_view, std::span<PortConnection>,
                               std::span<ParameterValue>) override;
-    ir::Memory *add_memory(std::string_view, uint64_t, slang::ConstantRange) override;
-    void add_read_port(ir::Memory *, ir::Value, ir::Value) override;
-    ir::WritePort *add_write_port(ir::Memory *, std::span<ir::WritePort *>, bool, bool, ir::Net,
-                                  const ir::Value &, const ir::Value &, const ir::Value &) override;
-    void add_memory_init(ir::Memory *, uint64_t, bool, TritVector) override;
 
 private:
     unsigned next_id = 0;
+    std::vector<std::unique_ptr<RecordedMemory>> memories;
+    Recorded &recorded(ir::Memory *memory) { return ops[static_cast<RecordedMemory *>(memory)->op]; }
+    ir::WritePort any_write; // sv-elab only passes these back to us
     ir::Value record(Recorded op);
     Recorded make(Recorded::Kind kind, uint64_t width, std::vector<ir::Value> in) const;
     void add_register(std::string_view name, Recorded reg, const ir::Value &q);
