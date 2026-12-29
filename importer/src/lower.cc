@@ -5,7 +5,6 @@
 #include <regex>
 #include <unordered_map>
 
-#include "graph.h"
 #include "slang/util/String.h"
 
 namespace importer {
@@ -32,13 +31,17 @@ std::string decimal(const Int &value) {
 
 class Lowering {
 public:
-    Lowering(const BackendGraphBuilder &recording, const slang::SourceManager &manager, const Warn &warn)
-        : ops(recording.ops), recording(recording), manager(manager), warn(warn), done(ops.size()), results(ops.size()),
-          signal_state(ops.size()) {
+    // `find` gives the module that an instance is of, or null if it's a black box.
+    using Find = std::function<const LoweredModule *(const std::string &)>;
+
+    Lowering(const BackendGraphBuilder &recording, SourceTable &sources, const Warn &warn, Find find, bool is_top)
+        : ops(recording.ops), recording(recording), sources(sources), warn(warn), find(std::move(find)), is_top(is_top),
+          done(ops.size()), results(ops.size()), signal_state(ops.size()) {
         nodes.push_back({Node::Constants, {}});
     }
 
-    std::string run() {
+    // The module, without a name.
+    LoweredModule run() {
         // Ports and registers come first, because everything else can refer to them.
         for (uint32_t i = 1; i < ops.size(); i++) {
             const Recorded &op = ops[i];
@@ -69,10 +72,13 @@ public:
             } else if (op.kind == Recorded::Instance) {
                 Node n{Node::Inst, {}};
                 n.text = op.name;
-                n.cell = op.cell;
+                const LoweredModule *module = find(op.cell);
+                n.cell = module ? module->name : op.cell;
                 finish(i, {{add(std::move(n)), 0}});
             } else if (op.kind == Recorded::Pin) {
                 Node n{Node::Pin, {false, op.width}};
+                if (const LoweredModule *module = find(ops[op.instance].cell))
+                    n.type.is_signed = port(module->outputs, op.name).is_signed;
                 n.text = op.name;
                 n.args = {results[op.instance][0].node}; // recorded just before its pins
                 finish(i, whole(add(std::move(n))));
@@ -96,31 +102,34 @@ public:
             n.choices = {};
             n.selector = {};
         }
-        convert_controls();
+        convert_controls(roots);
         fold_sums(roots);
         drop_empty_wraps(roots);
 
-        std::string body;
+        LoweredModule out;
         std::vector<bool> live = reachable(roots);
         for (uint32_t i = 1; i < nodes.size(); i++)
             if (live[i])
-                body += name(i) + " = " + text(i) + provenance(nodes[i].source, nodes[i].others);
-        for (size_t i = 0; i < roots.size(); i++)
-            body += "output " + quote(recording.outputs[i].name) + " " + name(roots[i]) + provenance(port_sources[i], {});
-        std::string head = "ir 0\n";
-        for (size_t i = 0; i < files.size(); i++)
-            head += "file " + std::to_string(i) + " " + quote(files[i]) + "\n";
-        for (size_t i = 0; i < source_text.size(); i++)
-            head += "src " + std::to_string(i) + " = " + source_text[i] + "\n";
-        return head + "module " + quote(recording.name) + " {\n" + body + "}\n";
+                out.body += name(i) + " = " + text(i) + provenance(nodes[i].source, nodes[i].others);
+        for (size_t i = 0; i < roots.size(); i++) {
+            const std::string &port = recording.outputs[i].name;
+            out.body += "output " + quote(port) + " " + name(roots[i]) + provenance(port_sources[i], {});
+            const Type &type = nodes[roots[i]].type;
+            out.outputs.push_back({Port::Data, port, type.is_signed, type.width});
+        }
+        for (uint32_t i = 1; i < nodes.size(); i++)
+            if (nodes[i].kind == Node::Input)
+                out.inputs.push_back({kind(i), nodes[i].text, nodes[i].type.is_signed, nodes[i].type.width});
+        return out;
     }
 
 private:
     const std::vector<Recorded> &ops;
     const BackendGraphBuilder &recording;
-    const slang::SourceManager &manager;
+    SourceTable &sources;
     const Warn &warn;
-    std::set<uint32_t> undriven; // signals already warned about
+    Find find;
+    bool is_top;
 
     std::vector<Node> nodes;
     enum State : uint8_t { Untouched, Active, Done };
@@ -134,39 +143,12 @@ private:
     SourceId here = 0;
     std::set<SourceId> also_here; // contributors, when a node replaces others
     slang::SourceRange here_range;
-    std::vector<std::string> files, source_text;
-    std::map<std::string, uint32_t> file_ids;
-    std::map<std::string, SourceId> source_ids;
-    std::map<std::pair<slang::SourceLocation, slang::SourceLocation>, SourceId> known_ranges;
 
     void at(slang::SourceRange range) {
         here_range = range;
         if (!range.start().valid())
             throw Unsupported(range, "internal error: an object has no source location");
-        auto [known, is_new_range] = known_ranges.try_emplace({range.start(), range.end()}, 0);
-        if (!is_new_range) {
-            here = known->second;
-            return;
-        }
-        // Code from a macro counts as coming from where the macro is used.
-        auto start = manager.getFullyExpandedLoc(range.start());
-        auto end = manager.getFullyExpandedLoc(range.end());
-        uint64_t from = start.offset(), to = end.offset();
-        if (end.buffer() != start.buffer() || to <= from)
-            to = from + 1;
-        slang::SourceLocation last(start.buffer(), to - 1);
-        std::string file(manager.getFileName(start));
-        auto [f, is_new] = file_ids.try_emplace(file, uint32_t(files.size()));
-        if (is_new)
-            files.push_back(file);
-        auto point = [&](slang::SourceLocation l) {
-            return std::to_string(manager.getLineNumber(l)) + "." + std::to_string(manager.getColumnNumber(l));
-        };
-        std::string text = std::to_string(f->second) + ":" + point(start) + "-" + point(last);
-        auto [s, fresh] = source_ids.try_emplace(text, SourceId(source_text.size()));
-        if (fresh)
-            source_text.push_back(text);
-        here = known->second = s->second;
+        here = sources.find(range);
     }
 
     // Records that `into` now does the work of `from`.
@@ -652,8 +634,7 @@ private:
             return results[net.op][net.bit];
         ir::Net driver = op.driver[net.bit];
         if (driver == net) {
-            if (undriven.insert(net.op).second)
-                warn(op.source, "nothing drives '" + op.name + "', or part of it, so its value is up to the synthesizer");
+            warn(op.source, "nothing drives '" + op.name + "', or part of it, so its value is up to the synthesizer");
             return X;
         }
         if (signal_state[net.op][net.bit] == Active) {
@@ -1208,24 +1189,43 @@ private:
         std::vector<uint32_t> args;
         std::vector<ClockEdge> clocks;
         std::vector<std::string> ports, clock_names;
-        for (size_t k = 0; k < op.in.size(); k++) {
-            Bits v = lower(op.in[k]);
-            // A clock that's tied off is how an unused port is switched off.
-            if (!op.is_clock[k] || (v.size() == 1 && v[0].is_const())) {
-                args.push_back(bits_node(v));
-                ports.push_back(op.ports[k]);
-                continue;
+        std::vector<Port::Kind> kinds;
+        if (const LoweredModule *module = find(op.cell)) {
+            for (const Port &p : module->inputs) {
+                auto given = std::find(op.ports.begin(), op.ports.end(), p.name);
+                Bits v = given == op.ports.end() ? Bits(p.width, X) : lower(op.in[size_t(given - op.ports.begin())]);
+                if (v.size() != p.width)
+                    throw Unsupported(op.source, "'" + op.name + "' needs " + std::to_string(p.width) + " bits for '" + p.name + "'");
+                if (p.kind == Port::Clock) {
+                    clocks.push_back({v[0]});
+                    clock_names.push_back(p.name);
+                } else {
+                    args.push_back(p.kind == Port::Data ? typed(v, p.is_signed) : bits_node(v));
+                    ports.push_back(p.name);
+                    kinds.push_back(p.kind);
+                }
             }
-            if (v.size() != 1)
-                throw Unsupported(op.source, "'" + op.name + "' needs one bit for its clock '" + op.ports[k] + "'");
-            clocks.push_back({v[0]});
-            clock_names.push_back(op.ports[k]);
+        } else {
+            for (size_t k = 0; k < op.in.size(); k++) {
+                Bits v = lower(op.in[k]);
+                // A clock that's tied off is how an unused port is switched off.
+                if (!op.is_clock[k] || (v.size() == 1 && v[0].is_const())) {
+                    args.push_back(bits_node(v));
+                    ports.push_back(op.ports[k]);
+                    continue;
+                }
+                if (v.size() != 1)
+                    throw Unsupported(op.source, "'" + op.name + "' needs one bit for its clock '" + op.ports[k] + "'");
+                clocks.push_back({v[0]});
+                clock_names.push_back(op.ports[k]);
+            }
         }
         ports.insert(ports.end(), clock_names.begin(), clock_names.end());
         Node &n = nodes[results[i][0].node];
         n.args = std::move(args);
         n.clocks = std::move(clocks);
         n.ports = std::move(ports);
+        n.kinds = std::move(kinds);
     }
 
     // --- Clocks and resets
@@ -1238,7 +1238,9 @@ private:
 
     // Gives clock and reset ports their types, and converts wherever data is used as a clock or
     // reset, or the other way round. A port that's used as both is a clock.
-    void convert_controls() {
+    //
+    // Only the top module has clocks and resets for outputs. Others give their level, because a `pin` is always data.
+    void convert_controls(std::vector<uint32_t> &roots) {
         for (const Node &n : nodes)
             for (const ClockEdge &e : n.clocks)
                 if (is_port_bit(e.clock))
@@ -1246,6 +1248,10 @@ private:
         for (const Node &n : nodes)
             if (n.kind == Node::Reg && n.has_reset && is_port_bit(n.reset) && !clock_ports.count(n.reset.node))
                 reset_ports.try_emplace(n.reset.node, n.reset_high);
+        for (const Node &n : nodes)
+            for (size_t k = 0; k < n.kinds.size(); k++)
+                if (n.kinds[k] != Port::Data && is_port_bit({n.args[k], 0}) && !clock_ports.count(n.args[k]))
+                    reset_ports.try_emplace(n.args[k], n.kinds[k] == Port::ResetHigh);
         auto convert = [&](Bit from, const std::string &op) -> Bit {
             Node n{Node::Plain, {}};
             n.text = op;
@@ -1259,28 +1265,35 @@ private:
                     Bit clock = convert(nodes[i].clocks[k].clock, "as_clock");
                     nodes[i].clocks[k].clock = clock;
                 }
-            if (nodes[i].kind != Node::Reg)
-                continue;
-            auto port = reset_ports.find(nodes[i].reset.node);
-            if (nodes[i].has_reset && (port == reset_ports.end() || port->second != nodes[i].reset_high)) {
-                Bit reset = convert(nodes[i].reset, nodes[i].reset_high ? "as_reset high" : "as_reset low");
+            auto as_reset = [&](Bit from, bool high) {
+                return kind(from.node) == (high ? Port::ResetHigh : Port::ResetLow) ? from : convert(from, high ? "as_reset high" : "as_reset low");
+            };
+            for (size_t k = 0; k < nodes[i].kinds.size(); k++)
+                if (nodes[i].kinds[k] != Port::Data) {
+                    Bit reset = as_reset({nodes[i].args[k], 0}, nodes[i].kinds[k] == Port::ResetHigh);
+                    nodes[i].args[k] = reset.node;
+                }
+            if (nodes[i].kind == Node::Reg && nodes[i].has_reset) {
+                Bit reset = as_reset(nodes[i].reset, nodes[i].reset_high);
                 nodes[i].reset = reset;
             }
         }
+        auto level = [&](uint32_t &node) {
+            Port::Kind from = kind(node);
+            if (from != Port::Data)
+                node = convert({node, 0}, from == Port::Clock ? "clock_level" : "reset_level").node;
+        };
         for (uint32_t i = 1, end = uint32_t(nodes.size()); i < end; i++) {
-            auto level = [&](uint32_t &node) {
-                bool is_clock = clock_ports.count(node);
-                if (is_clock || reset_ports.count(node))
-                    node = convert({node, 0}, is_clock ? "clock_level" : "reset_level").node;
-            };
-            // An instance takes any kind of signal as it is.
-            if (nodes[i].kind == Node::Inst)
+            // A black box takes any kind of signal as it is.
+            if (nodes[i].kind == Node::Inst && nodes[i].kinds.empty())
                 continue;
             here = nodes[i].source;
             // Adding a node can move the others, so work on copies.
             auto args = nodes[i].args;
             auto terms = nodes[i].terms;
-            std::for_each(args.begin(), args.end(), level);
+            for (size_t k = 0; k < args.size(); k++)
+                if (nodes[i].kinds.empty() || nodes[i].kinds[k] == Port::Data)
+                    level(args[k]);
             for (Term &t : terms) {
                 level(t.left.node);
                 if (t.right)
@@ -1289,6 +1302,22 @@ private:
             nodes[i].args = std::move(args);
             nodes[i].terms = std::move(terms);
         }
+        if (!is_top)
+            std::for_each(roots.begin(), roots.end(), level);
+    }
+
+    // What kind of port an input is.
+    Port::Kind kind(uint32_t node) const {
+        if (clock_ports.count(node))
+            return Port::Clock;
+        auto reset = reset_ports.find(node);
+        return reset == reset_ports.end() ? Port::Data : reset->second ? Port::ResetHigh : Port::ResetLow;
+    }
+
+    static const Port &port(const std::vector<Port> &ports, const std::string &name) {
+        auto found = std::find_if(ports.begin(), ports.end(), [&](const Port &p) { return p.name == name; });
+        assert_invariant(found != ports.end());
+        return *found;
     }
 
     // --- Finishing
@@ -1424,10 +1453,12 @@ private:
         switch (n.kind) {
         case Node::Input: {
             std::string type = n.type.text();
-            if (clock_ports.count(i))
-                type = "clock";
-            else if (auto it = reset_ports.find(i); it != reset_ports.end())
-                type = it->second ? "reset high" : "reset low";
+            switch (kind(i)) {
+            case Port::Data: break;
+            case Port::Clock: type = "clock"; break;
+            case Port::ResetLow: type = "reset low"; break;
+            case Port::ResetHigh: type = "reset high"; break;
+            }
             return "input " + quote(n.text) + " " + type;
         }
         case Node::Const: return "const " + n.type.text() + " " + decimal(n.value);
@@ -1493,8 +1524,58 @@ private:
 
 } // namespace
 
-std::string lower(const BackendGraphBuilder &recording, const slang::SourceManager &sources, const Warn &warn) {
-    return Lowering(recording, sources, warn).run();
+uint32_t SourceTable::find(slang::SourceRange range) {
+    auto [known, is_new_range] = known_ranges.try_emplace({range.start(), range.end()}, 0);
+    if (!is_new_range)
+        return known->second;
+    // Code from a macro counts as coming from where the macro is used.
+    auto start = manager.getFullyExpandedLoc(range.start());
+    auto end = manager.getFullyExpandedLoc(range.end());
+    uint64_t from = start.offset(), to = end.offset();
+    if (end.buffer() != start.buffer() || to <= from)
+        to = from + 1;
+    slang::SourceLocation last(start.buffer(), to - 1);
+    std::string file(manager.getFileName(start));
+    auto [f, is_new] = file_ids.try_emplace(file, uint32_t(files.size()));
+    if (is_new)
+        files.push_back(file);
+    auto point = [&](slang::SourceLocation l) {
+        return std::to_string(manager.getLineNumber(l)) + "." + std::to_string(manager.getColumnNumber(l));
+    };
+    std::string text = std::to_string(f->second) + ":" + point(start) + "-" + point(last);
+    auto [s, fresh] = source_ids.try_emplace(text, uint32_t(source_text.size()));
+    if (fresh)
+        source_text.push_back(text);
+    return known->second = s->second;
+}
+
+std::string SourceTable::text() const {
+    std::string out;
+    for (size_t i = 0; i < files.size(); i++)
+        out += "file " + std::to_string(i) + " " + quote(files[i]) + "\n";
+    for (size_t i = 0; i < source_text.size(); i++)
+        out += "src " + std::to_string(i) + " = " + source_text[i] + "\n";
+    return out;
+}
+
+void Design::add(const BackendGraphBuilder &recording, const std::string &key, const std::string &name, bool is_top) {
+    auto find = [&](const std::string &cell) -> const LoweredModule * {
+        auto known = by_key.find(cell);
+        return known == by_key.end() ? nullptr : known->second;
+    };
+    LoweredModule module = Lowering(recording, sources, warn, find, is_top).run();
+    module.name = name;
+    for (int k = 2; modules.count(module.name) && modules.at(module.name).body != module.body; k++)
+        module.name = name + "_" + std::to_string(k);
+    std::string chosen = module.name;
+    by_key[key] = &modules.try_emplace(chosen, std::move(module)).first->second;
+}
+
+std::string Design::text() const {
+    std::string out = "ir 0\n" + sources.text();
+    for (auto &[name, module] : modules)
+        out += "module " + quote(name) + " {\n" + module.body + "}\n";
+    return out;
 }
 
 } // namespace importer

@@ -1,3 +1,19 @@
+diff --git a/src/builder.cc b/src/builder.cc
+index 035787a..11989da 100644
+--- a/src/builder.cc
++++ b/src/builder.cc
+@@ -621,9 +621,9 @@ void GraphBuilder::add_output(std::string_view name, ir::Value signal)
+ }
+ 
+ void GraphBuilder::add_instance(
+-		std::string_view cell_type, std::vector<BackendGraphBuilderBase::PortConnection> ports)
++		std::string_view cell_type, std::string_view name, std::vector<BackendGraphBuilderBase::PortConnection> ports)
+ {
+-	backend->add_instance(cell_type, std::move(ports));
++	backend->add_instance(cell_type, name, std::move(ports));
+ }
+ 
+ void GraphBuilder::add_dual_edge_aldff(const std::string &base_name, ir::Net clk, ir::Net aload,
 diff --git a/src/initialization.cc b/src/initialization.cc
 index af616e2..9130dff 100644
 --- a/src/initialization.cc
@@ -97,7 +113,7 @@ index 9942321..b5c05a4 100644
  	virtual void handle_comb_like_process(
  			const ast::ProceduralBlockSymbol &, const ast::Statement &body)
 diff --git a/src/slang_frontend.cc b/src/slang_frontend.cc
-index 8a3cc51..30abd6c 100644
+index 8a3cc51..b2b3305 100644
 --- a/src/slang_frontend.cc
 +++ b/src/slang_frontend.cc
 @@ -504,6 +504,21 @@ ir::Value inside_comparison(EvalContext &eval, ir::Value left,
@@ -162,7 +178,18 @@ index 8a3cc51..30abd6c 100644
  						break;
  					}
  					case ast::ArgumentDirection::Ref: {
-@@ -2840,7 +2861,14 @@ public:
+@@ -2753,7 +2774,9 @@ public:
+ 				ports.push_back({port.name, dir, sig});
+ 			}
+ 
+-			netlist.add_instance(module_type_id(sym.body), std::move(ports));
++			AttributeGuard guard(netlist);
++			transfer_attrs(netlist, sym, guard);
++			netlist.add_instance(module_type_id(*ref_body), netlist.id(sym), std::move(ports));
+ 			(void)submodule;
+ 			(void)inserted;
+ #endif
+@@ -2840,7 +2863,14 @@ public:
  	void detect_memories(const ast::InstanceBodySymbol &body)
  	{
  		mem_detect.process(body);
@@ -178,7 +205,7 @@ index 8a3cc51..30abd6c 100644
  	}
  
  	void add_internal_wires(const ast::InstanceBodySymbol &body)
-@@ -2923,13 +2951,9 @@ public:
+@@ -2923,13 +2953,9 @@ public:
  	void handle(const ast::InstanceBodySymbol &body)
  	{
  		if (&body == &netlist.realm) {
@@ -193,8 +220,32 @@ index 8a3cc51..30abd6c 100644
  			// add all internal wires before we enter the body
  			add_internal_wires(body);
  			// Evaluate inline initializers on variables
+@@ -3815,10 +3841,23 @@ bool NetlistContext::should_dissolve(const ast::InstanceSymbol &sym, slang::Diag
+ 	case SynthesisSettings::BEST_EFFORT: {
+ 		for (auto *conn : sym.getPortConnections()) {
+ 			switch (conn->port.kind) {
++#ifdef SLANG_NO_YOSYS
++			// add_instance only takes plain ports
++			case ast::SymbolKind::Port:
++				if (conn->port.as<ast::PortSymbol>().direction == ast::ArgumentDirection::Ref)
++					return true;
++				break;
++			case ast::SymbolKind::MultiPort:
++				return true;
++#else
+ 			case ast::SymbolKind::Port:
+ 			case ast::SymbolKind::MultiPort:
+ 				break;
++#endif
+ 			case ast::SymbolKind::InterfacePort:
++#ifdef SLANG_NO_YOSYS
++				return true;
++#endif
+ 				if (!conn->getIfaceConn().second)
+ 					return true;
+ 				break;
 diff --git a/src/slang_frontend.h b/src/slang_frontend.h
-index c7d8845..7a6d6d0 100644
+index c7d8845..533e675 100644
 --- a/src/slang_frontend.h
 +++ b/src/slang_frontend.h
 @@ -473,6 +473,8 @@ struct EvalContext {
@@ -214,6 +265,27 @@ index c7d8845..7a6d6d0 100644
  	};
  
  	struct ParameterValue {
+@@ -777,9 +780,9 @@ struct BackendGraphBuilderBase {
+ 		bool is_string;
+ 	};
+ 
+-	virtual void add_instance(std::string_view cell_type,
++	virtual void add_instance(std::string_view cell_type, std::string_view name,
+ 	                          std::vector<PortConnection> ports) {
+-		(void)cell_type; (void)ports;
++		(void)cell_type; (void)name; (void)ports;
+ 	}
+ 
+ 	virtual void instantiate_blackbox(std::string_view cell_type, std::string_view name,
+@@ -839,7 +842,7 @@ struct GraphBuilder {
+ 
+ 	void add_input(std::string_view name, ir::Value signal);
+ 	void add_output(std::string_view name, ir::Value signal);
+-	void add_instance(std::string_view cell_type, std::vector<BackendGraphBuilderBase::PortConnection> ports);
++	void add_instance(std::string_view cell_type, std::string_view name, std::vector<BackendGraphBuilderBase::PortConnection> ports);
+ 	void add_dual_edge_aldff(const std::string &base_name, ir::Net clk,
+ 							 ir::Net aload, const ir::Value &d, const ir::Value &q,
+ 							 const ir::Value &ad, bool aload_polarity);
 diff --git a/src/statements.h b/src/statements.h
 index d85dac6..d0b5d76 100644
 --- a/src/statements.h

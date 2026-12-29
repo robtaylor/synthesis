@@ -2,10 +2,11 @@
 
 sv2v translates Ibex for the tools that can't read it, and it doesn't share code with the importer.
 
-    python3 importer/tests/check_designs.py build/synth-import build/synth IBEX MOCK_ALU [modules]
+    python3 importer/tests/check_designs.py build/synth-import build/synth IBEX MOCK_ALU [modules] [--keep-hierarchy]
 
 IBEX is a checkout of https://github.com/lowRISC/ibex, and MOCK_ALU is flow/designs/src/mock-alu in
-a checkout of https://github.com/The-OpenROAD-Project/OpenROAD-flow-scripts.
+a checkout of https://github.com/The-OpenROAD-Project/OpenROAD-flow-scripts. With --keep-hierarchy, the importer keeps modules
+apart, and `synth flatten` puts them together again before the check.
 """
 
 import re
@@ -15,7 +16,7 @@ from collections.abc import Callable
 from functools import partial
 from pathlib import Path
 
-from check import check, report, run
+from check import KEEP, check, report, run
 
 IBEX = """alu branch_predict compressed_decoder controller counter cs_registers csr decoder ex_block fetch_fifo
 id_stage if_stage load_store_unit multdiv_fast multdiv_slow pmp prefetch_buffer register_file_ff wb_stage core""".split()
@@ -61,8 +62,9 @@ def designs(ibex: str, mock_alu: str, only: list[str], examine: Callable[[list[s
 
 
 def main() -> int:
-    importer, synth, ibex, mock_alu, *only = sys.argv[1:]
-    return designs(ibex, mock_alu, only, lambda arguments, rtl: check([importer, *arguments], synth, rtl))
+    keep = [KEEP] if "--keep-hierarchy" in sys.argv else []
+    importer, synth, ibex, mock_alu, *only = [a for a in sys.argv[1:] if a != "--keep-hierarchy"]
+    return designs(ibex, mock_alu, only, lambda arguments, rtl: check([importer, *keep, *arguments], synth, rtl))
 
 
 if __name__ == "__main__":

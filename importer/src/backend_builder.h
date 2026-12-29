@@ -139,7 +139,7 @@ public:
                              const ir::Value &, bool) override;
     void add_dffsre(std::string_view, const ir::Net, const ir::Net, const ir::Net, const ir::Net,
                     const ir::Value &, const ir::Value &, bool, bool, bool, bool) override;
-    void add_instance(std::string_view cell_type, std::vector<PortConnection>) override;
+    void add_instance(std::string_view cell_type, std::string_view name, std::vector<PortConnection>) override;
     void instantiate_blackbox(std::string_view cell_type, std::string_view, std::span<PortConnection>,
                               std::span<ParameterValue>) override;
 

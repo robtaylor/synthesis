@@ -533,9 +533,6 @@ priv fn check_module(mut m: Module, places: Vec<str>, mut out: Vec<Finding>) -> 
         if m.nodes[i].op is .Onehot(fact) && m.facts[fact].needs_permission() {
             out.push(m.warning(i, places, "this select relies on a designer's claim that exactly one condition is true"))
         }
-        if m.nodes[i].op is .Plain(op) && op is .ClockLevel {
-            out.push(m.warning(i, places, "clock ${m.name_of(m.nodes[i].args[0])} is used as data"))
-        }
     }
     .Some(order)
 }
@@ -584,6 +581,16 @@ priv fn Design.check_connections(d: Design, places: Vec<str>, mut out: Vec<Findi
     }
 }
 
+/// Warnings about clocks and resets. They need the whole design, because a clock can go through several modules.
+priv fn Module.check_clocks(m: Module, order: Order, places: Vec<str>, mut out: Vec<Finding>) {
+    for i in 0..m.nodes.len() {
+        if m.nodes[i].op is .Plain(op) && op is .ClockLevel {
+            out.push(m.warning(i, places, "clock ${m.name_of(m.nodes[i].args[0])} is used as data"))
+        }
+    }
+    Timing.new(m, order).warn(m, places, mut out)
+}
+
 /// Checks how the modules fit together. Loops, clock crossings and resets can go through several modules, so those
 /// are checked on a copy of the design with everything inlined.
 priv fn Design.check_whole(d: Design, orders: Vec<Option<Order>>, places: Vec<str>, mut out: Vec<Finding>) {
@@ -596,7 +603,7 @@ priv fn Design.check_whole(d: Design, orders: Vec<Option<Order>>, places: Vec<st
     } }
     // Most files have one module, so one that uses no others isn't copied.
     for top in hierarchy.tops {
-        if hierarchy.uses[top].is_empty() && orders[top] is .Some(order) { Timing.new(d.modules[top], order).warn(d.modules[top], places, mut out) }
+        if hierarchy.uses[top].is_empty() && orders[top] is .Some(order) { d.modules[top].check_clocks(order, places, mut out) }
     }
     if hierarchy.uses.all({ u => u.is_empty() }) { return }
     let flat = d.flatten(hierarchy) catch { WireLoop { module, nodes } => {
@@ -610,7 +617,7 @@ priv fn Design.check_whole(d: Design, orders: Vec<Option<Order>>, places: Vec<st
             continue
         } }
         flat[top].check_names(places, mut out)
-        Timing.new(flat[top], order).warn(flat[top], places, mut out)
+        flat[top].check_clocks(order, places, mut out)
     }
 }
 
