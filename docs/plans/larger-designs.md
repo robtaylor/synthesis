@@ -88,10 +88,17 @@ Random inputs don't exercise every design. In `large/vortex`, `large/rocket`, `l
 
 `riscv32i` from OpenROAD-flow-scripts is a RISC-V core with four RAM macros. Before placement on ASAP7, in five shuffled runs, its delay was 0.82 of that of Yosys with 1.03 of the area. At equal speed, the area was 0.90. It passes simulation when its memories start with known contents. Its proof didn't finish in 7 minutes.
 
+After routing, over five runs of each, ours was clearly faster and the areas overlapped:
+
+| `riscv32i` | Ours | Yosys | Ratio |
+|---|---|---|---|
+| Delay | 949 ps (933 to 981) | 1025 ps (1009 to 1073) | 0.93 |
+| Area without the RAMs | 1490 (1285 to 1646) | 1416 (1400 to 1528) | 1.05 |
+
 **Exit criteria:**
 
 - Met, with the limits above: all LogikBench circuits that fail only because of memories import, and pass simulation against their RTL.
-- A design with a macro goes through routing.
+- Met: a design with a macro goes through routing.
 
 ### WS3 — Hierarchy
 
