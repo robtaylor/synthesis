@@ -72,3 +72,4 @@ The proof turns the pins of a black box into ports, so it covers the logic aroun
 - [Decision 0001 — Separate synthesizer with its own two-level IR](decisions/0001-separate-synthesizer-with-its-own-two-level-ir.md)
 - [Decision 0003 — A memory owns its writes, and reads aren't clocked](decisions/0003-a-memory-owns-its-writes-and-reads-are-not-clocked.md)
 - [Decision 0004 — An instance has named pins and no meaning of its own](decisions/0004-an-instance-has-named-pins-and-no-meaning-of-its-own.md)
+- [Decision 0006 — Keep modules in the IR and inline them in the mapper](decisions/0006-keep-modules-in-the-ir-and-inline-them-in-the-mapper.md)

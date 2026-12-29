@@ -18,7 +18,7 @@ The IR is the data model every synthesis pass will read and write. Rationale: [D
 | `timing.blood` | Clock domains, crossings and reset release |
 | `write.blood` | Graph to canonical text |
 
-**Deferred:** instances of modules in the same file, the rewrite log and the gate level. The sections below are the wider proposal, so parts of them go beyond the code. Work is tracked in the [first prototype plan](../plans/archive/first-prototype.md).
+**Deferred:** instances of modules in the same file, the rewrite log and the gate level. The sections below are the wider proposal, so parts of them go beyond the code. Work is tracked in the [plan for larger designs](../plans/larger-designs.md).
 
 ### Proposed word level
 
@@ -62,3 +62,4 @@ The IR won't hold cell names or PDK data. Passes ask a separate technology model
 ## Decisions behind this
 
 - [Decision 0001 — Separate synthesizer with its own two-level IR](decisions/0001-separate-synthesizer-with-its-own-two-level-ir.md)
+- [Decision 0006 — Keep modules in the IR and inline them in the mapper](decisions/0006-keep-modules-in-the-ir-and-inline-them-in-the-mapper.md)

@@ -105,10 +105,16 @@ With a description of the ASAP7 RAM `fakeram7_256x32`, whose area is 344, two si
 
 ### WS3 — Hierarchy
 
-**Status:** Not started.
+**Status:** Designed in [Decision 0006](../architecture/decisions/0006-keep-modules-in-the-ir-and-inline-them-in-the-mapper.md). Not started.
 
-- Keep module instances in the IR, and time paths across them.
-- Decide per instance whether to flatten it. Arithmetic has to merge across boundaries where that pays.
+1. Work out the combinational paths through each module, and check connections, loops and clock crossings between modules.
+2. Add an inliner, and have `synth map` use it for every instance.
+3. Let the importer keep instances, behind an option. sv-elab has an experimental mode for this. The kept design, inlined, has to be equivalent to the flat import.
+4. Give modules with the same content one name, and flatten the instances that can't be kept: interface ports, hierarchical references and ports used as reset values.
+5. Prove equivalence one module at a time.
+6. Map kept modules separately, link them for timing, and write a hierarchical netlist.
+7. Give each module the arrival times, required times and loads of its instances, and map again.
+8. Decide what to inline. Start with small modules, and arithmetic that would merge across the boundary. Report what each boundary costs.
 
 **Exit criteria:**
 
