@@ -127,6 +127,8 @@ def yosys(
             f"dfflibmap -liberty {flops} {avoided}; opt; write_rtlil {generic}"
         ),
     )
+    if done.returncode == TIMED_OUT:
+        return [(float("inf"), float("inf"))] * options.runs
     assert done.returncode == 0, (done.stdout + done.stderr)[-2000:]
 
     def one(seed: int) -> tuple[float, float]:
@@ -156,11 +158,15 @@ def read(path: str) -> str:
     return Path(path).read_text()
 
 
+def our_netlist(period: float, seed: int) -> str:
+    return f"ours-{period:.0f}-{seed}.v"
+
+
 def map_ours(
     options: argparse.Namespace, directory: Path, top: str, clocks: list[str], period: float, seed: int
 ) -> tuple:
     """The delay by OpenSTA, the area and the report of our netlist."""
-    ours, ir = directory / f"ours-{period:.0f}-{seed}.v", directory / f"in-{seed}.ir"
+    ours, ir = directory / our_netlist(period, seed), directory / f"in-{seed}.ir"
     ir.write_text(shuffle_ir((directory / "in.ir").read_text(), seed))
     avoided = ["--dont-use", options.dont_use] if options.dont_use else []
     done = map_design(options, ir, ours, "--period", str(period), *avoided)
@@ -199,7 +205,8 @@ def compare(options: argparse.Namespace, arguments: list[str], rtl: Path) -> str
         our_delay, our_area, their_delay, their_area = middle
         if options.keep:
             netlists = {
-                "ours": [f"ours-0-{k}.v" for k in seeds],
+                "ours": [our_netlist(0, k) for k in seeds],
+                "equal": [our_netlist(their_delay, k) for k in seeds],
                 "yosys": [f"yosys-{adder}-{k}.v" for k in seeds],
             }
             summary = {

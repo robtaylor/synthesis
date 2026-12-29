@@ -127,6 +127,11 @@ Results on ASAP7 RVT at the typical corner, on 2026-12-29. Both tools used the c
 - **After routing**, both netlists went through OpenROAD-flow-scripts at the same corner, with a clock 25% faster than the quicker netlist. The clock has to be out of reach, because the flow stops working on timing once it's met. An earlier attempt with an easy clock gave meaningless results.
 - **Known cause of the extra area:** these netlists aim for speed alone. Before routing, ours are smaller on average when they aim for the speed of Yosys. That hasn't been checked after routing.
 
+**LogikBench arithmetic**, also on 2026-12-29 and before routing. Of the 67 designs that import, 66 have a result from Yosys within its two minutes; `dotprod` doesn't. On average our delay is 0.75 of Yosys's and our area 1.16, or 0.77 at the speed of Yosys. The delay is clearly better on 62 and clearly worse on two carry-save adders, by 2% and 4%.
+
+- **`addmod`** was 42% slower than Yosys at first, because it waited for one wide sum before starting the next. Repeating the shared sum made it 2.6 times faster than Yosys.
+- **Rotators** written as two shifts are over 30% larger than those of Yosys at equal speed. We don't recognise them yet.
+
 **Exit criteria:**
 
 - Met: each result is the median of at least five perturbed runs, with its spread.

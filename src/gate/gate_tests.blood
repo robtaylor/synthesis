@@ -26,13 +26,13 @@ priv fn extend(x: u64, width: u64, signed: bool) -> u64 {
 
 test "prefix adders trade steps for depth" {
     let flat = Vec.filled(32, 0u64)
-    let fast = prefix_steps(flat, 0)
-    let small = prefix_steps(flat, 100)
+    let fast = prefix_steps(flat, 0, UNLIMITED)
+    let small = prefix_steps(flat, 100, UNLIMITED)
     assert small.len() == 31
     assert fast.len() > 31 && fast.len() <= 90
     let last: u64 = 1000
     for slack in 0..6u64 {
-        let n = prefix_steps(flat, slack).len()
+        let n = prefix_steps(flat, slack, UNLIMITED).len()
         assert n <= last
         last = n
     }
@@ -68,7 +68,9 @@ test "sums of products are right for every style" {
     let t = std.rand.seeded(3)
     for _ in 0..150 {
         for booth in [false, true] {
-            for slack in [0u64, 1, 3, 100] { assert check_sum(mut t, Style { booth, slack }) }
+            for slack in [0u64, 1, 3, 100] {
+                for fanout in [2u64, 4, UNLIMITED] { assert check_sum(mut t, Style { booth, slack, fanout, repeats: false }) }
+            }
         }
     }
 }
@@ -171,7 +173,7 @@ priv fn gate_edges(first: str, second: str) -> str fails { synth.ir.SyntaxError,
     let library = synth.tech.Library.new()
     library.add(FLOPS)?
     try {
-        let low = lower(d.modules[0], synth.tech.Model.new(move library), Style { booth: false, slack: 0 }, Idle.new())?
+        let low = lower(d.modules[0], synth.tech.Model.new(move library), Style.plain(), Idle.new())?
         std.text.join(["${g.is_negedge}" for g in low.gates], " ")
     } catch {
         MapError { message, .. } => message.clone()

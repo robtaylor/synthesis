@@ -9,9 +9,20 @@ pub struct Style {
     pub booth: bool
     /// Prefix steps allowed beyond the fastest adder. More steps make it smaller.
     pub slack: u64
+    /// How many longer spans may use the same span in an adder. A signal with many uses is slow.
+    pub fanout: u64
+    /// Add the terms of a sum again in each sum that uses it, instead of waiting for its result.
+    pub repeats: bool
 }
 
-pub fn Style.name(s: Style) -> str { "${if s.booth { "booth" } else { "plain" }}-${s.slack}" }
+pub const UNLIMITED: u64 = std.u64.MAX
+
+/// The fastest adders, with nothing special.
+pub fn Style.plain() -> Style { Style { booth: false, slack: 0, fanout: UNLIMITED, repeats: false } }
+
+pub fn Style.name(s: Style) -> str {
+    "${if s.booth { "booth" } else { "plain" }}-${s.slack}${if s.fanout < UNLIMITED { "-fanout${s.fanout}" } else { "" }}${if s.repeats { "-repeats" } else { "" }}"
+}
 
 /// A number as literals, lowest bit first.
 pub struct Number {
@@ -141,7 +152,7 @@ priv fn Heap.reduce(mut h: Heap, mut g: Aig) -> (Vec<u64>, Vec<u64>) {
 /// The sum, modulo 2 to the number of columns.
 pub fn Heap.total(move h: Heap, mut g: Aig, style: Style) -> Vec<u64> {
     let (x, y) = h.reduce(mut g)
-    add(mut g, x, y, style.slack)
+    add(mut g, x, y, style)
 }
 
 /// The cheapest way found to make a span: where to split it, and how many new steps it takes.
@@ -165,6 +176,9 @@ priv struct Prefix {
     width: u64
     /// When each span is ready, by top bit times width plus bottom bit.
     ready: Map<u64, u64>
+    /// How many joins have each span as their lower part, by the same key.
+    uses: Map<u64, u64>
+    fanout: u64
     /// Plans for spans with the current top bit, by bottom bit and deadline.
     plans: Map<u64, Plan>
     joins: Vec<Join>
@@ -183,11 +197,11 @@ priv fn Prefix.plan(mut p: Prefix, top: u64, bottom: u64, deadline: u64) -> Plan
     let best = Plan { cost: IMPOSSIBLE, split: 0 }
     let split = top
     while split > bottom {
-        if p.is_ready(split - 1, bottom, deadline - 1) {
+        if p.is_ready(split - 1, bottom, deadline - 1) && (p.uses.lookup((split - 1) * p.width + bottom) ?? 0) < p.fanout {
             let cost = p.plan(top, split, deadline - 1).cost + 1
             if cost < best.cost { best = Plan { cost, split } }
-            // Nothing beats a single new step.
-            if cost == 1 { break }
+            // Only the first split can need a single new step, so nothing later beats two.
+            if cost <= 2 { break }
         }
         split -= 1
     }
@@ -200,15 +214,17 @@ priv fn Prefix.join(mut p: Prefix, top: u64, bottom: u64, deadline: u64) {
     let split = p.plan(top, bottom, deadline).split
     p.join(top, split, deadline - 1)
     let high = p.ready.lookup(top * p.width + split) ?? 0
-    let low = p.ready.lookup((split - 1) * p.width + bottom) ?? 0
+    let below = (split - 1) * p.width + bottom
+    let low = p.ready.lookup(below) ?? 0
+    p.uses.insert(below, (p.uses.lookup(below) ?? 0) + 1)
     p.ready.insert(top * p.width + bottom, std.num.max(high, low) + 1)
     p.joins.push(Join { top, split, bottom })
 }
 
 /// The steps that carry from every bit down to bit 0 by `deadline`, or `.None` if there's no way.
-priv fn schedule(arrival: Vec<u64>, deadline: u64) -> Option<Vec<Join>> {
+priv fn schedule(arrival: Vec<u64>, deadline: u64, fanout: u64) -> Option<Vec<Join>> {
     let width = arrival.len()
-    let p = Prefix { width, ready: Map.new(), plans: Map.new(), joins: [] }
+    let p = Prefix { width, ready: Map.new(), uses: Map.new(), fanout, plans: Map.new(), joins: [] }
     for i in 0..width { p.ready.insert(i * width + i, arrival[i]) }
     // From the bottom up, because each carry can use the ones below it.
     for top in 1..width {
@@ -223,21 +239,21 @@ priv fn schedule(arrival: Vec<u64>, deadline: u64) -> Option<Vec<Join>> {
 ///
 /// Each carry uses as few new steps as the shared deadline allows. With plenty of slack this is a ripple
 /// adder, and with none it's as shallow as the arrival times permit.
-pub fn prefix_steps(arrival: Vec<u64>, slack: u64) -> Vec<Join> {
+pub fn prefix_steps(arrival: Vec<u64>, slack: u64, fanout: u64) -> Vec<Join> {
     if arrival.len() < 2 { return [] }
     let deadline: u64 = 0
     for a in arrival { deadline = std.num.max(deadline, a) }
     loop (deadline: u64 = deadline) {
-        if schedule(arrival, deadline) is .Some(fastest) {
+        if schedule(arrival, deadline, fanout) is .Some(fastest) {
             if slack == 0 { break fastest.clone() }
-            break schedule(arrival, deadline + slack) ?? fastest.clone()
+            break schedule(arrival, deadline + slack, fanout) ?? fastest.clone()
         }
         continue(deadline + 1)
     }
 }
 
 /// Adds two numbers of the same width with a prefix adder.
-pub fn add(mut g: Aig, x: Vec<u64>, y: Vec<u64>, slack: u64) -> Vec<u64> {
+pub fn add(mut g: Aig, x: Vec<u64>, y: Vec<u64>, style: Style) -> Vec<u64> {
     let width = x.len()
     let half: Vec<u64> = []
     // Carry generate and propagate over each span, by top bit times width plus bottom bit.
@@ -251,7 +267,7 @@ pub fn add(mut g: Aig, x: Vec<u64>, y: Vec<u64>, slack: u64) -> Vec<u64> {
         // A step is two levels of logic.
         if i + 1 < width { arrival.push((std.num.max(g.level_of(x[i]), g.level_of(y[i])) + 1) / 2) }
     }
-    for j in prefix_steps(arrival, slack) {
+    for j in prefix_steps(arrival, style.slack, style.fanout) {
         let high = j.top * width + j.split
         let low = (j.split - 1) * width + j.bottom
         let through = propagate.lookup(high) ?? FALSE

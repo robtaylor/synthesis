@@ -1,12 +1,13 @@
 """Place and route netlists from compare_yosys.py with OpenROAD-flow-scripts, and compare the results.
 
-    python3 tests/gate/route.py DIRECTORY [--runs 5] [--jobs 3] [--platform asap7] [--utilization 50]
+    python3 tests/gate/route.py DIRECTORY [--runs 5] [--jobs 3] [--platform asap7] [--utilization 50] [--equal-speed]
 
 DIRECTORY is what compare_yosys.py got as `--keep`. The flow runs in Docker. Each netlist is routed several
 times with different random seeds, because a single run is noisy. For Yosys, each run takes another of its
 netlists. Both tools get the same clock period, which
 is well below the delay of either netlist before placement. The flow stops working on timing once the clock is
 met, so a run that meets it says nothing about how fast the netlist can be, and counts as an error.
+With --equal-speed, our netlists are the ones that only aimed for the speed of Yosys, to compare area.
 The delay is the period minus the worst setup slack. Times are in ps.
 """
 
@@ -52,9 +53,12 @@ def constraints(summary: dict, period: float) -> str:
 
 def route(options: argparse.Namespace, design: Path, summary: dict, tool: str, seed: int) -> dict:
     """The metrics of one run, or its error."""
-    work = design / "route" / f"{tool}-{seed}"
-    netlists = summary["netlists"][tool]
-    period = round(options.tightness * min(summary["delays"].values()), 1)
+    folder, ours, fastest = "route", "ours", min(summary["delays"].values())
+    if options.equal_speed:
+        folder, ours, fastest = "route-equal", "equal", summary["delays"]["yosys"]
+    work = design / folder / f"{tool}-{seed}"
+    netlists = summary["netlists"][ours if tool == "ours" else tool]
+    period = round(options.tightness * fastest, 1)
     inputs = {
         "config.mk": f"""export PLATFORM = {options.platform}
 export DESIGN_NAME = {summary["top"]}
@@ -124,6 +128,7 @@ def main() -> int:
         "--tightness", type=float, default=0.75, help="the clock period, relative to the faster netlist"
     )
     parser.add_argument("--image", default="openroad/orfs:latest")
+    parser.add_argument("--equal-speed", action="store_true")
     parser.add_argument("--only", nargs="*", default=[], help="modules to route, instead of all of them")
     options = parser.parse_args()
     designs = {}

@@ -37,7 +37,9 @@ Mapping turns a checked module into a sized netlist of library cells in Verilog,
 
 A sum absorbs other sums that feed only it, so `a * b + c + d` becomes one heap of bits with one final adder. This also works through a cut to fewer bits, if the outer sum needs no more than those. Only the bits that something reads are built.
 
-Products use plain partial products or radix-4 Booth recoding. Columns are reduced three bits at a time, always taking the earliest to arrive. The final adder is a prefix adder planned for the arrival time of each bit. Its `slack` setting allows extra depth in exchange for fewer cells. A comparison is a subtraction that keeps only the sign.
+A sum with other uses keeps its own adder. With the `repeats` setting, its terms are also added again in each sum that uses it, so that those don't wait for its result. This made a 256-bit modular adder 3.7 times faster on ASAP7.
+
+Products use plain partial products or radix-4 Booth recoding. Columns are reduced three bits at a time, always taking the earliest to arrive. The final adder is a prefix adder planned for the arrival time of each bit. Its `slack` setting allows extra depth in exchange for fewer cells, and its `fanout` setting limits how many longer spans share one. A comparison is a subtraction that keeps only the sign.
 
 A register that needs a flop the library lacks can store its inverse, use the other clock edge through an inverter, or tie off controls it doesn't need. Enabled clocks become clock-gate cells. The edge of the registers behind a gate decides which kind, and a gate used on both edges is an error.
 
@@ -52,7 +54,7 @@ The search repeats until it finds no more, because leaving a bit out can show th
 
 ## Candidates
 
-`flow.blood` builds up to 12 netlists for a module, in parallel. It first tries five arithmetic styles with one ABC recipe, if the module has arithmetic. It then tries seven more recipes with the best style. The recipes differ in how much they restructure and how much delay they trade for area.
+`flow.blood` builds up to 15 netlists for a module, in parallel. It first tries eight arithmetic styles with one ABC recipe, leaving out those that give the same logic as another. It then tries seven more recipes with the best style. The recipes differ in how much they restructure and how much delay they trade for area.
 
 Each candidate is buffered and sized before they're compared. The smallest that meets `--period` wins. If none does, or no period was given, the winner is the smallest within 2% of the fastest. The report lists them all.
 

@@ -43,12 +43,23 @@ priv fn recipes() -> Vec<str> {
 
 /// How to do arithmetic.
 priv fn styles() -> Vec<Style> {
-    [Style { booth: false, slack: 0 }, Style { booth: false, slack: 1 }, Style { booth: false, slack: 3 }, Style { booth: true, slack: 0 }, Style { booth: true, slack: 1 }]
+    let x = Style.plain()
+    [
+        x
+        Style { slack: 1, ..x }
+        Style { slack: 3, ..x }
+        Style { booth: true, ..x }
+        Style { booth: true, slack: 1, ..x }
+        Style { fanout: 4, ..x }
+        Style { repeats: true, ..x }
+        Style { repeats: true, fanout: 4, ..x }
+    ]
 }
 
 /// A way to build the whole module.
 priv struct Candidate {
-    style: Style
+    /// Which of the ways to do arithmetic, as an index into `Setting.logics`.
+    logic: u64
     recipe: str
     /// Where its files go.
     work: str
@@ -63,10 +74,22 @@ priv struct Built {
     recovery: Recovery
 }
 
+/// The module as gates, in one style.
+priv struct Logic {
+    style: Style
+    low: Lowered
+}
+
+priv enum Lowering {
+    Done(Lowered)
+    Map(MapError)
+    Loop(synth.ir.Loop)
+}
+
 /// Everything that's the same for all candidates.
 priv struct Setting {
     module: synth.ir.Module
-    idle: Idle
+    logics: Vec<Logic>
     model: synth.tech.Model
     gates: Gates
     driver: synth.tech.Match
@@ -74,8 +97,8 @@ priv struct Setting {
     options: Options
 }
 
-priv fn Setting.build(s: Setting, c: Candidate) -> Built needs { std.sys.Fs, std.sys.Process } fails { MapError, FormatError, synth.ir.Loop, std.sys.IoError } {
-    let low = lower(s.module, s.model, c.style, s.idle)?
+priv fn Setting.build(s: Setting, c: Candidate) -> Built needs { std.sys.Fs, std.sys.Process } fails { MapError, FormatError, std.sys.IoError } {
+    let low = s.logics[c.logic].low
     std.sys.Fs.make_dir_all(c.work)?
     let abc = Abc { program: s.options.abc.clone(), work: c.work.clone(), recipe: c.recipe.clone() }
     let mapped = abc.map(low, s.gates, low.input_names(s.module))?
@@ -92,7 +115,6 @@ priv enum Outcome {
     Built(Built)
     Map(MapError)
     Format(FormatError)
-    Loop(synth.ir.Loop)
     Io(std.sys.IoError)
 }
 
@@ -100,24 +122,44 @@ priv fn Setting.attempt(s: Setting, c: Candidate) -> Outcome needs { std.sys.Fs,
     try { .Built(s.build(c)?) } catch {
         MapError { node, message } => .Map(MapError { node, message })
         FormatError { message } => .Format(FormatError { message })
-        synth.ir.Loop { nodes } => .Loop(synth.ir.Loop { nodes })
         std.sys.IoError { path, kind } => .Io(std.sys.IoError { path, kind })
     }
 }
 
 /// Builds candidates at the same time.
-priv fn Setting.build_all(s: Setting, candidates: Vec<Candidate>) -> Vec<Built> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { MapError, FormatError, synth.ir.Loop, std.sys.IoError } {
+priv fn Setting.build_all(s: Setting, candidates: Vec<Candidate>) -> Vec<Built> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { MapError, FormatError, std.sys.IoError } {
     let built: Vec<Built> = []
     for x in std.tasks.par_map(candidates, { c => s.attempt(c) }) {
         match x {
             .Built(b) => built.push(b.clone())
             .Map(e) => fail e.clone()
             .Format(e) => fail e.clone()
-            .Loop(e) => fail e.clone()
             .Io(e) => fail e.clone()
         }
     }
     built
+}
+
+/// The logic for each style, without repeats. Few modules have something for all styles.
+priv fn lower_all(m: synth.ir.Module, model: synth.tech.Model, idle: Idle) -> Vec<Logic> needs { std.tasks.Tasks } fails { MapError, synth.ir.Loop } {
+    let all = std.tasks.par_map(styles(), { x =>
+        try { Lowering.Done(lower(m, model, x, idle)?) } catch {
+            MapError { node, message } => Lowering.Map(MapError { node, message })
+            synth.ir.Loop { nodes } => Lowering.Loop(synth.ir.Loop { nodes })
+        }
+    })
+    let out: Vec<Logic> = []
+    for k in 0..all.len() {
+        match all[k] {
+            .Done(low) => {
+                if out.any({ o => o.low.graph.left == low.graph.left && o.low.graph.right == low.graph.right && o.low.outputs == low.outputs }) { continue }
+                out.push(Logic { style: styles()[k], low: low.clone() })
+            }
+            .Map(e) => fail e.clone()
+            .Loop(e) => fail e.clone()
+        }
+    }
+    out
 }
 
 /// The smallest of those that meet the period, or that come within 2% of the fastest if none does.
@@ -142,16 +184,15 @@ pub fn map(d: synth.ir.Design, move model: synth.tech.Model, move options: Optio
     let driver = gates.families[gates.buffer].choices[0].clone()
     let load = model.library.cells[driver.cell].pins[driver.pins[0]].capacitance * 4.0
     let idle = find_idle(module, model)?
-    let s = Setting { module, idle: move idle, model: move model, gates: move gates, driver, load, options: move options }
+    let logics = lower_all(module, model, idle)?
+    let s = Setting { module, logics: move logics, model: move model, gates: move gates, driver, load, options: move options }
     let ways = if s.options.recipe is .Some(p) { [p.clone()].to_vec() } else { recipes() }
     let trial = std.num.min(TRIAL, ways.len() - 1)
-    let has_arithmetic = s.module.nodes.any({ n => n.op is .Sum(_) || n.op is .Plain { op: .Lt | .Le } })
-    let tried = if has_arithmetic { styles() } else { [styles()[0]].to_vec() }
-    let built = s.build_all([Candidate { style: x, recipe: ways[trial].clone(), work: "${s.options.work}/style-${x.name()}" } for x in tried])?
-    let style = built[best_of(built, s.options.period)].way.style
+    let built = s.build_all([Candidate { logic: k, recipe: ways[trial].clone(), work: "${s.options.work}/style-${s.logics[k].style.name()}" } for k in 0..s.logics.len()])?
+    let logic = built[best_of(built, s.options.period)].way.logic
     let others: Vec<Candidate> = []
     for k in 0..ways.len() {
-        if k != trial { others.push(Candidate { style, recipe: ways[k].clone(), work: "${s.options.work}/recipe-$k" }) }
+        if k != trial { others.push(Candidate { logic, recipe: ways[k].clone(), work: "${s.options.work}/recipe-$k" }) }
     }
     for b in s.build_all(others)? { built.push(b.clone()) }
     let best = best_of(built, s.options.period)
@@ -169,9 +210,9 @@ pub fn map(d: synth.ir.Design, move model: synth.tech.Model, move options: Optio
     }
     for k in 0..built.len() {
         let x = built[k]
-        report.push("${if k == best { "chosen" } else { "candidate" }} ${x.way.style.name()} delay ${x.delay} area ${x.area} files ${x.way.work} recipe '${x.way.recipe}'\n")
+        report.push("${if k == best { "chosen" } else { "candidate" }} ${s.logics[x.way.logic].style.name()} delay ${x.delay} area ${x.area} files ${x.way.work} recipe '${x.way.recipe}'\n")
     }
-    let warnings = s.idle.report(d, s.module)
+    let warnings = idle.report(d, s.module)
     for i in 0..s.module.nodes.len() {
         if s.module.nodes[i].op is .Reg(reg) && reg.init is .Some(_) {
             warnings.push("${d.place_of(s.module, i)}: warning: ${reg.name} has a power-up value, and a flop can't keep one")
