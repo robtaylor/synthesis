@@ -3,9 +3,11 @@ namespace synth.ir
 
 priv fn canonical(text: str) -> str fails { SyntaxError, Loop } { write(read(text)?)? }
 
+const HEADER: str = "ir 0\nfile 0 \"t.sv\"\nsrc 0 = 0:1.1-1.1\nsrc 1 = 0:2.1-2.1\nsrc 2 = 0:3.1-3.1\n"
+
 /// Everything `check` or `read` says about a module body. It can use sources !0 to !2.
 priv fn findings(body: str) -> str fails { SyntaxError } {
-    let d = read("ir 0\nfile 0 \"t.sv\"\nsrc 0 = 0:1.1-1.1\nsrc 1 = 0:2.1-2.1\nsrc 2 = 0:3.1-3.1\nmodule \"t\" {\n$body\n}")?
+    let d = read("${HEADER}module \"t\" {\n$body\n}")?
     std.text.join([f.text() for f in check(mut d)], "\n")
 }
 
@@ -309,5 +311,144 @@ test "the spec's example is the test file" {
     provide { std.sys.SystemFs } {
         let spec = std.sys.Fs.read_text("docs/spec/ir-text-format.md")?
         assert std.text.contains(spec, std.sys.Fs.read_text("tests/ir/mac.ir")?)
+    }
+}
+
+/// Design `t` as `synth flatten` leaves it.
+priv fn flattened(modules: str) -> str fails { SyntaxError, Loop, NotOne } {
+    let d = read("$HEADER$modules")?
+    assert std.text.join([f.text() for f in check(mut d)], "\n") == ""
+    d.flatten_top()?
+    assert !has_errors(check(mut d))
+    write(d)?
+}
+
+test "inlined modules do the same as one written flat" {
+    // The leaf is used twice, at two levels. It passes `through` straight to an output.
+    let leaf = """
+        module "leaf" {
+        %0 = input "c" clock !0
+        %1 = input "a" u8 !0
+        %2 = input "s" u1 !0
+        %3 = not %2 !1
+        %4 = onehot [%2: %1, %3: %5] by #0 !1
+        %5 = reg "r" u8 clock posedge %0 next %4 init 0 !1
+        %6 = mem "m" u8 words 0 to 1 write posedge %0 at %2 data %1 enable %2 init any !1
+        %7 = read %6, %2 !1
+        output "q" %5 !1
+        output "through" %1 !1
+        output "word" %7 !1
+        fact #0 = onehot [%2, %3] from proof !1
+        }
+
+        """
+    let middle = """
+        module "middle" {
+        %0 = input "c" clock !0
+        %1 = input "a" u8 !0
+        %2 = input "s" u1 !0
+        %3 = inst "x" of "leaf" ["a": %1, "c": %0, "s": %2] !2
+        %4 = pin u8 %3 "through" !2
+        %5 = inst "ram" of "outside" ["c": %0, "d": %4] !2
+        %6 = pin u8 %5 "q" !2
+        %7 = pin u8 %3 "word" !2
+        %8 = xor %6, %7 !2
+        output "y" %8 !2
+        output "z" %4 !2
+        }
+
+        """
+    let top = """
+        module "a" {
+        %0 = input "c" clock !0
+        %1 = input "a" u8 !0
+        %2 = input "s" u1 !0
+        %3 = inst "m" of "middle" ["c": %0, "a": %1, "s": %2] !2
+        %4 = pin u8 %3 "y" !2
+        %5 = pin u8 %3 "z" !2
+        %6 = inst "l" of "leaf" ["c": %0, "a": %4, "s": %2] !2
+        %7 = pin u8 %6 "q" !2
+        output "y" %7 !2
+        output "z" %5 !2
+        }
+
+        """
+    let flat = """
+        module "a" {
+        %0 = input "c" clock !0
+        %1 = input "a" u8 !0
+        %2 = input "s" u1 !0
+        %3 = not %2 !1
+        %4 = onehot [%2: %1, %3: %5] by #0 !1
+        %5 = reg "m.x.r" u8 clock posedge %0 next %4 init 0 !1
+        %6 = mem "m.x.m" u8 words 0 to 1 write posedge %0 at %2 data %1 enable %2 init any !1
+        %7 = read %6, %2 !1
+        %8 = inst "m.ram" of "outside" ["c": %0, "d": %1] !2
+        %9 = pin u8 %8 "q" !2
+        %10 = xor %9, %7 !2
+        %11 = not %2 !1
+        %12 = onehot [%2: %10, %11: %13] by #1 !1
+        %13 = reg "l.r" u8 clock posedge %0 next %12 init 0 !1
+        %14 = mem "l.m" u8 words 0 to 1 write posedge %0 at %2 data %10 enable %2 init any !1
+        %15 = read %14, %2 !1
+        output "y" %13 !2
+        output "z" %1 !2
+        fact #0 = onehot [%2, %3] from proof !1
+        fact #1 = onehot [%2, %11] from proof !1
+        }
+
+        """
+    let wanted = flattened(flat)?
+    assert flattened("$leaf$middle$top")? == wanted
+    assert flattened("$top$middle$leaf")? == wanted
+}
+
+/// An instance of the module that `pair` adds.
+priv fn use_u(a: str, b: str) -> str { "%6 = inst \"i\" of \"u\" [\"c\": %0, \"r\": %2, \"a\": $a, \"b\": $b] !1\n" }
+
+/// What `check` says about a module `t` and the module `u` that it uses.
+priv fn pair(body: str) -> str {
+    let inner = """
+        module "u" {
+        %0 = input "c" clock !0
+        %1 = input "r" reset low !0
+        %2 = input "a" u1 !0
+        %3 = input "b" u1 !0
+        %4 = not %2 !0
+        %5 = reg "q" u1 clock posedge %0 next %3 reset async %1 to 0 init any !1
+        output "x" %4 !0
+        output "y" %5 !0
+        output "k" %0 !0
+        output "through" %3 !0
+        }
+
+        """
+    problem("}\n${inner}module \"t2\" {\n$PORTS$body")
+}
+
+test "connections, loops and crossings are checked through instances" {
+    let release = "fact #0 = release %2 %0 from designer !0"
+    let cases: Vec<Case> = [
+        Case { body: "${use_u("%3", "%3")}$release", wanted: "" },
+        Case { body: "${use_u("%3", "%3")}", wanted: "i.q has an asynchronous reset, and nothing says it's released on c" },
+        Case { body: "%6 = inst \"i\" of \"u\" [\"c\": %0, \"r\": %2, \"a\": %3] !1", wanted: "i: input b of u isn't connected" },
+        Case { body: "%6 = inst \"i\" of \"u\" [\"c\": %0, \"r\": %2, \"a\": %3, \"b\": %3, \"e\": %3] !1", wanted: "i: u has no input e" },
+        Case { body: "${use_u("%4", "%3")}", wanted: "i: input a of u is u1, but it's given u8" },
+        Case { body: "%7 = as_reset high %3 !1 %6 = inst \"i\" of \"u\" [\"c\": %0, \"r\": %7, \"a\": %3, \"b\": %3] !1", wanted: "i: input r of u is reset low, but it's given reset high" },
+        Case { body: "${use_u("%3", "%3")}%7 = pin u1 %6 \"z\" !1", wanted: "i.z: u has no output z" },
+        Case { body: "${use_u("%3", "%3")}%7 = pin u2 %6 \"x\" !1", wanted: "i.x: output x of u is u1, not u2" },
+        Case { body: "${use_u("%3", "%3")}%7 = pin u1 %6 \"k\" !1", wanted: "i.k: output k of u is clock, not u1" },
+        // A path through the instance and back into it is a loop only if the logic is.
+        Case { body: "${use_u("%7", "%3")}%7 = pin u1 %6 \"x\" !1\n$release", wanted: "combinational loop: not at t.sv:1.1" },
+        Case { body: "${use_u("%7", "%3")}%7 = pin u1 %6 \"y\" !1\n$release", wanted: "" },
+        Case { body: "${use_u("%3", "%7")}%7 = pin u1 %6 \"x\" !1\n$release", wanted: "" },
+        Case { body: "${use_u("%3", "%7")}%7 = pin u1 %6 \"through\" !1\n$release", wanted: "combinational loop: i.through" },
+        Case { body: "${use_u("%3", "%3")}%7 = reg \"i.q\" u1 clock posedge %0 next %3 init 0 !2\n$release", wanted: "this name is already used" },
+        Case { body: "${use_u("%3", "%3")}%7 = pin u1 %6 \"y\" !1 %8 = reg \"w\" u1 clock posedge %1 next %7 init 0 !2\n$release", wanted: "w on clock d captures data from clock c, such as i.q" },
+        Case { body: "%6 = inst \"i\" of \"t2\" [\"c\": %0, \"d\": %1, \"r\": %2, \"b\": %3, \"x\": %4, \"y\": %5] !1", wanted: "this module contains itself" },
+    ]
+    for c in cases {
+        let got = pair(c.body)
+        if (c.wanted == "" && got != "") || !got.contains(c.wanted) { std.test.assert_eq(c.body, got, c.wanted) }
     }
 }

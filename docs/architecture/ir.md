@@ -16,9 +16,10 @@ The IR is the data model every synthesis pass will read and write. Rationale: [D
 | `order.blood` | Evaluation order and loop detection |
 | `check.blood` | Type inference and validity rules, including graphs a pass has edited |
 | `timing.blood` | Clock domains, crossings and reset release |
+| `inline.blood` | Which modules use which, and inlining them |
 | `write.blood` | Graph to canonical text |
 
-**Deferred:** instances of modules in the same file, the rewrite log and the gate level. The sections below are the wider proposal, so parts of them go beyond the code. Work is tracked in the [plan for larger designs](../plans/larger-designs.md).
+**Deferred:** the rewrite log and the gate level. The sections below are the wider proposal, so parts of them go beyond the code. Work is tracked in the [plan for larger designs](../plans/larger-designs.md).
 
 ### Proposed word level
 

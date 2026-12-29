@@ -32,7 +32,7 @@ blood build synth.main -o build/synth
 build/synth check tests/ir/mac.ir
 ```
 
-`synth check` reports invalid IR as errors. Clock-domain crossings, resets with no known release clock and reliance on a designer's claims are warnings. `synth format` prints a file in canonical form.
+`synth check` reports invalid IR as errors. Clock-domain crossings, resets with no known release clock and reliance on a designer's claims are warnings. `synth format` prints a file in canonical form, and `synth flatten` also inlines its modules into one.
 
 The importer is a C++ program. It needs CMake 3.28, Ninja and a C++20 compiler, and downloads slang and sv-elab:
 
