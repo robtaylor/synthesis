@@ -1,0 +1,300 @@
+/// Recognises the ports of a RAM in the logic around a memory. The same code reads a design and the
+/// description of a macro, because both are written as ordinary RTL.
+namespace synth.gate
+
+/// One bit of a node, or its opposite.
+@derive(Copy, Eq, Hash)
+pub struct Literal {
+    pub node: u64
+    pub bit: u64
+    pub inverted: bool
+}
+
+pub fn Literal.opposite(l: Literal) -> Literal { Literal { inverted: !l.inverted, ..l } }
+
+/// Literals that must all be true. An empty one always holds.
+pub struct Condition { all: Vec<Literal> }
+
+pub fn Condition.implies(a: Condition, b: Condition) -> bool { b.all.all({ l => a.all.contains(l) }) }
+
+pub fn Condition.is_same(a: Condition, b: Condition) -> bool { a.implies(b) && b.implies(a) }
+
+pub fn Condition.excludes(a: Condition, b: Condition) -> bool { a.all.any({ l => b.all.contains(l.opposite()) }) }
+
+pub fn Condition.and(a: Condition, b: Condition) -> Condition {
+    let all = a.all.clone()
+    for l in b.all { if !all.contains(l) { all.push(l) } }
+    Condition { all }
+}
+
+/// What a bit takes to be true, or to be false if it's `inverted`. It's exact, because anything that isn't a
+/// conjunction becomes a literal of its own.
+priv fn condition_of(m: synth.ir.Module, node: u64, bit: u64, inverted: bool) -> Condition {
+    let out: Vec<Literal> = []
+    let seen: Set<Literal> = Set.new()
+    let left = [Literal { node, bit, inverted }].to_vec()
+    while true {
+        let l = left.pop() ?? break
+        if !seen.insert(l) { continue }
+        if !m.expand(l, mut left) { out.push(l) }
+    }
+    Condition { all: out }
+}
+
+/// Replaces a literal by simpler ones that together mean the same, if there are any.
+priv fn synth.ir.Module.expand(m: synth.ir.Module, l: Literal, mut into: Vec<Literal>) -> bool {
+    let n = m.nodes[l.node]
+    match n.op {
+        .Const(value) => return bit_of(value, l.bit) != l.inverted
+        .Slice(low) => into.push(Literal { node: n.args[0], bit: l.bit + low, inverted: l.inverted })
+        .Plain(.Not) => into.push(Literal { node: n.args[0], bit: l.bit, inverted: !l.inverted })
+        .Plain(.And) => {
+            if l.inverted { return false }
+            for a in n.args { into.push(Literal { node: a, ..l }) }
+        }
+        .Plain(.Or) => {
+            if !l.inverted { return false }
+            for a in n.args { into.push(Literal { node: a, ..l }) }
+        }
+        .Plain(.Concat) => {
+            // The first operand is the highest part.
+            let at = l.bit
+            for k in 0..n.args.len() {
+                let a = n.args[n.args.len() - 1 - k]
+                let width = m.nodes[a].ty.width()
+                if at < width {
+                    into.push(Literal { node: a, bit: at, inverted: l.inverted })
+                    return true
+                }
+                at -= width
+            }
+            return false
+        }
+        .Plain(.Eq) => return m.expand_equal(n, l.inverted, mut into)
+        .Plain(.Ne) => return m.expand_equal(n, !l.inverted, mut into)
+        _ => return false
+    }
+    true
+}
+
+priv fn synth.ir.Module.expand_equal(m: synth.ir.Module, n: synth.ir.Node, differs: bool, mut into: Vec<Literal>) -> bool {
+    if n.args[0] == n.args[1] { return !differs }
+    for k in 0..2 {
+        let .Const(value) = m.nodes[n.args[k]].op else { continue }
+        let other = n.args[1 - k]
+        let .Data { signed, width } = m.nodes[other].ty else { return false }
+        // A sign, or a constant that doesn't fit, would need more than comparing bits.
+        if signed || value < std.bigint.BigInt.zero() || value.bit_len() > width || (differs && width != 1) { return false }
+        for b in 0..width { into.push(Literal { node: other, bit: b, inverted: bit_of(value, b) == differs }) }
+        return true
+    }
+    false
+}
+
+/// A write port of a memory.
+pub struct WriteUse {
+    pub port: synth.ir.WritePort
+    /// What it takes to write each part of the word, lowest part first. It's one if they're all the same.
+    pub parts: Vec<Condition>
+    /// A number for each part. Neighbours have the same one if they're written together.
+    pub groups: Vec<u64>
+    /// What's true whenever any part is written.
+    pub when: Condition
+}
+
+/// A mux between a read and its register.
+@derive(Copy)
+pub struct Instead {
+    /// The select, and whether the word is what it chooses when that's true.
+    pub select: u64
+    pub is_inverted: bool
+    /// What else it chooses, unless anything is as good as the word.
+    pub value: Option<u64>
+}
+
+/// A read with the register behind it.
+pub struct ReadUse {
+    pub register: u64
+    pub clock: u64
+    pub negedge: bool
+    pub address: u64
+    /// The enable of the register.
+    pub enable: Option<u64>
+    /// What's true whenever the register changes.
+    pub loads: Condition
+    /// What's true whenever the register takes the word.
+    pub wanted: Condition
+    /// The register doesn't take the word when one of these holds.
+    pub unless: Vec<Condition>
+    /// Outermost first.
+    pub instead: Vec<Instead>
+}
+
+/// The two addresses are equal, or it's the same address.
+pub fn synth.ir.Module.is_same(m: synth.ir.Module, l: Literal, a: u64, b: u64) -> bool {
+    m.nodes[l.node].op is .Plain(.Eq) && !l.inverted
+        && ((m.nodes[l.node].args[0] == a && m.nodes[l.node].args[1] == b) || (m.nodes[l.node].args[0] == b && m.nodes[l.node].args[1] == a))
+}
+
+/// Whether the read doesn't need the word when it happens together with the write, at the same address.
+pub fn ReadUse.ignores(r: ReadUse, w: WriteUse, m: synth.ir.Module) -> bool {
+    let known = r.loads.and(w.when)
+    r.unless.any({ c => c.all.all({ l => known.all.contains(l) || m.is_same(l, r.address, w.port.address) }) })
+}
+
+/// A memory with its ports.
+pub struct Ram {
+    pub memory: u64
+    pub width: u64
+    pub words: u64
+    pub first: u64
+    pub writes: Vec<WriteUse>
+    pub reads: Vec<ReadUse>
+}
+
+/// Why a memory can't be a macro.
+pub struct Unfit { pub why: str }
+
+const UNCLOCKED: str = "a read has no register of its own right behind it"
+const SHARED: str = "a register takes the word in more than one case"
+
+/// The ports of memory `i`, or why no RAM macro works like it.
+pub fn ram_of(m: synth.ir.Module, users: Users, i: u64) -> Ram fails { Unfit } {
+    let .Mem(mem) = m.nodes[i].op else { fail Unfit { why: "it isn't a memory" } }
+    let .Memory { width, words } = m.nodes[i].ty else { fail Unfit { why: "it isn't a memory" } }
+    let writes: Vec<WriteUse> = []
+    for port in m.nodes[i].write_ports() {
+        let parts = [condition_of(m, port.enable, b, false) for b in 0..m.nodes[port.enable].ty.width()]
+        let when = parts[0].clone()
+        let groups: Vec<u64> = [0]
+        for k in 1..parts.len() {
+            when.all = [l for l in when.all if parts[k].all.contains(l)]
+            groups.push(groups[k - 1] + if parts[k].is_same(parts[k - 1]) { 0 } else { 1 })
+        }
+        if groups[groups.len() - 1] == 0 {
+            parts = [when.clone()]
+            groups = [0]
+        }
+        writes.push(WriteUse { port, parts, groups, when })
+    }
+    if writes.is_empty() { fail Unfit { why: "nothing writes it" } }
+    let reads: Vec<ReadUse> = []
+    for read in users.of(i) {
+        for x in m.registers_after(users, read)? {
+            if reads.any({ r => r.register == x.register }) { fail Unfit { why: SHARED } }
+            reads.push(x.clone())
+        }
+    }
+    if reads.is_empty() { fail Unfit { why: "nothing reads it" } }
+    Ram { memory: i, width, words, first: mem.first, writes, reads }
+}
+
+/// The nodes that use each node, in one array because a million small ones would be slow.
+pub struct Users {
+    start: Vec<u64>
+    nodes: Vec<u64>
+    /// Whether it's an output of the module.
+    pub is_output: Vec<bool>
+}
+
+pub fn Users.new(m: synth.ir.Module) -> Users {
+    let n = m.nodes.len()
+    let start = Vec.filled<u64>(n + 1, 0)
+    for x in m.nodes { for a in x.args { start[a + 1] += 1 } }
+    for i in 0..n { start[i + 1] += start[i] }
+    let fill = start.clone()
+    let nodes = Vec.filled<u64>(start[n], 0)
+    for i in 0..n {
+        for a in m.nodes[i].args {
+            nodes[fill[a]] = i
+            fill[a] += 1
+        }
+    }
+    let is_output = Vec.filled(n, false)
+    for o in m.outputs { is_output[o.value] = true }
+    Users { start, nodes, is_output }
+}
+
+/// The users of a node, without repeats.
+pub fn Users.of(u: Users, i: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for k in u.start[i]..u.start[i + 1] { if k == u.start[i] || u.nodes[k] != u.nodes[k - 1] { out.push(u.nodes[k]) } }
+    out
+}
+
+/// The registers that a read goes to, through nothing but muxes.
+priv fn synth.ir.Module.registers_after(m: synth.ir.Module, users: Users, read: u64) -> Vec<ReadUse> fails { Unfit } {
+    let registers: Vec<u64> = []
+    let left = [read].to_vec()
+    // The read and the muxes that can give its word.
+    let seen: Set<u64> = Set.new()
+    while true {
+        let i = left.pop() ?? break
+        if !seen.insert(i) { continue }
+        if users.is_output[i] { fail Unfit { why: UNCLOCKED } }
+        for u in users.of(i) {
+            let n = m.nodes[u]
+            if n.op is .Reg(_) && n.next() == i && !n.args.slice(2, n.args.len()).contains(i) { registers.push(u) }
+            else if n.op is .Plain(.Mux) && n.args[0] != i { left.push(u) }
+            else { fail Unfit { why: UNCLOCKED } }
+        }
+    }
+    let out: Vec<ReadUse> = []
+    for r in registers { out.push(m.read_use(users, read, seen, r)?) }
+    out
+}
+
+/// Describes how `register` loads what `read` gives. `words` are the nodes that can have the word.
+priv fn synth.ir.Module.read_use(m: synth.ir.Module, users: Users, read: u64, words: Set<u64>, register: u64) -> ReadUse fails { Unfit } {
+    let n = m.nodes[register]
+    let .Reg(reg) = n.op else { fail Unfit { why: UNCLOCKED } }
+    if reg.reset is .Some(_) { fail Unfit { why: "the register behind a read has a reset" } }
+    if reg.is_sync { fail Unfit { why: "the register behind a read is part of a synchronizer" } }
+    let enable = n.enable()
+    let loads = if enable is .Some(e) { condition_of(m, e, 0, false) } else { Condition { all: [] } }
+    let out = ReadUse {
+        register, clock: n.clock(), negedge: reg.negedge, address: m.nodes[read].args[1]
+        enable, wanted: loads.clone(), loads, unless: [], instead: []
+    }
+    let at = n.next()
+    while at != read {
+        let args = m.nodes[at].args
+        let is_inverted = words.contains(args[1])
+        if is_inverted && words.contains(args[2]) { fail Unfit { why: SHARED } }
+        let other = if is_inverted { args[2] } else { args[1] }
+        // Everything that uses an `any` sees the same value, so it's only free if nothing else does.
+        let is_free = m.nodes[other].op is .Plain(.Any) && users.of(other).len() == 1 && !users.is_output[other]
+        out.instead.push(Instead { select: args[0], is_inverted, value: if is_free { .None } else { .Some(other) } })
+        out.unless.push(condition_of(m, args[0], 0, is_inverted))
+        out.wanted = out.wanted.and(condition_of(m, args[0], 0, !is_inverted))
+        at = if is_inverted { args[1] } else { args[2] }
+    }
+    out
+}
+
+/// The edges of a clock that something happens on.
+@derive(Copy)
+pub struct ClockEdge {
+    pub clock: u64
+    pub negedge: bool
+}
+
+pub fn WriteUse.edge(w: WriteUse) -> ClockEdge { ClockEdge { clock: w.port.clock, negedge: w.port.negedge } }
+
+pub fn ReadUse.edge(r: ReadUse) -> ClockEdge { ClockEdge { clock: r.clock, negedge: r.negedge } }
+
+/// Whether two clock edges can be the same event. Gated versions of one clock are, and so are clocks that a fact
+/// calls synchronous. A clock that's chosen from others could be either.
+pub fn synth.ir.Module.can_coincide(m: synth.ir.Module, a: ClockEdge, b: ClockEdge) -> bool {
+    if a.negedge != b.negedge { return false }
+    let x = m.clock_source(a.clock)
+    let y = m.clock_source(b.clock)
+    if x == y || m.nodes[x].op is .Plain(.ClockMux) || m.nodes[y].op is .Plain(.ClockMux) { return true }
+    m.facts.any({ f => f.claim is .Clocks(.Sync) && f.args.any({ c => m.clock_source(c) == x }) && f.args.any({ c => m.clock_source(c) == y }) })
+}
+
+priv fn synth.ir.Module.clock_source(m: synth.ir.Module, clock: u64) -> u64 {
+    let at = clock
+    while m.nodes[at].op is .Plain(.Gate) { at = m.nodes[at].args[0] }
+    at
+}

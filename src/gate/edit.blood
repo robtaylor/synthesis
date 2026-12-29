@@ -1,0 +1,88 @@
+/// Adds nodes to a module.
+namespace synth.gate
+
+/// A module that's getting new nodes, all from the same place in the RTL.
+pub struct Editor {
+    pub module: synth.ir.Module
+    pub from: synth.ir.Provenance
+    /// The names of ports and of everything that holds state.
+    names: Set<str>
+}
+
+pub fn Editor.new(m: synth.ir.Module) -> Editor {
+    let names: Set<str> = Set.new()
+    for n in m.nodes {
+        match n.op {
+            .Input(name) => { names.insert(name.clone()) }
+            .Reg(r) => { names.insert(r.name.clone()) }
+            .Mem(x) => { names.insert(x.name.clone()) }
+            .Inst(x) => { names.insert(x.name.clone()) }
+            _ => {}
+        }
+    }
+    for o in m.outputs { names.insert(o.name.clone()) }
+    Editor { module: m.clone(), from: synth.ir.Provenance { primary: 0, others: [] }, names }
+}
+
+/// Lets another node take the name of one that's going away.
+pub fn Editor.release_name(mut e: Editor, name: str) { let _ = e.names.remove(name) }
+
+/// Takes a name that nothing has yet.
+pub fn Editor.new_name(mut e: Editor, wanted: str) -> str {
+    let out = "$wanted"
+    while !e.names.insert(out.clone()) { out = "${out}_" }
+    out
+}
+
+pub fn Editor.add(mut e: Editor, op: synth.ir.Op, ty: synth.ir.Type, args: Vec<u64>) -> u64 {
+    e.module.nodes.push(synth.ir.Node { op: op.clone(), ty, args: args.clone(), from: e.from.clone() })
+    e.module.nodes.len() - 1
+}
+
+pub fn Editor.bit(mut e: Editor, op: synth.ir.Plain, args: Vec<u64>) -> u64 { e.add(.Plain(op), synth.ir.Type.bit(), args) }
+
+pub fn word(width: u64) -> synth.ir.Type { .Data { signed: false, width } }
+
+/// Bits `low` and up of a node, `width` of them.
+pub fn Editor.part(mut e: Editor, i: u64, low: u64, width: u64) -> u64 {
+    if e.module.nodes[i].ty.width() == width { return i }
+    e.add(.Slice { low }, word(width), [i])
+}
+
+/// Extends or cuts an unsigned value.
+pub fn Editor.resize(mut e: Editor, i: u64, width: u64) -> u64 {
+    if e.module.nodes[i].ty == word(width) { i } else { e.add(.Plain(.Wrap), word(width), [i]) }
+}
+
+pub fn Editor.number(mut e: Editor, value: u64, width: u64) -> u64 { e.add(.Const { value: std.bigint.BigInt.from_u64(value) }, word(width), []) }
+
+/// Whether any of these is true.
+pub fn Editor.any_of(mut e: Editor, of: Vec<u64>) -> u64 {
+    if of.is_empty() { e.number(0, 1) } else if of.len() == 1 { of[0] } else { e.bit(.Or, of) }
+}
+
+/// Joins the parts of a value, highest first.
+pub fn Editor.concat(mut e: Editor, parts: Vec<u64>) -> u64 {
+    if parts.len() == 1 { return parts[0] }
+    let width: u64 = 0
+    for p in parts { width += e.module.nodes[p].ty.width() }
+    e.add(.Plain(.Concat), word(width), parts)
+}
+
+/// How many bits the address of a word has, counting from 0.
+pub fn address_bits(words: u64) -> u64 { std.num.max(1, std.bigint.BigInt.from_u64(words - 1).bit_len()) }
+
+/// Which word an address names, counting from 0. It only has to be right for addresses that the
+/// memory has, because reading any other gives `any`. That makes the higher bits unnecessary.
+pub fn Editor.position(mut e: Editor, address: u64, first: u64, words: u64) -> u64 {
+    let width = address_bits(words)
+    let offset = first % (1 << width)
+    if offset == 0 { return if e.module.nodes[address].ty.width() <= width { address } else { e.part(address, 0, width) } }
+    let own = std.num.max(e.module.nodes[address].ty.width(), width) + 1
+    let terms: Vec<synth.ir.Term> = [
+        synth.ir.Term { negative: false, left: .Arg(0), right: .None },
+        synth.ir.Term { negative: true, left: .Lit(std.bigint.BigInt.from_u64(offset)), right: .None },
+    ]
+    let exact = e.add(.Sum { terms }, .Data { signed: true, width: own }, [address])
+    e.add(.Plain(.Wrap), word(width), [exact])
+}

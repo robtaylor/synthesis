@@ -15,7 +15,7 @@ Take the prototype from single modules to a design such as Gemmini or the small 
 ## Where things stand (2026-12-29)
 
 - WS1 is done, and routing confirmed it.
-- WS2 has memories in the IR, the importer and the mapper, which builds them from flops. RTL can also instantiate RAM macros, with timing from Liberty.
+- WS2 is done, apart from a few later items. Memories become flops or RAM macros, and RTL can also instantiate macros.
 - Of the 250 circuits in LogikBench, 186 import, up from 147. None of the others fails because of a memory. Most of them use gate primitives, which the importer rejects.
 - The importer flattens every design, and nothing is cached.
 
@@ -74,13 +74,14 @@ We also tried keeping an inner select apart if it's ready before the condition a
 
 ### WS2 — Memories
 
-**Status:** In progress. Memories work from RTL to netlist, built from flops. So do RAM macros that the RTL instantiates.
+**Status:** Done on 2026-12-29, apart from what's marked as later. Memories work from RTL to netlist, built from flops or from RAM macros.
 
 - Done: add memories to the IR, with ports, masks and the result of reading and writing one address at once. See [Decision 0003](../architecture/decisions/0003-a-memory-owns-its-writes-and-reads-are-not-clocked.md).
 - Done: recognise them in the importer. The RAMs that LogikBench takes from `lambdalib` are ordinary RTL, so they go the same way.
 - Done: treat RAM macros as black boxes with timing from Liberty. See [Decision 0004](../architecture/decisions/0004-an-instance-has-named-pins-and-no-meaning-of-its-own.md).
-- Next: choose between macros, flops and latches from the technology model.
+- Done: choose between macros and flops, from descriptions of the macros and the area of each. See [Decision 0005](../architecture/decisions/0005-describe-a-ram-macro-with-ordinary-rtl.md).
 - Later: arrays with several dimensions as one memory.
+- Later: memories built from latches, and macros with test pins.
 
 We simulated the 39 circuits that newly import against their RTL with `importer/tests/check_logikbench.py`, and 37 match. The other two, `koios/lstm` and `koios/spmv`, access words past the end of an array. Verilator wraps those writes, and the standard ignores them. Both match once the RTL guards such accesses.
 
@@ -94,6 +95,8 @@ After routing, over five runs of each, ours was clearly faster and the areas ove
 |---|---|---|---|
 | Delay | 949 ps (933 to 981) | 1025 ps (1009 to 1073) | 0.93 |
 | Area without the RAMs | 1490 (1285 to 1646) | 1416 (1400 to 1528) | 1.05 |
+
+With a description of the ASAP7 RAM `fakeram7_256x32`, whose area is 344, two single-port RAMs of LogikBench with 1024 words of 16 bits (`ramspwf` and `ramspnc`) become four macros each, with about 20 of area around them. A memory of 256 by 32 bits took an area of 5273 when it was built from flops with one quick recipe. Our estimate for that is about 4500. The two memories in `cache` stay flops, because one reads and writes different addresses at once, and the other has no register behind the read.
 
 **Exit criteria:**
 
