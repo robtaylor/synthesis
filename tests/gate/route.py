@@ -1,6 +1,7 @@
 """Place and route netlists from compare_yosys.py with OpenROAD-flow-scripts, and compare the results.
 
-    python3 tests/gate/route.py DIRECTORY [--runs 5] [--jobs 3] [--platform asap7] [--utilization 50] [--equal-speed]
+    python3 tests/gate/route.py DIRECTORY [--runs 5] [--jobs 3] [--platform asap7] [--utilization 50]
+        [--equal-speed]
 
 DIRECTORY is what compare_yosys.py got as `--keep`. The flow runs in Docker. Each netlist is routed several
 times with different random seeds, because a single run is noisy. For Yosys, each run takes another of its
@@ -19,15 +20,47 @@ import statistics
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from pathlib import Path
 
-# The latency that the designs in OpenROAD-flow-scripts assume for a small clock tree. Ports get it too, so that
-# paths from and to them are comparable with the ones between registers.
-LATENCY = 36
+
+@dataclass(frozen=True)
+class Platform:
+    """What differs between the platforms of OpenROAD-flow-scripts. All of their libraries have to use ps."""
+
+    # The latency assumed for a small clock tree. Ports get it too, so that paths from and to them are comparable
+    # with the ones between registers.
+    latency: float
+    # Designs with less cell area than this get a sparser die, because their rows are too short to fill well.
+    small: float
+    # How many fF the library's unit of capacitance has, because the constraints use that unit.
+    capacitance: float = 1
+    # Whether the flow's area of standard cells has fill and tap cells in it, because their LEF class doesn't tell.
+    counts_fill: bool = False
+    # More lines for the flow's configuration.
+    settings: str = ""
+
+
+PLATFORMS = {
+    # The latency is what the flow's own designs assume.
+    "asap7": Platform(latency=36, small=30),
+    # One flavour of cells, which has to match the library that the netlists were made for. The latency is what the
+    # clock tree of `sums` gets. The platform has no extraction rules, so the final delay uses the wires of the
+    # global router.
+    "gt2n": Platform(
+        latency=90,
+        small=8,
+        capacitance=1000,
+        counts_fill=True,
+        settings="""export GT2N_USE_W = w13
+export GT2N_USE_VT = svt
+export MAX_ROUTING_LAYER = M7
+""",
+    ),
+}
 TOOLS = ("ours", "yosys")
 SECONDS = 3000
-# Designs with less cell area than this get a sparser die, because their rows are too short to fill well.
-SMALL = 30
+# The utilization of small designs, in percent.
 SPARSE = 20
 
 
@@ -48,14 +81,17 @@ def summarize(
     }
 
 
-def constraints(summary: dict, period: float) -> str:
+def constraints(platform: Platform, summary: dict, period: float) -> str:
     clocks = summary["clocks"]
-    lines = [f"create_clock -name io -period {period}", f"set_clock_latency {LATENCY} [get_clocks io]"]
+    load = summary["load"]
+    if platform.capacitance != 1:
+        load = f"{float(load) / platform.capacitance:.6g}"
+    lines = [f"create_clock -name io -period {period}", f"set_clock_latency {platform.latency} [get_clocks io]"]
     inputs = "[all_inputs]"
     if clocks:
         lines += [
             f"create_clock -name c -period {period} [get_ports {{{' '.join(clocks)}}}]",
-            f"set_clock_latency {LATENCY} [get_clocks c]",
+            f"set_clock_latency {platform.latency} [get_clocks c]",
         ]
         inputs = "[all_inputs -no_clocks]"
     return "\n".join(
@@ -64,7 +100,7 @@ def constraints(summary: dict, period: float) -> str:
             f"set_input_delay 0 -clock io {inputs}",
             "set_output_delay 0 -clock io [all_outputs]",
             f"set_driving_cell -lib_cell {summary['driver']} {inputs}",
-            f"set_load {summary['load']} [all_outputs]",
+            f"set_load {load} [all_outputs]",
             f"set_false_path -hold -from {inputs}",
             "set_false_path -hold -to [all_outputs]\n",
         ]
@@ -73,10 +109,11 @@ def constraints(summary: dict, period: float) -> str:
 
 def route(options: argparse.Namespace, design: Path, summary: dict, tool: str, seed: int) -> dict:
     """The metrics of one run, or its error."""
+    platform = PLATFORMS[options.platform]
     work = design / summary.get("folder", "route") / f"{tool}-{seed}"
     netlists = summary["netlists"][tool]
     period = round(options.tightness * min(summary["delays"].values()), 1)
-    utilization = min(options.utilization, SPARSE) if summary["area"] < SMALL else options.utilization
+    utilization = min(options.utilization, SPARSE) if summary["area"] < platform.small else options.utilization
     # The flow has the abstract views of its own macros, under the same name.
     macros = [Path(f).stem for f in summary.get("macros", [])]
     views = "".join(
@@ -100,8 +137,8 @@ export PLACE_DENSITY_LB_ADDON = 0.20
 export GPL_RANDOM_SEED = {seed}
 export GRT_SEED = {seed}
 export OR_SEED = {seed}
-{views if macros else ""}""",
-        "constraint.sdc": constraints(summary, period),
+{platform.settings}{views if macros else ""}""",
+        "constraint.sdc": constraints(platform, summary, period),
         "netlist.v": (design / netlists[seed % len(netlists)]).read_text(),
     }
     same = work.exists() and all((work / n).exists() and (work / n).read_text() == t for n, t in inputs.items())
@@ -132,10 +169,10 @@ export OR_SEED = {seed}
     slack = metrics["finish__timing__setup__ws"]
     if slack >= 0:
         return {"error": f"met the clock of {period}, so the delay means nothing"}
-    return {
-        "delay": period - slack,
-        "area": metrics["finish__design__instance__area__stdcell"],
-    }
+    area = metrics["finish__design__instance__area__stdcell"]
+    if platform.counts_fill:
+        area -= metrics["finish__design__instance__area__class:other"]
+    return {"delay": period - slack, "area": area}
 
 
 def spread(values: list[float]) -> str:
@@ -150,7 +187,7 @@ def clearly_faster(a: list[float], b: list[float]) -> bool:
 def add_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--runs", type=int, default=5)
     parser.add_argument("--jobs", type=int, default=5)
-    parser.add_argument("--platform", default="asap7")
+    parser.add_argument("--platform", choices=PLATFORMS, default="asap7")
     parser.add_argument("--utilization", type=int, default=50)
     parser.add_argument("--corner", default="TC", help="has to match the libraries that the netlists were made for")
     parser.add_argument(
