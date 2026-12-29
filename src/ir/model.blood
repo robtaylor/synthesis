@@ -11,6 +11,7 @@ pub enum Type {
     Clock
     Reset { active_low: bool }
     Memory { width: u64, words: u64 }
+    Instance
     /// Not inferred yet, or can't be because the node is malformed.
     Unknown
 }
@@ -63,6 +64,15 @@ pub struct Memory {
     pub init: Option<Vec<std.bigint.BigInt>>
 }
 
+/// The node's `args` hold what drives each input.
+pub struct Instance {
+    pub name: str
+    /// The module or library cell.
+    pub of: str
+    /// The name of each input.
+    pub inputs: Vec<str>
+}
+
 @derive(Copy)
 pub struct WritePort {
     pub clock: u64
@@ -102,6 +112,9 @@ pub enum Op {
     Onehot { fact: u64 }
     Reg { reg: Register }
     Mem { mem: Memory }
+    Inst { inst: Instance }
+    /// An output of the instance in `args`, by name.
+    Pin { name: str }
     Plain { op: Plain }
 }
 
@@ -174,6 +187,7 @@ pub fn Type.text(t: Type) -> str {
         .Clock => "clock"
         .Reset { active_low } => if active_low { "reset low" } else { "reset high" }
         .Memory { width, words } => "a memory of $words words of $width bits"
+        .Instance => "an instance"
         .Unknown => "unknown"
     }
 }
@@ -186,8 +200,9 @@ pub fn Type.width(t: Type) -> u64 {
 
 pub fn Op.is_reg(op: Op) -> bool { op is .Reg { .. } }
 
-/// Registers and memories. Their operands only matter at the next clock edge.
-pub fn Op.holds_state(op: Op) -> bool { op is .Reg { .. } | .Mem { .. } }
+/// Registers, memories and instances. Nothing is known about when an instance uses its operands, so it's treated
+/// as if they only matter at the next clock edge, like those of the others.
+pub fn Op.holds_state(op: Op) -> bool { op is .Reg { .. } | .Mem { .. } | .Inst { .. } }
 
 pub fn Op.is_input(op: Op) -> bool { op is .Input { .. } }
 

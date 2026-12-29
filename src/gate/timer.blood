@@ -35,8 +35,7 @@ priv struct Drive {
     paths: Vec<synth.tech.Path>
     /// Where the paths of each input start in `paths`, and where the last ones end.
     starts: Vec<u64>
-    /// The setup arcs at the data or enable pin.
-    setups: Vec<u64>
+    /// The data or enable pin.
     data: u64
     pub area: f64
 }
@@ -56,6 +55,12 @@ pub struct Timer {
     pub sinks: Vec<Vec<(u64, u64)>>
     /// How many output ports each net feeds.
     pub ports: Vec<u64>
+    /// The macro cell and pin that drives each net, if one does.
+    launches: Vec<Option<(u64, u64)>>
+    /// The macro cells and pins that each net feeds, apart from clocks.
+    captures: Vec<Vec<(u64, u64)>>
+    /// The part of each load that never changes: ports and macros.
+    pub fixed_loads: Vec<f64>
     is_clock: Vec<bool>
     is_input: Vec<bool>
     /// Instances with drivers first. Flops come before everything they drive.
@@ -67,10 +72,9 @@ pub struct Timer {
 priv fn Drive.new(m: synth.tech.Model, part: Part, x: synth.tech.Match) -> Drive {
     let c = m.library.cells[x.cell]
     let data = if part is .Gate { 0 } else { x.pins[1] }
-    let setups: Vec<u64> = if part is .Gate { [] } else { [k for k in 0..c.pins[data].arcs.len() if c.pins[data].arcs[k].kind is .Setup(_)] }
     let paths = c.paths(x.output, x.pins)
     let starts = [paths.find_index { p => p.input >= k } ?? paths.len() for k in 0..x.pins.len() + 1]
-    Drive { cell: x.cell, loads: [c.pins[p].capacitance for p in x.pins], paths: move paths, starts, setups, data, area: c.area }
+    Drive { cell: x.cell, loads: [c.pins[p].capacitance for p in x.pins], paths: move paths, starts, data, area: c.area }
 }
 
 /// The output of a cell, for its inputs and a load.
@@ -110,14 +114,35 @@ priv fn Drive.limits(d: Drive, k: u64, input: Wave, load: f64, rise_limit: f64, 
 
 /// The time that data must be ready before the clock.
 priv fn Drive.setup(d: Drive, m: synth.tech.Model, input: Wave) -> (f64, f64) {
-    let pin = m.library.cells[d.cell].pins[d.data]
-    let (rise, fall) = (0.0f64, 0.0f64)
-    for k in 0..d.setups.len() {
-        let a = pin.arcs[d.setups[k]]
-        if a.check(.Rise, 0.0, input.rise_slew) is .Some(t) { rise = if k == 0 { t } else { std.num.max(rise, t) } }
-        if a.check(.Fall, 0.0, input.fall_slew) is .Some(t) { fall = if k == 0 { t } else { std.num.max(fall, t) } }
+    worst_setup(m.library.cells[d.cell].pins[d.data], input)
+}
+
+/// The longest setup time of each edge at a pin, or 0 if it has none. It can be negative.
+priv fn worst_setup(pin: synth.tech.Pin, input: Wave) -> (f64, f64) {
+    let (rise, fall) = (NEVER, NEVER)
+    for a in pin.arcs {
+        if !(a.kind is .Setup(_)) { continue }
+        if a.check(.Rise, 0.0, input.rise_slew) is .Some(t) { rise = std.num.max(rise, t) }
+        if a.check(.Fall, 0.0, input.fall_slew) is .Some(t) { fall = std.num.max(fall, t) }
     }
-    (rise, fall)
+    (if rise <= NEVER { 0.0 } else { rise }, if fall <= NEVER { 0.0 } else { fall })
+}
+
+/// What an output pin of a macro does after its clock edge.
+priv fn launch_wave(c: synth.tech.Cell, pin: u64, load: f64) -> Wave {
+    let out = Wave { rise: NEVER, fall: NEVER, rise_slew: 0.0, fall_slew: 0.0 }
+    for k in 0..c.pins[pin].arcs.len() {
+        if !(c.pins[pin].arcs[k].kind is .Launch(_)) { continue }
+        if c.timing(pin, k, .Rise, 0.0, load) is .Some(t) {
+            out.rise = std.num.max(out.rise, t.delay)
+            out.rise_slew = std.num.max(out.rise_slew, t.slew)
+        }
+        if c.timing(pin, k, .Fall, 0.0, load) is .Some(t) {
+            out.fall = std.num.max(out.fall, t.delay)
+            out.fall_slew = std.num.max(out.fall_slew, t.slew)
+        }
+    }
+    out
 }
 
 /// A timer for a netlist. It has no times until `update`.
@@ -136,12 +161,15 @@ pub fn Timer.new(n: Netlist, m: synth.tech.Model, move around: Surroundings) -> 
         driver: []
         sinks: []
         ports: []
+        launches: []
+        captures: []
+        fixed_loads: []
         is_clock: []
         is_input: []
         order: []
         worst: 0.0
     }
-    t.connect(n)
+    t.connect(n, m)
     t
 }
 
@@ -169,12 +197,12 @@ pub fn Timer.restore(mut t: Timer, x: Times) {
 
 /// Catches up with new nets or instances.
 pub fn Timer.rebuild(mut t: Timer, n: Netlist, m: synth.tech.Model) {
-    t.connect(n)
+    t.connect(n, m)
     t.update(n, m)
 }
 
 /// Works out what drives what. Needed after nets or instances change, but not after sizing.
-pub fn Timer.connect(mut t: Timer, n: Netlist) {
+pub fn Timer.connect(mut t: Timer, n: Netlist, m: synth.tech.Model) {
     t.driver = Vec.filled(n.nets, NOBODY)
     t.sinks = [[] for _ in 0..n.nets]
     t.ports = Vec.filled(n.nets, 0u64)
@@ -182,6 +210,24 @@ pub fn Timer.connect(mut t: Timer, n: Netlist) {
     t.is_input = Vec.filled(n.nets, false)
     for p in n.ports {
         for x in p.nets { if p.is_input { t.is_input[x] = true } else { t.ports[x] += 1 } }
+    }
+    t.launches = Vec.filled(n.nets, .None)
+    t.captures = [[] for _ in 0..n.nets]
+    t.fixed_loads = [t.ports[x].to_f64() * t.around.load for x in 0..n.nets]
+    for x in n.macros {
+        let c = m.library.cells[x.cell]
+        for p in 0..x.nets.len() {
+            let .Some(net) = x.nets[p] else { continue }
+            if c.pins[p].direction is .Output {
+                t.launches[net] = .Some((x.cell, p))
+                continue
+            }
+            t.fixed_loads[net] += c.pins[p].capacitance
+            if c.pins[p].clock_edge is .None { t.captures[net].push((x.cell, p)) } else if net > ONE {
+                // A clock that's tied off shares its net with other constants.
+                t.is_clock[net] = true
+            }
+        }
     }
     let waiting = Vec.filled(n.instances.len(), 0u64)
     for i in 0..n.instances.len() {
@@ -217,6 +263,7 @@ priv fn Timer.wave_at(t: Timer, n: Netlist, m: synth.tech.Model, net: u64, load:
     let ideal = Wave { rise: 0.0, fall: 0.0, rise_slew: 0.0, fall_slew: 0.0 }
     if t.is_clock[net] { return ideal }
     if t.driver[net] == NOBODY {
+        if t.launches[net] is .Some(from) { return launch_wave(m.library.cells[from.0], from.1, load) }
         // A constant never switches.
         if !t.is_input[net] { return Wave { rise: NEVER, fall: NEVER, rise_slew: 0.0, fall_slew: 0.0 } }
         let loaded = t.port_driver.wave([ideal], load)
@@ -229,7 +276,7 @@ priv fn Timer.wave_at(t: Timer, n: Netlist, m: synth.tech.Model, net: u64, load:
 
 /// Recomputes everything for the current sizes.
 pub fn Timer.update(mut t: Timer, n: Netlist, m: synth.tech.Model) {
-    t.loads = [t.ports[x].to_f64() * t.around.load for x in 0..n.nets]
+    t.loads = t.fixed_loads.clone()
     for i in 0..n.instances.len() {
         let x = n.instances[i]
         for k in 0..x.inputs.len() { t.loads[x.inputs[k]] += t.drives[x.family][x.size].loads[k] }
@@ -239,8 +286,13 @@ pub fn Timer.update(mut t: Timer, n: Netlist, m: synth.tech.Model) {
         let net = n.instances[i].output
         t.waves[net] = t.wave_at(n, m, net, t.loads[net])
     }
-    t.rise_limit = [if t.ports[x] > 0 && !t.is_clock[x] { t.around.period } else { ALWAYS } for x in 0..n.nets]
-    t.fall_limit = t.rise_limit.clone()
+    t.rise_limit = Vec.filled(n.nets, ALWAYS)
+    t.fall_limit = Vec.filled(n.nets, ALWAYS)
+    for x in 0..n.nets {
+        if t.is_clock[x] { continue }
+        let (rise, fall) = t.end_limits(m, x, t.waves[x])
+        t.lower_limit(x, rise, fall)
+    }
     for i in 0..n.instances.len() {
         let x = n.instances[i]
         if n.is_gate(i) { continue }
@@ -258,6 +310,24 @@ pub fn Timer.update(mut t: Timer, n: Netlist, m: synth.tech.Model) {
     }
     t.worst = ALWAYS
     for x in 0..n.nets { t.worst = std.num.min(t.worst, t.slack(x)) }
+}
+
+/// The latest that each edge of a net may arrive for the ports and macros that it feeds, if it has wave `w`.
+priv fn Timer.end_limits(t: Timer, m: synth.tech.Model, net: u64, w: Wave) -> (f64, f64) {
+    let (rise, fall) = if t.ports[net] > 0 { (t.around.period, t.around.period) } else { (ALWAYS, ALWAYS) }
+    for x in t.captures[net] {
+        let pin = m.library.cells[x.0].pins[x.1]
+        let (rise_setup, fall_setup) = worst_setup(pin, w)
+        rise = std.num.min(rise, t.around.period - rise_setup)
+        fall = std.num.min(fall, t.around.period - fall_setup)
+    }
+    (rise, fall)
+}
+
+/// The slack at the ports and macros that a net feeds, if it had wave `w`.
+priv fn Timer.end_slack(t: Timer, m: synth.tech.Model, net: u64, w: Wave) -> f64 {
+    let (rise, fall) = t.end_limits(m, net, w)
+    slack_of(w, rise, fall)
 }
 
 priv fn Timer.lower_limit(mut t: Timer, net: u64, rise: f64, fall: f64) {
@@ -303,7 +373,7 @@ pub fn Timer.slack_with(t: Timer, n: Netlist, m: synth.tech.Model, i: u64, size:
         let w = t.wave_at(n, m, net, t.loads[net] + then.loads[k] - now.loads[k])
         inputs.push(w)
         if t.is_clock[net] { continue }
-        if t.ports[net] > 0 { worst = std.num.min(worst, slack_of(w, t.around.period, t.around.period)) }
+        worst = std.num.min(worst, t.end_slack(m, net, w))
         // With many sinks, one more or less hardly changes the slew, so the limit from before will do.
         if t.sinks[net].len() > 12 {
             worst = std.num.min(worst, t.slack(net) + std.num.min(t.waves[net].rise - w.rise, t.waves[net].fall - w.fall))
@@ -317,7 +387,7 @@ pub fn Timer.slack_with(t: Timer, n: Netlist, m: synth.tech.Model, i: u64, size:
     }
     if t.is_clock[x.output] || worst <= enough { return worst }
     let out = then.wave(inputs, t.loads[x.output])
-    if t.ports[x.output] > 0 { worst = std.num.min(worst, slack_of(out, t.around.period, t.around.period)) }
+    worst = std.num.min(worst, t.end_slack(m, x.output, out))
     if t.sinks[x.output].len() > 12 { return std.num.min(worst, slack_of(out, t.rise_limit[x.output], t.fall_limit[x.output])) }
     for s in t.sinks[x.output] { worst = std.num.min(worst, t.sink_slack(n, m, s, out)) }
     worst

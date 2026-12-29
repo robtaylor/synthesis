@@ -223,9 +223,9 @@ test "the same quantity in any unit is the same number" {
     }
 }
 
-test "files that measure slews differently can't be mixed" {
+test "files that measure delays differently can't be mixed" {
     let l = library(gate("a", 1, "A", "A"))?
-    let other = "library (b) { slew_lower_threshold_pct_rise : 10; ${gate("b", 1, "A", "A")} }"
+    let other = "library (b) { input_threshold_pct_rise : 40; ${gate("b", 1, "A", "A")} }"
     let refused = try {
         l.add(other)?
         false
@@ -266,4 +266,43 @@ test "cells are avoided by name, with wildcards" {
     let l = library(std.text.join([gate(n, 1, "A", "!A") for n in ["INVx1", "INVxp5", "SDFx1", "x1INV"]], "\n"))?
     l.avoid(["*xp*", "SDF*", "x1"])
     assert [c.name.clone() for c in l.cells if c.dont_use] == ["INVxp5", "SDFx1"]
+}
+
+/// A RAM whose slews are measured from 20% to 80%, or from other thresholds.
+priv fn ram(thresholds: str) -> str {
+    let kinds = "type (word) { bit_from : 3; bit_to : 0; } type (place) { bit_from : 0; bit_to : 1; }"
+    let template = "lu_table_template (t) { variable_1 : input_net_transition; variable_2 : total_output_net_capacitance; index_1 (\"0.01, 0.03\"); index_2 (\"0.001, 0.003\"); }"
+    let grid = "values (\"0.1, 0.2\", \"0.3, 0.4\");"
+    let arc = "timing () { related_pin : \"c\"; timing_type : falling_edge; cell_rise (t) { $grid } rise_transition (t) { $grid } }"
+    let bus = "bus (q) { bus_type : word; direction : output; $arc pin (q[2:1]) { capacitance : 0.002; } }"
+    let address = "bus (a) { bus_type : place; direction : input; capacitance : 0.001; }"
+    "library (r) { capacitive_load_unit (1, pf); $thresholds $kinds $template cell (ram) { area : 5; memory () { type : ram; } pin (c) { direction : input; } $bus $address } }"
+}
+
+test "a bus has every bit of its type, and its pins can add to it" {
+    let l = Library.new()
+    l.add(ram(""))?
+    let c = l.cells[0]
+    let q = c.port("q") ?? []
+    std.test.assert_eq("lowest first", [c.pins[p].name.clone() for p in q], ["q[0]", "q[1]", "q[2]", "q[3]"].to_vec())
+    std.test.assert_eq("capacitances", [c.pins[p].capacitance for p in q], [0.0f64, 2.0, 2.0, 0.0].to_vec())
+    std.test.assert_eq("arcs", [c.pins[p].arcs.len() for p in q], [1u64, 1, 1, 1].to_vec())
+    // This one counts up in its declaration, so the last bit is number 1.
+    std.test.assert_eq("ascending", [c.pins[p].name.clone() for p in c.port("a") ?? []], ["a[1]", "a[0]"].to_vec())
+    assert c.pins[c.pin("c") ?? 99].clock_edge is .Some(.Fall)
+    assert c.pins[c.pin("a[0]") ?? 99].clock_edge is .None
+    assert std.text.contains(stubs(l), "output [3:0] q")
+    assert std.text.contains(stubs(l), "(* clock *) input c")
+}
+
+test "slews are converted to how the first file measures them" {
+    // From 20-80% to 10-90%, a slew is 80/60 times as long. Delays stay as they are.
+    let l = Library.new()
+    l.add("library (first) { slew_lower_threshold_pct_rise : 10; slew_upper_threshold_pct_rise : 90; slew_lower_threshold_pct_fall : 10; slew_upper_threshold_pct_fall : 90; }")?
+    l.add(ram(""))?
+    let c = l.cells[0]
+    let pin = c.pin("q[0]") ?? 99
+    let t = c.timing(pin, 0, .Rise, 10.0 * 80.0 / 60.0, 1.0) ?? Timing { delay: 0.0, slew: 0.0, is_measured: false }
+    assert (t.delay - 100.0).abs() < 1.0e-6
+    assert (t.slew - 100.0 * 80.0 / 60.0).abs() < 1.0e-6
 }

@@ -31,7 +31,9 @@ Mapping turns a checked module into a sized netlist of library cells in Verilog,
 - Protecting clock-domain crossings. The [specification](../spec/ir-text-format.md) says logic that feeds a crossing can't be restructured, but all logic goes to ABC together. An inverter can also end up between two synchronizer flops. `synth check` lists the crossings.
 - Keeping the logic on asynchronous resets free of glitches, for the same reason.
 - Choosing between clocks, which stops with an error at the RTL line.
-- RAM macros. Every memory is built from flops, and one that's written on two clocks is an error.
+- Choosing RAM macros. A memory in the RTL is always built from flops, and one that's written on two clocks is an error. Only macros that the RTL instantiates are used.
+- Macros with a combinational path, such as a RAM with an asynchronous read. They stop with an error.
+- Telling ABC when the outputs of a macro arrive. It restructures the logic after a RAM as if the data were there from the start of the cycle. Sizing does know.
 - Modules other than the first in the file.
 
 ## Lowering
@@ -55,6 +57,24 @@ A register that needs a flop the library lacks can store its inverse, use the ot
 ## Memories
 
 `build_memories` runs before lowering. It turns each word into a register, or into one register for each part that has its own enable, and each read into an `index` over the words. A ROM becomes constants. The words are named as in the RTL, such as `m[4]`, and parts add a number, such as `m[4].1` for the second byte. Rationale: [Decision 0003](decisions/0003-a-memory-owns-its-writes-and-reads-are-not-clocked.md).
+
+## Macros
+
+`macros.blood` matches each `inst` with a cell in the library before anything is lowered. Rationale: [Decision 0004](decisions/0004-an-instance-has-named-pins-and-no-meaning-of-its-own.md). It stops with an error if:
+
+- the cell or a port doesn't exist, or a port has another width or direction
+- an input isn't connected
+- a clock pin gets something that the IR doesn't call a clock, unless it's a constant, or a clock goes to a pin that samples data
+- the cell has a combinational path, or can switch an output off
+- the library doesn't say when an output that's in use changes after a clock
+
+A data input without a setup time only gives a warning, because RAMs often have pins for settings that don't change.
+
+The bits on its inputs become outputs of the graph, and its outputs become inputs. The netlist holds macros apart from the other instances, because nothing ever resizes them. A macro always keeps its name from the RTL. A path can start at a macro's output, with the delay from its clock, and end at an input, with its setup time. Everything that feeds a macro counts as used.
+
+As with flops, a macro on the falling edge gets a full clock period, so a path between the two edges looks better than it is. Falling-edge RAMs are common enough for that to matter.
+
+Some RAM models give the same delay for any load. The first buffering pass therefore also limits the load on a macro's output to what the strongest buffer could drive.
 
 ## Registers that do nothing
 
@@ -105,6 +125,7 @@ synth map [--abc PROGRAM] [--period PS] [--dont-use NAMES] [--work DIR] [--recip
 `src/gate/gate_tests.blood` checks adders and sums of products against integer arithmetic, nested selects against choosing one at a time, graph files, clock-gate edges, and origin recovery on a small example. The scripts in `tests/gate/` need Liberty files, the importer, ABC and Yosys:
 
 - `check_netlists.py` simulates each netlist next to its RTL, and has Yosys prove it equivalent to the IR. Its cell models come from Yosys's own reading of the library. A proof that takes over 40 seconds counts as simulated only.
+  It treats macros as the importer's check does. `test_ram.lib` has a made-up RAM that works with any standard cells.
 - `check_origins.py` takes the right answers from the graph that `synth map` gives to ABC, so it tests recovery but not the lowering before it. It measures how many gates name the right line, and fails if a gate names none, if fewer than 98% of the gates with a known function are right, or if fewer than 95% of the new ones are near.
 - `compare_yosys.py` compares delay and area with Yosys and ABC, timed by OpenSTA. It also fails if our timer and OpenSTA differ by 1% or more. Both tools break ties by the order of things in their input, and that alone moved Yosys's delay on `sums` between 711 and 915 ps. So each tool runs five times with its input shuffled, and the median counts.
 - `route.py` places and routes the netlists that `compare_yosys.py` kept, using OpenROAD-flow-scripts in Docker, and compares the results over several random seeds. With `--equal-speed`, it uses the netlists of ours that only aimed for the speed of Yosys.

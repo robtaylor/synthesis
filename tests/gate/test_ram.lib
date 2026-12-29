@@ -1,0 +1,139 @@
+/* A made-up RAM with one write port and one read port, each with a clock. The numbers aren't from any process.
+   It measures slews from 20% to 80%, unlike some standard cells. */
+library (test_ram) {
+    delay_model : table_lookup;
+    time_unit : "1ns";
+    leakage_power_unit : "1nW";
+    capacitive_load_unit (1, pf);
+    slew_lower_threshold_pct_rise : 20; slew_upper_threshold_pct_rise : 80;
+    slew_lower_threshold_pct_fall : 20; slew_upper_threshold_pct_fall : 80;
+    lu_table_template (delays) {
+        variable_1 : input_net_transition; variable_2 : total_output_net_capacitance;
+        index_1 ("0.01, 0.2"); index_2 ("0.001, 0.05");
+    }
+    lu_table_template (checks) {
+        variable_1 : related_pin_transition; variable_2 : constrained_pin_transition;
+        index_1 ("0.01, 0.2"); index_2 ("0.01, 0.2");
+    }
+    type (word) { base_type : array; data_type : bit; bit_width : 8; bit_from : 7; bit_to : 0; downto : true; }
+    type (place) { base_type : array; data_type : bit; bit_width : 4; bit_from : 3; bit_to : 0; downto : true; }
+    cell (test_ram_16x8) {
+        area : 60;
+        interface_timing : true;
+        memory () { type : ram; address_width : 4; word_width : 8; }
+        pin (wclk) { direction : input; clock : true; capacitance : 0.002; }
+        pin (rclk) { direction : input; clock : true; capacitance : 0.002; }
+        pin (we) {
+            direction : input; capacitance : 0.001;
+            timing () {
+                related_pin : "wclk"; timing_type : setup_rising;
+                rise_constraint (checks) { values ("0.04, 0.044", "0.038, 0.042"); }
+                fall_constraint (checks) { values ("0.041, 0.045", "0.039, 0.043"); }
+            }
+            timing () {
+                related_pin : "wclk"; timing_type : hold_rising;
+                rise_constraint (checks) { values ("0.01, 0.014", "0.008, 0.012"); }
+                fall_constraint (checks) { values ("0.011, 0.015", "0.009, 0.013"); }
+            }
+        }
+        bus (waddr) {
+            bus_type : place; direction : input; capacitance : 0.001;
+            timing () {
+                related_pin : "wclk"; timing_type : setup_rising;
+                rise_constraint (checks) { values ("0.04, 0.044", "0.038, 0.042"); }
+                fall_constraint (checks) { values ("0.041, 0.045", "0.039, 0.043"); }
+            }
+            timing () {
+                related_pin : "wclk"; timing_type : hold_rising;
+                rise_constraint (checks) { values ("0.01, 0.014", "0.008, 0.012"); }
+                fall_constraint (checks) { values ("0.011, 0.015", "0.009, 0.013"); }
+            }
+        }
+        bus (wdata) {
+            bus_type : word; direction : input; capacitance : 0.001;
+            timing () {
+                related_pin : "wclk"; timing_type : setup_rising;
+                rise_constraint (checks) { values ("0.04, 0.044", "0.038, 0.042"); }
+                fall_constraint (checks) { values ("0.041, 0.045", "0.039, 0.043"); }
+            }
+            timing () {
+                related_pin : "wclk"; timing_type : hold_rising;
+                rise_constraint (checks) { values ("0.01, 0.014", "0.008, 0.012"); }
+                fall_constraint (checks) { values ("0.011, 0.015", "0.009, 0.013"); }
+            }
+        }
+        pin (re) {
+            direction : input; capacitance : 0.001;
+            timing () {
+                related_pin : "rclk"; timing_type : setup_rising;
+                rise_constraint (checks) { values ("0.04, 0.044", "0.038, 0.042"); }
+                fall_constraint (checks) { values ("0.041, 0.045", "0.039, 0.043"); }
+            }
+            timing () {
+                related_pin : "rclk"; timing_type : hold_rising;
+                rise_constraint (checks) { values ("0.01, 0.014", "0.008, 0.012"); }
+                fall_constraint (checks) { values ("0.011, 0.015", "0.009, 0.013"); }
+            }
+        }
+        bus (raddr) {
+            bus_type : place; direction : input; capacitance : 0.001;
+            timing () {
+                related_pin : "rclk"; timing_type : setup_rising;
+                rise_constraint (checks) { values ("0.04, 0.044", "0.038, 0.042"); }
+                fall_constraint (checks) { values ("0.041, 0.045", "0.039, 0.043"); }
+            }
+            timing () {
+                related_pin : "rclk"; timing_type : hold_rising;
+                rise_constraint (checks) { values ("0.01, 0.014", "0.008, 0.012"); }
+                fall_constraint (checks) { values ("0.011, 0.015", "0.009, 0.013"); }
+            }
+        }
+        bus (rdata) {
+            bus_type : word; direction : output; max_capacitance : 0.05;
+            pin (rdata[7:0]) {
+                timing () {
+                    related_pin : "rclk"; timing_type : rising_edge; timing_sense : non_unate;
+                    cell_rise (delays) { values ("0.150, 0.190", "0.170, 0.210"); }
+                    cell_fall (delays) { values ("0.160, 0.200", "0.180, 0.220"); }
+                    rise_transition (delays) { values ("0.010, 0.080", "0.012, 0.082"); }
+                    fall_transition (delays) { values ("0.011, 0.090", "0.013, 0.092"); }
+                }
+            }
+        }
+    }
+    /* Works on falling edges. Its types are its own, its bits count up, and its clock is a bus of one bit. */
+    cell (test_ram_4x2) {
+        area : 20;
+        interface_timing : true;
+        memory () { type : ram; address_width : 2; word_width : 2; }
+        type (pair) { base_type : array; data_type : bit; bit_width : 2; bit_from : 0; bit_to : 1; downto : false; }
+        type (single) { base_type : array; data_type : bit; bit_width : 1; bit_from : 0; bit_to : 0; downto : false; }
+        bus (clk) { bus_type : single; direction : input; capacitance : 0.002; pin (clk[0]) { clock : true; } }
+        bus (a) {
+            bus_type : pair; direction : input; capacitance : 0.001;
+            timing () {
+                related_bus_pins : "clk"; timing_type : setup_falling;
+                rise_constraint (checks) { values ("0.03, 0.034", "0.028, 0.032"); }
+                fall_constraint (checks) { values ("0.031, 0.035", "0.029, 0.033"); }
+            }
+        }
+        bus (d) {
+            bus_type : pair; direction : input; capacitance : 0.001;
+            timing () {
+                related_bus_pins : "clk"; timing_type : setup_falling;
+                rise_constraint (checks) { values ("0.03, 0.034", "0.028, 0.032"); }
+                fall_constraint (checks) { values ("0.031, 0.035", "0.029, 0.033"); }
+            }
+        }
+        bus (q) {
+            bus_type : pair; direction : output;
+            timing () {
+                related_bus_pins : "clk"; timing_type : falling_edge; timing_sense : non_unate;
+                cell_rise (delays) { values ("0.1, 0.3", "0.12, 0.32"); }
+                cell_fall (delays) { values ("0.11, 0.31", "0.13, 0.33"); }
+                rise_transition (delays) { values ("0.02, 0.2", "0.02, 0.2"); }
+                fall_transition (delays) { values ("0.02, 0.2", "0.02, 0.2"); }
+            }
+        }
+    }
+}

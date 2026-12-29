@@ -6,9 +6,9 @@
 
 ## Implementation status
 
-**Implemented:** one top-level module with its instances flattened, all synthesizable operators except division, registers with enables and one reset, structs, enums, arrays, memories, functions and loops.
+**Implemented:** one top-level module with its instances flattened, all synthesizable operators except division, registers with enables and one reset, structs, enums, arrays, memories, black boxes, functions and loops.
 
-**Rejected with an RTL location:** latches, combinational loops, arrays over 4,096 bits that can't be a memory, division, tristates, `inout` ports, black boxes, registers on both clock edges, registers with an asynchronous set and reset, and signals with several drivers that something reads.
+**Rejected with an RTL location:** latches, combinational loops, arrays over 4,096 bits that can't be a memory, division, tristates, `inout` ports, black boxes with parameters, registers on both clock edges, registers with an asynchronous set and reset, and signals with several drivers that something reads.
 
 **Not done:**
 
@@ -40,6 +40,8 @@ The name test exists because a clear and a synchronous reset look the same in RT
 
 An array becomes a `mem` if it has more than 4,096 bits, if an attribute such as `ram_style` asks for one, or if two processes can write the same element. Everything else becomes registers, and `--max-array-bits` moves the limit. An array that's reset or used as a whole can't be a memory. If it's also over the limit, it's an error. Our patch to `sv-elab` turns on its memory detection, and `wants_memory` makes this choice. Reading past the end of any array gives `any`, also for two-state types such as `bit`, where SystemVerilog says 0. Rationale: [Decision 0003](decisions/0003-a-memory-owns-its-writes-and-reads-are-not-clocked.md).
 
+A module becomes an `inst` if it's marked `(* blackbox *)` or named with `--blackboxed-module`. Its inputs keep their port names. An input is a clock if its port is marked `(* clock *)`, or if it's connected to a port that's a clock elsewhere in the design. That attribute only counts for the port right after it, as SystemVerilog defines. In the old style, it goes before the `input` line, and is missed if a separate `wire` line declares the same port. A clock input that's tied to a constant is passed on as data. Modules between `` `celldefine `` and `` `endcelldefine `` are black boxes too. One that nothing uses doesn't count as a top-level module. `synth stubs` writes such modules for the memories in a Liberty file. Rationale: [Decision 0004](decisions/0004-an-instance-has-named-pins-and-no-meaning-of-its-own.md).
+
 Older Verilog often shares one `integer i` between the loops of several processes. Each process then drives it, so a second driver is only an error if something reads the signal.
 
 A port used as both a clock and a reset becomes a clock, with explicit conversions for the reset.
@@ -59,6 +61,8 @@ Each node takes the source range of its expression. The logic of an `if` or `cas
 - Yosys proves them equivalent from its own reading of the RTL. This covers all values, but not clock edges or reset timing.
 - Icarus Verilog simulates them side by side with clocks and resets changing at random. This covers edges and reset timing.
 
+The proof turns the pins of a black box into ports, so it covers the logic around the box. The simulation uses the box's model from the RTL.
+
 `importer/tests/check_designs.py` does the same for 20 Ibex modules and `mock-alu`. A proof that takes over 40 seconds is reported as `part`, meaning the design was only simulated.
 
 `importer/tests/check_logikbench.py` imports the LogikBench circuits and simulates them with Verilator, without a proof. It compares every output and up to 1,000 registers, and says how many of their bits ever changed.
@@ -66,3 +70,5 @@ Each node takes the source range of its expression. The logic of an `if` or `cas
 ## Decisions behind this
 
 - [Decision 0001 — Separate synthesizer with its own two-level IR](decisions/0001-separate-synthesizer-with-its-own-two-level-ir.md)
+- [Decision 0003 — A memory owns its writes, and reads aren't clocked](decisions/0003-a-memory-owns-its-writes-and-reads-are-not-clocked.md)
+- [Decision 0004 — An instance has named pins and no meaning of its own](decisions/0004-an-instance-has-named-pins-and-no-meaning-of-its-own.md)

@@ -16,17 +16,19 @@ The technology model answers questions about a process, such as which cells comp
 - User overrides such as extra `dont_use` cells. OpenROAD-flow-scripts excludes some ASAP7 cells that Liberty doesn't mark.
 - Looking up flops, clock gates and adders by role. Passes read `Cell.role` for now.
 - Synchronous resets built into a flop. Such a cell is listed as unknown.
-- Bus pins written as a range, such as `pin (A[7:0])`, which memories use.
+- Choosing a RAM macro. The model has the pins and timing of each, but not what its enables do.
 
 ## Reading Liberty
 
-`liberty.blood` reads the file's structure and `library.blood` gives it meaning. A library can be split over several files, as ASAP7's is. Files that measure slew or delay at different thresholds can't be combined.
+`liberty.blood` reads the file's structure and `library.blood` gives it meaning. A library can be split over several files, as ASAP7's is. Files that measure delay at different thresholds can't be combined. If only the slew thresholds differ, by the same factor for both edges, as they do between ASAP7 and its RAMs, slews are converted to the way the first file measures them, taking each as part of a straight ramp.
 
 Times become picoseconds, capacitances femtofarads and leakage picowatts. The unit's power of ten joins a number's decimal text before it's read, so two files that differ only in their units give the same results to the last bit. Area stays as written, because Liberty gives it no unit.
 
 A cell's leakage is `cell_leakage_power` if the file has it. Otherwise it's the total over the supplies, averaged over the input values.
 
 A file that isn't valid Liberty is refused, with the line. A single cell that can't be read is kept with the role unknown and the reason, and the rest of the library still works.
+
+A `bus` has a pin for every bit of its type, even if the file only describes the whole. A pin can also be written as a range, such as `pin (A[7:0])`. A cell isn't read if a pin has no direction, or if a bus lists pins that aren't bits of its type.
 
 Power tables, CCS data and three-state enable arcs are skipped.
 
@@ -65,7 +67,7 @@ The edge caused by releasing a clear or preset is ignored, as in OpenSTA.
 
 ## Commands
 
-`synth cells` lists a library's cells with their roles. `synth delays` looks up delays for a file of queries, each a line of `CELL FROM TO SLEW LOAD` in picoseconds and femtofarads.
+`synth cells` lists a library's cells with their roles. `synth stubs` prints a Verilog declaration of each memory, so that RTL which uses one can be imported. `synth delays` looks up delays for a file of queries, each a line of `CELL FROM TO SLEW LOAD` in picoseconds and femtofarads.
 
 ## Tests
 

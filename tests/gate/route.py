@@ -31,9 +31,11 @@ SMALL = 30
 SPARSE = 20
 
 
-def summarize(top: str, clocks: list[str], netlists: dict, delays: dict, area: float, report: dict) -> dict:
+def summarize(
+    top: str, clocks: list[str], netlists: dict, delays: dict, area: float, report: dict, macros: list[str]
+) -> dict:
     """What `route` needs to know about a design. `netlists` and `delays` are by tool or version, `area` is the
-    largest one, and `report` comes from any of our netlists."""
+    largest one, `report` comes from any of our netlists, and `macros` are Liberty files."""
     return {
         "top": top,
         "clocks": clocks,
@@ -42,6 +44,7 @@ def summarize(top: str, clocks: list[str], netlists: dict, delays: dict, area: f
         "area": area,
         "driver": report["input_driver"][0],
         "load": report["output_load"][0],
+        "macros": macros,
     }
 
 
@@ -74,6 +77,14 @@ def route(options: argparse.Namespace, design: Path, summary: dict, tool: str, s
     netlists = summary["netlists"][tool]
     period = round(options.tightness * min(summary["delays"].values()), 1)
     utilization = min(options.utilization, SPARSE) if summary["area"] < SMALL else options.utilization
+    # The flow has the abstract views of its own macros, under the same name.
+    macros = [Path(f).stem for f in summary.get("macros", [])]
+    views = "".join(
+        f"export ADDITIONAL_{kind}S = {' '.join(f'$(PLATFORM_DIR)/{place}/{name}.{kind.lower()}' for name in macros)}\n"
+        for kind, place in (("LEF", "lef"), ("LIB", "lib/NLDM"))
+    )
+    # The default channel of 20 um between macros doesn't fit in a small core. The flow's own small designs use this.
+    views += "export RTLMP_MIN_CHANNEL_SIZE = 8 8\n"
     inputs = {
         "config.mk": f"""export PLATFORM = {options.platform}
 export DESIGN_NAME = {summary["top"]}
@@ -89,7 +100,7 @@ export PLACE_DENSITY_LB_ADDON = 0.20
 export GPL_RANDOM_SEED = {seed}
 export GRT_SEED = {seed}
 export OR_SEED = {seed}
-""",
+{views if macros else ""}""",
         "constraint.sdc": constraints(summary, period),
         "netlist.v": (design / netlists[seed % len(netlists)]).read_text(),
     }

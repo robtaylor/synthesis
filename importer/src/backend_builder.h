@@ -21,7 +21,7 @@ struct Unsupported : std::runtime_error {
 };
 
 struct Recorded {
-    enum Kind { Constants, Signal, Register, Unary, Binary, Demux, Select, BitSelect, Shift, Memory, Read } kind;
+    enum Kind { Constants, Signal, Register, Unary, Binary, Demux, Select, BitSelect, Shift, Memory, Read, Instance, Pin } kind;
     uint32_t width;
     slang::SourceRange source;
     std::vector<ir::Value> in = {};
@@ -55,6 +55,14 @@ struct Recorded {
 
     // Reads only. `in` is {address}.
     uint32_t memory = 0;
+
+    // Instances only, along with `name`. `in` has what drives each input.
+    std::string cell = {};
+    std::vector<std::string> ports = {};
+    std::vector<bool> is_clock = {};
+
+    // Pins only: an output of the instance recorded as this op. `name` is the port's.
+    uint32_t instance = 0;
 };
 
 // How sv-elab refers to a memory that was recorded.

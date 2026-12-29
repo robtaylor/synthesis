@@ -62,8 +62,11 @@ def convert(text: str, rename: str = "") -> str:
             body.append(f"assign {port} = {ref(t[2])};")
             continue
         v = values[t[0]]
-        if t[2] != "mem":
+        if t[2] not in ("mem", "inst"):
             wires.append(f"wire signed [{v.width}:0] {ref(t[0])};")
+        if t[2] == "inst":
+            body.append(instance(t[3:], values, pins_of(lines, t[0])))
+            continue
         body.append(define(t[0], t[2], t[3:], values, ports))
         if t[2] == "mem":
             wires.append(f"reg [{v.width - 1}:0] \\{t[3][1:-1]} [{v.words[0]}:{v.words[-1]}];")
@@ -83,7 +86,9 @@ def result_type(op: str, args: list[str], values: dict[str, Value]) -> Value | N
     if op == "mem":
         assert args[2] == "words"
         return Value("mem", int(args[1][1:]), words=range(int(args[3]), int(args[5]) + 1), name=args[0][1:-1])
-    if op in ("sum", "wrap", "shl", "shr", "slice", "const", "any"):
+    if op == "inst":
+        return Value("inst")
+    if op in ("sum", "wrap", "shl", "shr", "slice", "const", "any", "pin"):
         return parse_type(args)
     if op in ("eq", "ne", "lt", "le", "clock_level", "reset_level"):
         return Value("data")
@@ -134,6 +139,8 @@ def define(target: str, op: str, args: list[str], values: dict[str, Value], port
         expr = " ".join(a if a[0] in "%+-*" and not a[1:].isdigit() else ref(a) if a[0] == "%"
                         else literal(a, int(a).bit_length() + 2) for a in args[2:-1] if a != ",")
         return f"assign {out} = {expr};"
+    if op == "pin":
+        return f"assign {out}[{v.width}] = {f'{out}[{v.width - 1}]' if v.signed else 0};"
     if op == "wrap":
         return integer(ref(operands[0]))
     if op in ("eq", "ne", "lt", "le"):
@@ -169,6 +176,19 @@ def define(target: str, op: str, args: list[str], values: dict[str, Value], port
         assert m.kind == "mem" and not at.signed, "a read takes a memory and an unsigned address"
         return integer(f"{within(operands[1], m.words)} ? \\{m.name} [{bits(operands[1])}] : {m.width}'bx")
     raise ValueError(f"unknown operation {op}")
+
+
+def pins_of(lines: list[list[str]], target: str) -> list[tuple[str, str]]:
+    """The port and the value of each output of an instance."""
+    return [(t[5], t[0]) for t in lines if t[2:3] == ["pin"] and t[4] == target]
+
+
+def instance(args: list[str], values: dict[str, Value], pins: list[tuple[str, str]]) -> str:
+    name, of, cell, *rest = args
+    assert of == "of" and rest[0] == "[" and rest[-1] == "]"
+    inputs = [(rest[k], rest[k + 2]) for k in range(1, len(rest) - 1, 4)]
+    ports = [f".\\{port[1:-1]} ({ref(v)}[{values[v].width - 1}:0])" for port, v in inputs + pins]
+    return f"\\{cell[1:-1]} \\{name[1:-1]} ({', '.join(ports)});"
 
 
 def within(value: str, words: range) -> str:

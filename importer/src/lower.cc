@@ -66,6 +66,16 @@ public:
                 n.words = op.words;
                 n.low = op.first_address;
                 finish(i, {{add(std::move(n)), 0}});
+            } else if (op.kind == Recorded::Instance) {
+                Node n{Node::Inst, {}};
+                n.text = op.name;
+                n.cell = op.cell;
+                finish(i, {{add(std::move(n)), 0}});
+            } else if (op.kind == Recorded::Pin) {
+                Node n{Node::Pin, {false, op.width}};
+                n.text = op.name;
+                n.args = {results[op.instance][0].node}; // recorded just before its pins
+                finish(i, whole(add(std::move(n))));
             }
         }
         for (uint32_t i = 0; i < ops.size(); i++)
@@ -73,6 +83,8 @@ public:
                 lower_register(i);
             else if (ops[i].kind == Recorded::Memory)
                 lower_memory(i);
+            else if (ops[i].kind == Recorded::Instance)
+                lower_instance(i);
         std::vector<uint32_t> roots;
         std::vector<SourceId> port_sources;
         for (auto &o : recording.outputs) {
@@ -1190,6 +1202,32 @@ private:
         }
     }
 
+    void lower_instance(uint32_t i) {
+        const Recorded &op = ops[i];
+        at(op.source);
+        std::vector<uint32_t> args;
+        std::vector<ClockEdge> clocks;
+        std::vector<std::string> ports, clock_names;
+        for (size_t k = 0; k < op.in.size(); k++) {
+            Bits v = lower(op.in[k]);
+            // A clock that's tied off is how an unused port is switched off.
+            if (!op.is_clock[k] || (v.size() == 1 && v[0].is_const())) {
+                args.push_back(bits_node(v));
+                ports.push_back(op.ports[k]);
+                continue;
+            }
+            if (v.size() != 1)
+                throw Unsupported(op.source, "'" + op.name + "' needs one bit for its clock '" + op.ports[k] + "'");
+            clocks.push_back({v[0]});
+            clock_names.push_back(op.ports[k]);
+        }
+        ports.insert(ports.end(), clock_names.begin(), clock_names.end());
+        Node &n = nodes[results[i][0].node];
+        n.args = std::move(args);
+        n.clocks = std::move(clocks);
+        n.ports = std::move(ports);
+    }
+
     // --- Clocks and resets
 
     // Ports used as clocks, and as resets with their active level.
@@ -1235,6 +1273,9 @@ private:
                 if (is_clock || reset_ports.count(node))
                     node = convert({node, 0}, is_clock ? "clock_level" : "reset_level").node;
             };
+            // An instance takes any kind of signal as it is.
+            if (nodes[i].kind == Node::Inst)
+                continue;
             here = nodes[i].source;
             // Adding a node can move the others, so work on copies.
             auto args = nodes[i].args;
@@ -1265,7 +1306,8 @@ private:
         std::vector<bool> live(nodes.size());
         std::vector<uint32_t> work = roots;
         for (uint32_t i = 1; i < nodes.size(); i++)
-            if (nodes[i].kind == Node::Reg || nodes[i].kind == Node::Mem || nodes[i].kind == Node::Input)
+            if (nodes[i].kind == Node::Reg || nodes[i].kind == Node::Mem || nodes[i].kind == Node::Inst ||
+                nodes[i].kind == Node::Input)
                 work.push_back(i);
         while (!work.empty()) {
             uint32_t i = work.back();
@@ -1435,6 +1477,14 @@ private:
             }
             return out + "]";
         }
+        case Node::Inst: {
+            std::string out = "inst " + quote(n.text) + " of " + quote(n.cell) + " [";
+            for (size_t k = 0; k < n.ports.size(); k++)
+                out += (k ? ", " : "") + quote(n.ports[k]) + ": " +
+                       name(k < n.args.size() ? n.args[k] : n.clocks[k - n.args.size()].clock.node);
+            return out + "]";
+        }
+        case Node::Pin: return "pin " + n.type.text() + " " + list(n, 0, 1) + " " + quote(n.text);
         case Node::Constants: break;
         }
         return "";

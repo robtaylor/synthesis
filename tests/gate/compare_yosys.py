@@ -32,7 +32,7 @@ sys.path.insert(0, str(ROOT / "importer/tests"))
 
 from check import TIMED_OUT, run
 from check_designs import designs
-from check_netlists import map_report
+from check_netlists import has_macros, map_report, read
 from route import summarize
 
 PERIOD = 1_000_000
@@ -111,7 +111,9 @@ def yosys(
     """The delay and area of a Yosys netlist for each seed. A run that takes too long counts as infinitely bad."""
     avoided = " ".join(f"-dont_use {n}" for n in options.dont_use.split(",") if n)
     flops = next(f for f in options.liberty if re.search(r"^\s*ff\s*\(", read(f), re.MULTILINE))
-    liberty = " ".join(f"-liberty {f}" for f in options.liberty)
+    # ABC only maps logic, so it doesn't get the macros.
+    liberty = " ".join(f"-liberty {f}" for f in options.liberty if not has_macros(f))
+    areas = " ".join(f"-liberty {f}" for f in options.liberty)
     constraints = directory / "abc.constr"
     # Constants need cells, because routers don't take them.
     ties = "hilomap -singleton " + " ".join(
@@ -125,7 +127,7 @@ def yosys(
         "-p",
         (
             f"read_verilog -sv {rtl}; synth -flatten -top {top} {ADDERS[adder]}; "
-            f"dfflibmap -liberty {flops} {avoided}; opt; write_rtlil {generic}"
+            f"dfflibmap -liberty {flops} {avoided}; opt; select {top}; write_rtlil -selected {generic}"
         ),
     )
     if done.returncode == TIMED_OUT:
@@ -138,7 +140,7 @@ def yosys(
         script = (
             f"read_rtlil {shuffled}; "
             f"abc -exe {options.reference_abc} {liberty} {avoided} -constr {constraints} -script {options.script}; "
-            f"opt_clean -purge; setundef -zero; {ties}; stat {liberty}; write_verilog -noattr -noexpr -nohex -nodec {out}"
+            f"opt_clean -purge; setundef -zero; {ties}; stat {areas}; write_verilog -noattr -noexpr -nohex -nodec {out}"
         )
         with CORES:
             done = run("yosys", "-p", script, seconds=options.seconds)
@@ -151,12 +153,6 @@ def yosys(
 
     with ThreadPoolExecutor(options.runs) as pool:
         return list(pool.map(one, range(options.runs)))
-
-
-def read(path: str) -> str:
-    if path.endswith(".gz"):
-        return run("gzip", "-dc", path).stdout
-    return Path(path).read_text()
 
 
 def our_netlist(period: float, seed: int) -> str:
@@ -208,7 +204,8 @@ def compare(options: argparse.Namespace, arguments: list[str], rtl: Path) -> str
                 "yosys": [f"yosys-{adder}-{k}.v" for k in seeds],
             }
             delays = {"ours": our_delay, "yosys": their_delay}
-            summary = summarize(top, clocks, netlists, delays, max(our_area, their_area), report)
+            macros = [f for f in options.liberty if has_macros(f)]
+            summary = summarize(top, clocks, netlists, delays, max(our_area, their_area), report, macros)
             (directory / "summary.json").write_text(json.dumps(summary))
         text = f"{top:24} " + " | ".join(f"{m:6.1f} {min(c):6.1f}-{max(c):6.1f}" for m, c in zip(middle, columns))
         text += f" | {our_delay / their_delay:.3f} {our_area / their_area:.3f}"

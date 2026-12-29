@@ -4,11 +4,9 @@ namespace synth.gate
 /// An escaped name works whatever is in it.
 priv fn escaped(name: str) -> str { "\\$name " }
 
-/// Names for the nets, and the `assign`s for ports that share one.
-priv fn Netlist.net_names(n: Netlist, mut assigns: Vec<str>) -> Vec<str> {
+/// Names for the nets, and the `assign`s for ports that share one. Adds the names to those that are `taken`.
+priv fn Netlist.net_names(n: Netlist, mut assigns: Vec<str>, mut taken: Set<str>) -> Vec<str> {
     let names = Vec.filled(n.nets, "")
-    let taken: Set<str> = Set.new()
-    for p in n.ports { taken.insert(p.name.clone()) }
     names[ZERO] = "1'b0"
     names[ONE] = "1'b1"
     for p in n.ports {
@@ -55,7 +53,14 @@ priv fn attribute(d: synth.ir.Design, module: synth.ir.Module, from: Vec<u64>) -
 
 pub fn Netlist.verilog(n: Netlist, d: synth.ir.Design, module: synth.ir.Module, m: synth.tech.Model) -> str {
     let assigns: Vec<str> = []
-    let names = n.net_names(mut assigns)
+    // Verilog has one set of names for ports, nets and instances. Those from the RTL go first, so that they never change.
+    let taken: Set<str> = Set.new()
+    for p in n.ports { taken.insert(p.name.clone()) }
+    for x in n.macros {
+        let is_new = taken.insert(x.name.clone())
+        assert is_new
+    }
+    let names = n.net_names(mut assigns, mut taken)
     let out: Vec<str> = []
     out.push("module ${escaped(n.name)}(${std.text.join([escaped(p.name) for p in n.ports], ", ")});\n")
     let is_port = Vec.filled(n.nets, false)
@@ -66,7 +71,6 @@ pub fn Netlist.verilog(n: Netlist, d: synth.ir.Design, module: synth.ir.Module, 
     }
     for i in 2..n.nets { if !is_port[i] { out.push("  wire ${names[i]};\n") } }
     for a in assigns { out.push(a.clone()) }
-    let used: Set<str> = Set.new()
     for i in 0..n.instances.len() {
         let x = n.instances[i]
         let f = n.families[x.family]
@@ -78,9 +82,22 @@ pub fn Netlist.verilog(n: Netlist, d: synth.ir.Design, module: synth.ir.Module, 
         for t in x.tied { connections.push(".${escaped(c.pins[t.0].name)}(${names[t.1]})") }
         connections.push(".${escaped(c.pins[chosen.output].name)}(${names[x.output]})")
         let wanted = if x.name == "" { "u$i" } else { "${x.name}_reg" }
-        while !used.insert(wanted.clone()) { wanted = "${wanted}_" }
+        while !taken.insert(wanted.clone()) { wanted = "${wanted}_" }
         let hint = if x.name == "" { "" } else { ", register = \"${x.name}\", is_inverted = ${if x.is_inverted { "1" } else { "0" }}" }
         out.push("  (* src = \"${attribute(d, module, x.from)}\"$hint *)\n  ${c.name} ${escaped(wanted)}(${std.text.join(connections, ", ")});\n")
+    }
+    for x in n.macros {
+        let c = m.library.cells[x.cell]
+        let connections: Vec<str> = []
+        for port in c.ports() {
+            let on: Vec<str> = []
+            for p in port.pins { if x.nets[p] is .Some(net) { on.push(names[net].clone()) } }
+            // An output that nothing reads isn't in the design at all.
+            if on.is_empty() { continue }
+            assert on.len() == port.pins.len()
+            connections.push(".${escaped(port.name)}(${if port.is_bus { "{${std.text.join(on, ", ")}}" } else { on[0] }})")
+        }
+        out.push("  (* src = \"${attribute(d, module, [x.node])}\" *)\n  ${c.name} ${escaped(x.name)}(${std.text.join(connections, ", ")});\n")
     }
     out.push("endmodule\n")
     std.text.join(out, "")

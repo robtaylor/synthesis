@@ -40,7 +40,7 @@ def prepare(options: argparse.Namespace, design: Path) -> dict:
             areas.append(float(report["area"][0]))
         netlists[rtl.stem] = [f"{rtl.stem}-{k}.v" for k in range(options.runs)]
         delays[rtl.stem] = statistics.median(found)
-    return summarize(design.name, [], netlists, delays, max(areas), report)
+    return summarize(design.name, [], netlists, delays, max(areas), report, [])
 
 
 def main() -> int:

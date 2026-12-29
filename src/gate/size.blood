@@ -37,7 +37,8 @@ priv struct Preparation {
     buffer: u64
     budget: f64
     sinks: Vec<Vec<Sink>>
-    port_load: Vec<f64>
+    /// The load of ports and macros, by net.
+    fixed: Vec<f64>
 }
 
 /// Adds buffers to a net until its driver can manage the load. The sinks nearest the end of their paths go
@@ -45,7 +46,7 @@ priv struct Preparation {
 priv fn Preparation.finish(mut p: Preparation, mut n: Netlist, m: synth.tech.Model, net: u64, from: Vec<u64>, limit: f64) -> (f64, u64) {
     let sinks = p.sinks[net].clone()
     sinks.sort_by({ a, b => b.height.cmp(a.height) })
-    let total = p.port_load[net]
+    let total = p.fixed[net]
     for s in sinks { total += s.load }
     if total <= limit || sinks.len() <= 2 { return (total, if sinks.is_empty() { 0 } else { sinks[0].height }) }
     let (size, buffer_limit) = n.families[p.buffer].size_for(m, limit / 2.0, p.budget)
@@ -81,7 +82,7 @@ priv fn Preparation.finish(mut p: Preparation, mut n: Netlist, m: synth.tech.Mod
 /// A first guess: sizes and buffers that keep each output's delay from its load within `budget` ps.
 pub fn Netlist.prepare(mut n: Netlist, m: synth.tech.Model, t: Timer, buffer: u64, budget: f64) {
     let count = n.instances.len()
-    let p = Preparation { buffer, budget, sinks: [[] for _ in 0..n.nets], port_load: [t.ports[x].to_f64() * t.around.load for x in 0..n.nets] }
+    let p = Preparation { buffer, budget, sinks: [[] for _ in 0..n.nets], fixed: t.fixed_loads.clone() }
     // Gates from the outputs back, then the flops that drive them. The load is known at each step.
     let order: Vec<u64> = []
     for i in 0..count { if !n.is_gate(i) { p.note(n, m, i, 0) } }
@@ -98,11 +99,25 @@ pub fn Netlist.prepare(mut n: Netlist, m: synth.tech.Model, t: Timer, buffer: u6
         n.instances[i].size = n.families[x.family].size_for(m, load, budget).0
         if n.is_gate(i) { p.note(n, m, i, height + 1) }
     }
+    // Some models of macros give the same delay for any load, so a buffer's limit applies to those as well.
+    let (_, most) = n.families[buffer].size_for(m, ALWAYS, budget)
+    for (net, node) in n.macro_outputs(m) { p.finish(mut n, m, net, [node], most) }
     let limit = load_limit(m, t.around.driver, budget)
     for port in 0..n.ports.len() {
         if !n.ports[port].is_input { continue }
         for x in n.ports[port].nets.clone() { if !t.is_clock[x] { p.finish(mut n, m, x, [n.ports[port].node], limit) } }
     }
+}
+
+/// The nets that macros drive, each with the macro's node.
+priv fn Netlist.macro_outputs(n: Netlist, m: synth.tech.Model) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for x in n.macros {
+        for p in 0..x.nets.len() {
+            if m.library.cells[x.cell].pins[p].direction is .Output && x.nets[p] is .Some(net) { out.push((net, x.node)) }
+        }
+    }
+    out
 }
 
 /// Records an instance as a sink of the nets on its inputs. Clock pins don't count.
@@ -249,9 +264,10 @@ pub fn Netlist.shrink(mut n: Netlist, mut t: Timer, m: synth.tech.Model, floor: 
 priv fn Netlist.isolate(mut n: Netlist, t: Timer, m: synth.tech.Model, buffer: u64, wait: f64) -> u64 {
     let limit = t.worst + 0.01 * (t.around.period - t.worst)
     let added: u64 = 0
-    // The word-level node of each net that comes from a port.
+    // The word-level node of each net that comes from a port or a macro.
     let ports: Map<u64, u64> = Map.new()
     for p in n.ports { if p.is_input { for x in p.nets { ports.insert(x, p.node) } } }
+    for (net, node) in n.macro_outputs(m) { ports.insert(net, node) }
     for net in 0..t.sinks.len() {
         if t.is_clock[net] || t.slack(net) > limit || t.sinks[net].len() < 3 { continue }
         let relaxed: Vec<(u64, u64)> = []

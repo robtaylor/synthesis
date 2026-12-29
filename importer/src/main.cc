@@ -88,7 +88,13 @@ int run(int argc, char **argv) {
         (void)driver.reportDiagnostics(true);
         return 1;
     }
-    auto tops = compilation->getRoot().topInstances;
+    // A black box that nothing uses isn't a design. Libraries come with one for each of their RAMs.
+    std::vector<const slang::ast::InstanceSymbol *> tops;
+    for (auto *top : compilation->getRoot().topInstances) {
+        NetlistContext context(std::make_unique<BackendGraphBuilder>(), settings, *compilation, *top);
+        if (!context.is_blackbox(top->body.getDefinition()))
+            tops.push_back(top);
+    }
     if (tops.size() != 1) {
         (void)driver.reportDiagnostics(true);
         std::cerr << "error: expected one top-level module, found " << tops.size() << ". Choose one with --top\n";

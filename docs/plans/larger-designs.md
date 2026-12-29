@@ -15,7 +15,7 @@ Take the prototype from single modules to a design such as Gemmini or the small 
 ## Where things stand (2026-12-29)
 
 - WS1 is done, and routing confirmed it.
-- WS2 has memories in the IR, the importer and the mapper, which builds them from flops. RAM macros are next.
+- WS2 has memories in the IR, the importer and the mapper, which builds them from flops. RTL can also instantiate RAM macros, with timing from Liberty.
 - Of the 250 circuits in LogikBench, 186 import, up from 147. None of the others fails because of a memory. Most of them use gate primitives, which the importer rejects.
 - The importer flattens every design, and nothing is cached.
 
@@ -52,6 +52,19 @@ Medians of five shuffled runs on ASAP7 after routing, at equal speed. No delay d
 | `ibex_load_store_unit` | 0.91 |
 | `ibex_id_stage` | 1.03, within the noise |
 
+At full speed, routed the same way. A `~` marks delays whose ranges overlap, so they may not really differ:
+
+| | Our delay divided by that of Yosys | Our area divided by that of Yosys |
+|---|---|---|
+| `rotr` | 0.85 | 0.91 |
+| `rotl` | 0.85 | 0.92 |
+| `ibex_alu` | 0.91 | 1.17 |
+| `ibex_fetch_fifo` | 0.93 ~ | 1.11 |
+| `ibex_compressed_decoder` | 0.97 ~ | 0.83 |
+| `ibex_load_store_unit` | 0.97 | 0.97 |
+| `ibex_id_stage` | 0.97 ~ | 1.07 |
+| `ibex_multdiv_slow` | 0.98 ~ | 0.87 |
+
 We also tried keeping an inner select apart if it's ready before the condition around it. Over eight Ibex modules it changed delay and area by about 1%, within the noise, so we left it out.
 
 **Exit criteria:**
@@ -61,17 +74,19 @@ We also tried keeping an inner select apart if it's ready before the condition a
 
 ### WS2 — Memories
 
-**Status:** In progress. Memories work from RTL to netlist, built from flops.
+**Status:** In progress. Memories work from RTL to netlist, built from flops. So do RAM macros that the RTL instantiates.
 
 - Done: add memories to the IR, with ports, masks and the result of reading and writing one address at once. See [Decision 0003](../architecture/decisions/0003-a-memory-owns-its-writes-and-reads-are-not-clocked.md).
 - Done: recognise them in the importer. The RAMs that LogikBench takes from `lambdalib` are ordinary RTL, so they go the same way.
-- Next: treat known RAM macros as black boxes with timing from Liberty.
+- Done: treat RAM macros as black boxes with timing from Liberty. See [Decision 0004](../architecture/decisions/0004-an-instance-has-named-pins-and-no-meaning-of-its-own.md).
 - Next: choose between macros, flops and latches from the technology model.
 - Later: arrays with several dimensions as one memory.
 
 We simulated the 39 circuits that newly import against their RTL with `importer/tests/check_logikbench.py`, and 37 match. The other two, `koios/lstm` and `koios/spmv`, access words past the end of an array. Verilator wraps those writes, and the standard ignores them. Both match once the RTL guards such accesses.
 
 Random inputs don't exercise every design. In `large/vortex`, `large/rocket`, `large/blackparrot` and `blocks/hft`, few output bits ever change, so those results are weak.
+
+`riscv32i` from OpenROAD-flow-scripts is a RISC-V core with four RAM macros. Before placement on ASAP7, in five shuffled runs, its delay was 0.82 of that of Yosys with 1.03 of the area. At equal speed, the area was 0.90. It passes simulation when its memories start with known contents. Its proof didn't finish in 7 minutes.
 
 **Exit criteria:**
 

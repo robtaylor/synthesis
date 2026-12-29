@@ -259,3 +259,82 @@ test "only logic that's kept gets origins from a trial" {
     assert g.and(a, b) == dropped
     assert g.origins(dropped >> 1) == [3]
 }
+
+/// A RAM with one bit of data, and a clock gate. PARTS adds to the cell and OUTPUT to its output pin.
+const RAM: str = r#"library (macros) {
+  time_unit : "1ns"; capacitive_load_unit (1, pf); leakage_power_unit : "1nW";
+  cell (ram) { area : 1; memory () { type : ram; }
+    pin (clk) { direction : input; }
+    pin (d) { direction : input; timing () { related_pin : "clk"; timing_type : EDGE_setup; rise_constraint (scalar) { values ("0.1"); } fall_constraint (scalar) { values ("0.1"); } } }
+    pin (q) { direction : output; OUTPUT
+      timing () { related_pin : "clk"; timing_type : EDGE_launch; cell_rise (scalar) { values ("0.1"); } TRANSITION (scalar) { values ("0.1"); } } }
+    PARTS }
+}"#
+
+/// How a RAM with the given parts lowers: whether the gate in front of it is for falling edges and any warnings, or the error.
+priv fn use_ram(instance: str, library_edits: Vec<(str, str)>) -> str fails { synth.ir.SyntaxError, synth.tech.LibertyError, synth.ir.Loop } {
+    let text = RAM.clone()
+    for e in library_edits { text = text.replace(e.0, e.1) }
+    let defaults = [("EDGE_setup", "setup_rising"), ("EDGE_launch", "rising_edge"), ("TRANSITION", "rise_transition"), ("OUTPUT", ""), ("PARTS", "")]
+    for e in defaults { text = text.replace(e.0, e.1) }
+    let l = synth.tech.Library.new()
+    l.add(text)?
+    let model = synth.tech.Model.new(move l)
+    let d = synth.ir.read("""
+ir 0
+file 0 "a.sv"
+src 0 = 0:1.1-1.9
+module "m" {
+%0 = input "clk" clock !0
+%1 = input "en" u1 !0
+%2 = input "wide" u2 !0
+%3 = gate %0, %1 !0
+%4 = const u1 0 !0
+$instance !0
+%6 = pin u1 %5 "q" !0
+output "x" %6 !0
+}
+""")?
+    assert !synth.ir.has_errors(synth.ir.check(mut d))
+    let m = d.modules[0]
+    try {
+        let low = lower(m, model, Style.plain(), Idle.new())?
+        let out = ["${g.is_negedge}" for g in low.gates]
+        for x in match_instances(m, model)? { for w in x.untimed(d, m, model) { out.push(w.clone()) } }
+        std.text.join(out, " ")
+    } catch {
+        MapError { message, .. } => message.clone()
+        synth.ir.Loop { nodes } => fail synth.ir.Loop { nodes }
+    }
+}
+
+test "an instance has to fit its cell" {
+    let good = "%5 = inst \"u\" of \"ram\" [\"d\": %1, \"clk\": %3]"
+    assert use_ram(good, [])? == "false"
+    let falling: Vec<(str, str)> = [("EDGE_setup", "setup_falling"), ("EDGE_launch", "falling_edge")]
+    assert use_ram(good, falling)? == "true"
+    // A clock that's tied off.
+    assert use_ram("%5 = inst \"u\" of \"ram\" [\"d\": %1, \"clk\": %4]", [])? == "false"
+
+    let wrong = [
+        ("[\"d\": %1, \"clk\": %3]", "\"rom\"", "the library has no cell rom")
+        ("[\"e\": %1, \"clk\": %3]", "\"ram\"", "ram has no port e")
+        ("[\"d\": %2, \"clk\": %3]", "\"ram\"", "port d of ram has 1 bits, and the design has 2")
+        ("[\"d\": %1, \"clk\": %1]", "\"ram\"", "clk is a clock of ram, but nothing in the design says so")
+        ("[\"d\": %0, \"clk\": %3]", "\"ram\"", "d is a clock in the design, but ram samples it as data")
+        ("[\"clk\": %3]", "\"ram\"", "nothing is connected to d of u")
+    ]
+    for w in wrong { assert use_ram("%5 = inst \"u\" of ${w.1} ${w.0}", [])?.starts_with(w.2) }
+    assert use_ram(good, [("pin (d) { direction : input", "pin (d) { direction : output")])? == "port d of ram has another direction in the design"
+    assert use_ram("%5 = inst \"en\" of \"ram\" [\"d\": %1, \"clk\": %3]", [])? == "en is also the name of a port"
+}
+
+test "a macro whose timing can't be used is refused" {
+    let good = "%5 = inst \"u\" of \"ram\" [\"d\": %1, \"clk\": %3]"
+    let through = "timing () { related_bus_pins : \"d\"; timing_type : combinational; cell_rise (scalar) { values (\"0.1\"); } }"
+    assert use_ram(good, [("OUTPUT", through)])?.starts_with("ram has a path from an input to q without a clock")
+    assert use_ram(good, [("OUTPUT", "three_state : \"d\";")])?.starts_with("ram can switch q off")
+    assert use_ram(good, [("TRANSITION", "fall_transition")])?.starts_with("the library doesn't say when q of ram changes")
+    assert use_ram(good, [("PARTS", "pin (test) { direction : input; }")])? == "nothing is connected to test of u"
+    assert use_ram(good, [("setup_rising", "hold_rising"), ("EDGE_setup", "hold_rising")])? == "false a.sv:1.1: warning: ram has no setup time for d, so paths to it aren't timed"
+}

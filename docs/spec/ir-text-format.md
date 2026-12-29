@@ -1,6 +1,6 @@
 # IR specification, version 0
 
-**Status:** Approved on 2026-12-28. [Memories](#memories) were added on 2026-12-29. The reader, writer and checker are in `src/ir/`.
+**Status:** Approved on 2026-12-28. [Memories](#memories) and [instances](#instances) were added on 2026-12-29. The reader, writer and checker are in `src/ir/`.
 
 This spec defines the word-level IR and its text format for the [first prototype](../plans/archive/first-prototype.md). It doesn't depend on an implementation language. The gate level isn't covered here, because the prototype hands logic to ABC as XAIGER.
 
@@ -55,7 +55,7 @@ The whole expression is one `sum`, so nothing has to rediscover the multiply-add
 | `clock` | A clock. See [Clocks](#clocks) |
 | `reset low`, `reset high` | A reset signal and the level that asserts it. See [Resets](#resets) |
 
-N runs from 1 to 65536. Every value has exactly one definition. Apart from registers and memories, a definition can't depend on itself, so a combinational loop is an error.
+N runs from 1 to 65536. Every value has exactly one definition. Apart from registers, memories and instances, a definition can't depend on itself, so a combinational loop is an error.
 
 ## Arithmetic is exact
 
@@ -159,7 +159,7 @@ The checker lists asynchronous resets that have no `release` fact for the clock 
 
 An asserted reset wins over the enable, for both kinds of reset. The importer turns RTL where the enable wins over a synchronous reset into explicit logic. A register with two asynchronous controls, such as set and clear, is an error in version 0.
 
-Registers and [memories](#memories) share one set of names, which are unique within a module. So are port names.
+Registers, [memories](#memories) and [instances](#instances) share one set of names, which are unique within a module. So are port names.
 
 ## Memories
 
@@ -191,6 +191,19 @@ Two writes on unrelated clocks can hit the same word at almost the same time. Th
 
 For [clock domains](#clock-domains), a memory launches data on the clock of each write and captures the operands of each write on its clock. It follows that reading on another clock is a crossing.
 
+## Instances
+
+```
+%6 = inst "bank.ram" of "ram_256x32" ["addr": %3, "we": %4, "clk": %0] !2
+%7 = pin u32 %6 "q" !2
+```
+
+An `inst` is one use of something that this file doesn't describe, such as a RAM macro. It names the module or library cell, and gives a value to each input by port name. An input takes data, a clock or a reset, whichever the value is. A `pin` is one output of an instance. It takes an `inst`, and no other operation does. Each output has at most one `pin`, and one that nothing reads needs none.
+
+Nothing here says what an instance does, so no pass can remove one, merge two or move logic through it. The checker can't compare ports with the module's own, because it doesn't have them. The mapper does that against the library.
+
+The outputs are treated as if they only change at a clock edge. A combinational path through an instance is therefore not seen as part of a loop. For [clock domains](#clock-domains), an instance launches and captures data on each clock that goes into it, because nothing says which clock belongs to which port. With several clocks, some reported crossings may not exist.
+
 ## Facts
 
 | Fact | Meaning |
@@ -218,7 +231,7 @@ Nodes that a pass invents, such as a compressor in an adder tree, take the sourc
 
 ## Canonical form
 
-A writer numbers values in file order: input ports in declaration order, then registers and memories, then everything else by levels of logic. Registers and memories are ordered together by primary source range, then name. Within each level and within facts, the order is primary source range, then text. A value's text for this purpose shows every fact as `#0`, because facts are numbered last. Facts and then outputs follow the values. Modules are sorted by name, and outputs keep their declaration order. Only a register or a memory may refer to a later value.
+A writer numbers values in file order: input ports in declaration order, then registers, memories and instances, then everything else by levels of logic. Those three are ordered together by primary source range, then name. Within each level and within facts, the order is primary source range, then text. A value's text for this purpose shows every fact as `#0`, because facts are numbered last. Facts and then outputs follow the values. Modules are sorted by name, and outputs keep their declaration order. Only a register, a memory or an instance may refer to a later value.
 
 File and source tables are sorted, without repeats or unused entries. Reading a canonical file and writing it again gives identical bytes. A reader accepts any order within a module, any numbering and any spacing.
 
@@ -226,7 +239,7 @@ Unknown operations, fields and versions are errors.
 
 ## Not in version 0
 
-Module instances, enums, structs, latches, tristates and carry-save values. Clock gates built from a latch and an AND gate are rejected too, until latches are supported. The importer must reject RTL that needs them, with a source line. Instances come next, because NVDLA and Gemmini need them.
+Instances of modules in the same file, enums, structs, latches, tristates and carry-save values. Clock gates built from a latch and an AND gate are rejected too, until latches are supported. The importer must reject RTL that needs them, with a source line. Such instances come next, because NVDLA and Gemmini need them.
 
 ## Settled in review
 

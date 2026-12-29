@@ -65,6 +65,33 @@ pub fn list_cells(m: Model) -> str {
     out
 }
 
+/// Verilog declarations of a library's memories, so that a design that uses them can be read without a model of each.
+pub fn stubs(l: Library) -> str {
+    let out = ""
+    for c in l.cells {
+        if !(c.role is .Memory) { continue }
+        let ports: Vec<str> = []
+        for p in c.ports() {
+            let first = c.pins[p.pins[0]]
+            let mark = if first.clock_edge is .Some(_) { "(* clock *) " } else { "" }
+            let range = if p.is_bus { "[${p.pins.len() - 1}:0] " } else { "" }
+            // Some libraries have pins such as `A[0]` without a bus. That's only a name if it's escaped.
+            let name = if p.name.contains("[") { "\\${p.name} " } else { p.name.clone() }
+            ports.push("    $mark${direction_word(first.direction)} $range$name")
+        }
+        out.push("(* blackbox *)\nmodule ${c.name} (\n${std.text.join(ports, ",\n")}\n);\nendmodule\n\n")
+    }
+    out
+}
+
+priv fn direction_word(d: Direction) -> str {
+    match d {
+        .Input => "input"
+        .Output => "output"
+        _ => "inout"
+    }
+}
+
 priv fn letter(e: Edge) -> str { if e is .Rise { "r" } else { "f" } }
 
 /// One arc for each pair of edges: the query's number, the edges, then the delay and slew or the setup or hold time.
