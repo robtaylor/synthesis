@@ -1,6 +1,6 @@
 # Decision 0001 — Separate synthesizer with its own two-level IR
 
-**Status:** Proposed.
+**Status:** Accepted (partial) (2026-12-29).
 
 **Current architecture:** [IR](../ir.md).
 
@@ -53,7 +53,7 @@ Existing tools fell short in specific ways:
 ## Links
 
 - [Spike: ABC origin precision](spikes/abc-origin-precision.md)
-- [Plan: first prototype](../../plans/first-prototype.md)
+- [Plan: first prototype](../../plans/archive/first-prototype.md)
 - [OpenROAD and prjunnamed notes](../../research/openroad-prjunnamed.md)
 - [CIRCT notes](../../research/circt.md)
 - [Yosys notes](../../research/yosys.md)
