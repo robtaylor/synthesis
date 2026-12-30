@@ -8,7 +8,7 @@
 
 **Goal of this session:** map designs with many copies of a module without flattening them, at little cost in speed and area. This is WS3 of the [plan](../plans/larger-designs.md).
 
-**Next session should pick up:** map independent modules at the same time (follow-up 4), or search better in `Kit.refine` (follow-up 1). Remapping before deciding what to inline was tried, and it made designs larger.
+**Next session should pick up:** stop `Kit.refine` from sizing the same draft twice (follow-up 2), which should win back some of the time that #9 costs designs with macros. Then map independent modules at the same time (follow-up 4). Remapping before deciding what to inline was tried, and it made designs larger.
 
 **Verification command:**
 
@@ -66,7 +66,7 @@ It's the only module of `ibex_core` without a proof. This belongs to WS6, with t
 - **To test the arrivals, force them.** The small designs in the netlist check rarely end up with a draft made with arrivals: 1 of 13 modules did. For the pull request, a changed copy of `refine` that always took such a draft was built and proved too. With it, 12 of the 13 used one.
 - **`refine` needs a way out.** Drafting with arrivals from the first link made `gemm_layer` 18% slower than no arrivals at all, until `refine` also tried the best draft without them.
 - **Keeping small wrappers was tried and dropped.** When inlining a module would make 400 copies, its small parent can be kept instead, so that it's merged there. That worked, but once the buffers were fixed, the mapper found as good a split without it.
-- **Small changes move the results.** Other orders of the same steps moved the delay or area of `ibex_core` by several percent in either direction. Measure `ibex_core` with `--period 1300 --keep-levels 1`, with `--keep-levels 1`, with `--period 1300 --keep-from 500`, and `gemm_layer` with `--keep-from 300`.
+- **Small changes move the results.** Other orders of the same steps moved the delay or area of `ibex_core` by several percent in either direction. Measure `ibex_core` with `--period 1300 --keep-levels 1`, with `--keep-levels 1`, with `--period 1300 --keep-from 500`, with `--period 1300 --keep-from 1`, and `gemm_layer` with `--keep-from 300`.
 - **The ABC in use** is upstream commit `f53b016`, unmodified. Its `&dch` loses some origins. The user has said that fixing this can follow the prototype.
 
 ## References
@@ -77,6 +77,6 @@ It's the only module of `ibex_core` without a proof. This belongs to WS6, with t
 
 ## Migration note
 
-- Follow-ups 1 to 4 go to WS3 in `docs/plans/larger-designs.md`, unless they're done.
+- Follow-ups 1 to 4 go to WS3 in `docs/plans/larger-designs.md`, unless they're done. Follow-up 6 goes to WS2.
 - The first four points of critical context go to the sections "Tests" and "Modules" of `docs/architecture/mapping.md`.
 - Then `git rm docs/handoffs/larger-designs-handoff.md` in the same commit.
