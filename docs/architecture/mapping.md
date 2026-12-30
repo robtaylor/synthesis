@@ -169,7 +169,14 @@ Results on ASAP7 before placement, on 2026-12-29:
 
 Keeping modules doesn't pay off for `ibex_core`. At 1300 ps it costs 6% more area. At 1000 ps every module turns out to be on a slow path, so all of them are inlined and the time spent on them is lost. Without the inlining, seven kept modules made the core 59% slower than a flat one.
 
-It's meant for designs with many copies. `gemm_layer` from LogikBench has 400 processing elements and 1.3 million cells. OpenSTA times its netlist at 835.6 ps. With a single recipe it took 47 s with modules kept, and a flat run hadn't finished after 10 minutes. So we don't know yet how much delay or area the boundaries cost there.
+It's meant for designs with many copies. `gemm_layer` from LogikBench has 400 processing elements and 1.3 million cells. OpenSTA times its netlist at 835.6 ps. With the single recipe `&syn4; &dch; &nf`, we also mapped it flat:
+
+| `gemm_layer`, one recipe | Delay, ps | Area | Time, s | Memory, GB |
+|---|---|---|---|---|
+| Flat | 687.9 | 126,754 | 658 | 9.5 |
+| `--keep-from 300` | 871.8 | 149,709 | 47 | 3.5 |
+
+So the boundaries cost 27% in delay and 18% in area there, for a run that's 14 times faster. That suits a quick look, and not a final result. The slow path goes through `qadd` and `qmult`, which are kept because inlining them makes 400 copies.
 
 ## Timing and sizing
 
