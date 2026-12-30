@@ -88,19 +88,25 @@ It's the only module of `ibex_core` without a proof. This belongs to WS6, with t
 - **To repeat it for the tile:** cut the file before `module Tile_240`, so that `Tile` is the top. Then run `tests/gate/compare_yosys.py` with `--keep`, and `tests/gate/route.py` on what it leaves.
 - **One tile is done,** with results in WS5 of the [plan](../plans/larger-designs.md). After routing it's 21% faster than that of Yosys at the same area, or 43% smaller and 14% faster when it only aims for the speed of Yosys.
 - **The array is done before placement,** with results in WS5 too. Aiming for the speed of Yosys, ours has 28% less area. As fast as possible, it's 37% faster and 38% larger.
-- **Routing the array was started on 2026-12-30,** once for each tool, with our netlist aiming for the speed of Yosys. It uses `tests/gate/route.py` with new options `--cores 6 --seconds 28800`, because the limit of 50 minutes is too short. The options are on the branch `route-arrays` and have to be merged. Our netlist got to detailed routing within 40 minutes, next to other jobs. The netlist from Yosys comes after it.
-- **To start it again:** make a directory with the netlists and a `summary.json` like the one that `compare_yosys.py --keep` writes, with `gemmini` as `top`. Then run `route.py DIRECTORY --runs 1 --jobs 1 --cores 6 --seconds 28800 --equal-speed`.
+- **Our array is routed,** aiming for the speed of Yosys: 818 ps between registers, with a cell area of 61,582 and 490,118 cells, no design rule errors and no hold violations. It took 2.3 hours on six cores. That's one run, on 2026-12-30.
+- **Its delay with ports is wrong.** `route.py` assumed that the clock takes 36 ps to the registers, and in the array it takes about 400. So every path to an output looked 350 ps too slow, and the flow spent its effort there. The tile isn't affected, because its slowest paths go from port to port. `route.py` now has `--latency`, and reports the delay between registers by itself.
+- **The array from Yosys was started with the same wrong assumption.** Compare the two between registers only. For a clean comparison, route both again with `--latency 400`.
+- **To start it again:** make a directory with the netlists and a `summary.json` like the one that `compare_yosys.py --keep` writes, with `gemmini` as `top`. Then run `route.py DIRECTORY --runs 1 --jobs 1 --cores 6 --seconds 28800 --latency 400 --equal-speed`.
 - **After that:** our netlist for full speed. HighTide routes the array at 1500 ps on ASAP7, with 660,386 cells and a shortest period of 1416 ps.
 - **Same cells for both tools:** use `--dont-use '*x1p*_ASAP7*,*xp*_ASAP7*,SDF*,ICG*'`, as OpenROAD-flow-scripts does. The 622 ps in the mapping reference were measured with all cells.
 
-### 8. Benchmarks in CI (proposed)
+### 8. Results of Yosys in CI (medium)
 
-The user suggested on 2026-12-30 to compare run time and results with Yosys in CI. The repository has no CI yet. A proposal, not agreed on:
+Since #20, CI runs the tests, the proofs of four small designs, and `tests/gate/check_results.py`, which compares our delay and area with `results.json`. The user wants a comparison with Yosys too, and suggested to store its results by version of Yosys, and to make them again only when that changes.
 
-- **First the checks:** `blood test`, `blood lint` and the proofs of the four small designs with `--break 8`, on each pull request. Find out first whether Blood 0.0.25 runs on the Linux runners, and cache the build of the importer, which compiles slang.
-- **Our results on each pull request:** delay and area of a few settings that take a minute or two, compared with numbers in the repository. A change that moves them has to update them. The mapper gives the same result each time, so no margin is needed on one platform. It has to be checked whether Linux gives the same results as macOS.
-- **Yosys less often:** weekly, and when its version changes. Its results depend on the order of its input by up to 10%, so it needs several runs, and pull requests can compare with stored numbers.
-- **Run time as a trend:** shared runners vary too much for a hard limit. Compare CPU time with that of the main branch, or of Yosys, in the same job.
+- **The key** also needs everything else that changes the results: the ABC script, designs, libraries, adders, seeds, number of runs, and the versions of OpenSTA and sv2v. `compare_yosys.py` takes the driver, load and tie cells from our report, so they belong in it too. Hash the contents instead of reading versions from `tools.sh`.
+- **Time limits make results depend on the machine.** Store a run that timed out as such.
+- **Share the list of designs** between `check_results.py` and `compare_yosys.py`, so that they can't differ.
+- **Run time** is only worth showing as a trend. Compare with `main` or Yosys in the same job.
+
+### 9. `mac` is slower without a period (small)
+
+`mac` gets 431 ps with `--period 300`, and 441 ps when it should be as fast as possible. A run without a period should never be slower. Both are in `results.json`.
 
 ## Critical context
 
