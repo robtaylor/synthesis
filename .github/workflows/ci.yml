@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    # With this, a step also fails if a command before a pipe does.
+    shell: bash
+
+env:
+  TOOLS: ${{ github.workspace }}/../tools
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      # Saved right after they're made, because a cache isn't saved at the end of a job that fails.
+      - name: Tools from the cache
+        id: tools
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.TOOLS }}
+          key: tools-${{ hashFiles('.github/tools.sh') }}
+          restore-keys: tools-
+      - name: Install what's missing
+        if: steps.tools.outputs.cache-hit != 'true'
+        run: bash .github/tools.sh "$TOOLS"
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.tools.outputs.cache-hit != 'true'
+        with:
+          path: ${{ env.TOOLS }}
+          key: ${{ steps.tools.outputs.cache-primary-key }}
+      - name: Importer from the cache
+        id: importer
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build/importer/synth-import
+          key: importer-${{ hashFiles('importer/CMakeLists.txt', 'importer/src/**', 'importer/patches/**') }}
+      - name: Build the importer
+        if: steps.importer.outputs.cache-hit != 'true'
+        run: |
+          cmake -S importer -B build/importer -G Ninja
+          cmake --build build/importer --target synth-import
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: steps.importer.outputs.cache-hit != 'true'
+        with:
+          path: build/importer/synth-import
+          key: ${{ steps.importer.outputs.cache-primary-key }}
+      - name: Test and lint
+        run: |
+          "$TOOLS/blood/blood" test
+          "$TOOLS/blood/blood" lint
+          uv run docs/scripts/doctool.py lint
+          uvx ruff@0.17.8 check --line-length 120 tests/gate
+          uvx ruff@0.17.8 format --check --line-length 120 tests/gate
+      - name: Build
+        run: |
+          "$TOOLS/blood/blood" build synth.main -o build/synth | tee build/log
+          # A refused build leaves the old program in place.
+          grep -q "^ok: built" build/log
+      - name: Prove netlists, and check that wrong ones are found
+        run: |
+          source "$TOOLS/oss-cad-suite/environment"
+          python3 tests/gate/check_netlists.py build/importer/synth-import build/synth "$TOOLS/abc/abc" "$TOOLS"/asap7/*.lib* \
+            --rtl importer/tests/rtl/{boundaries,hierarchy,macros,kept_clocks}.sv "--map=--keep-levels 9" --break 8
+      - name: Compare delay and area with results.json
+        run: |
+          python3 tests/gate/check_results.py build/importer/synth-import build/synth "$TOOLS/abc/abc" "$TOOLS/ibex" \
+            "$TOOLS"/asap7/*.lib* | tee -a "$GITHUB_STEP_SUMMARY"
