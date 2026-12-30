@@ -8,7 +8,7 @@
 
 **Goal of this session:** map designs with many copies of a module without flattening them, at little cost in speed and area. This is WS3 of the [plan](../plans/larger-designs.md).
 
-**Next session should pick up:** WS5 of the [plan](../plans/larger-designs.md), which has started with the compute array of Gemmini. Compare it with Yosys, before and after routing. Follow-ups 1 and 2 come from there. Remapping before deciding what to inline was tried, and it made designs larger.
+**Next session should pick up:** WS5 of the [plan](../plans/larger-designs.md), which has started with the compute array of Gemmini. Compare it with Yosys, before and after routing. Follow-ups 1 and 2 come from there, and follow-up 1 is the most important one. Remapping before deciding what to inline was tried, and it made designs larger.
 
 **Verification command:**
 
@@ -40,9 +40,19 @@ A build that's refused leaves the old binary in place, so check for `ok: built`.
 
 ## Open follow-ups (priority-ordered)
 
-### 1. See through modules that pass a signal on (medium)
+### 1. Exact timing for signals that pass through a module (medium, important)
 
-An output that comes straight from an input is one wire, but the parent treats it as two, so it sizes the driver and the buffers for the wrong load. While mapping the parent, connect whatever the output feeds to the net at the input, and leave the output pin open. The special cases for such outputs in `Linked.describe` and `Linked.bounds` can go then. The netlist proof has to accept open outputs. Measure with the Gemmini array, where the tiles pass on their control signals.
+The user asked on 2026-12-30 to treat this as important. An output that comes straight from an input is one wire, but the parent sees two. #15 made the output get later with its load, which took the Gemmini array from 1458 to 622 ps. The timing that the parent is sized with is still wrong in three ways:
+
+- The driver of the input doesn't see the load behind the output, so it can be too weak.
+- The output doesn't show the other loads on the input, so what follows it is timed too early.
+- `Linked.bounds` gives such an output no load and no limit.
+
+The reported delay is right, because the linked design has one wire. But `refine` can only reject a bad result, and not find the better one.
+
+**Proposed fix:** while mapping the parent, connect whatever the output feeds to the net at the input, and leave the output pin open. The special cases in `Linked.describe` then go. The Verilog writer and the netlist proof have to accept open outputs. A buffer inside the module for each such signal is simpler, but costs area and delay in every copy.
+
+**Test:** a driver with a sink of its own and a load behind a module that passes the signal on. The parent alone has to give the same delay as the linked design. Then measure the Gemmini array and the four `ibex_core` settings.
 
 ### 2. Keep whole tiles on Gemmini (medium)
 
@@ -68,6 +78,7 @@ It's the only module of `ibex_core` without a proof. This belongs to WS6, with t
 
 - **Input:** `gemmini.v` from HighTide's commit `0f386b8`, in `designs/src/gemmini/`. Its SHA-256 starts with `60f4edab`. Import it with `--top gemmini --best-effort-hierarchy`, and map it with a `--keep` file that says `keep Tile*`.
 - **One tile first:** cut the file before `module Tile_240`, so that `Tile` is the top. Run `tests/gate/compare_yosys.py` on it with five runs.
+- **Result for one tile, before routing, medians of five runs:** 578 ps and an area of 343, against 833 ps and 333 for Yosys. At the speed of Yosys, our area is 0.57 of its area. With the same cells, our array reaches 648 ps with an area of 118,419.
 - **Then the array,** and then routing with `tests/gate/route.py`. HighTide routes it at 1500 ps on ASAP7, with 660,386 cells and a shortest period of 1416 ps.
 - **Same cells for both tools:** use `--dont-use '*x1p*_ASAP7*,*xp*_ASAP7*,SDF*,ICG*'`, as OpenROAD-flow-scripts does. The 622 ps in the mapping reference were measured with all cells.
 - **Not run with the final version of #15:** the small RAM designs, `gemm_layer`, and Gemmini with `--keep-from 300`. A stricter version left the first two as they were, and got 811 ps for the third.
