@@ -719,7 +719,7 @@ pub fn Library.add(mut l: Library, text: str) fails { LibertyError } {
 }
 
 /// Whether `name` matches a pattern in which `*` stands for any text.
-priv fn matches_pattern(name: str, pattern: str) -> bool {
+pub fn matches_pattern(name: str, pattern: str) -> bool {
     let parts = pattern.split("*")
     if parts.len() == 1 { return name == pattern }
     if !name.starts_with(parts[0]) || !name.ends_with(parts[parts.len() - 1]) { return false }

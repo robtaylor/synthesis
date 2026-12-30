@@ -564,3 +564,49 @@ test "constants and wires through a module don't leave nets behind, and a loop t
     let both = link([own.seen(), looped.seen()], m)
     assert Timer.new(both.netlist, m, t.around.clone()).has_loop(both.netlist)
 }
+
+/// The names of the modules that are kept, in a design where `top` uses `a` and `b`, `a` uses `b`, and `b` uses `c`.
+priv fn kept_by(keep: Keep) -> str fails { synth.ir.SyntaxError, synth.ir.Recursion, RuleError } {
+    let text = "ir 0\nfile 0 \"a.sv\"\nsrc 0 = 0:1.1-1.9\n"
+    for (name, used) in [("a", "b"), ("b", "c"), ("c", ""), ("top", "a b")] {
+        let lines = ["%0 = input \"x\" u1 !0\n"].to_vec()
+        let value: u64 = 0
+        for u in used.split(" ") {
+            if u == "" { continue }
+            lines.push("%${value + 1} = inst \"i$u\" of \"$u\" [\"x\": %$value] !0\n%${value + 2} = pin u1 %${value + 1} \"y\" !0\n")
+            value += 2
+        }
+        text = "${text}module \"$name\" {\n${std.text.join(lines, "")}output \"y\" %$value !0\n}\n"
+    }
+    let d = synth.ir.read(text)?
+    let h = d.hierarchy()?
+    let wanted = keep.plan(d, h)?.wanted
+    let names = [d.modules[k].name.clone() for k in 0..d.modules.len() if wanted[k] && d.modules[k].name != "top"]
+    // The written rules keep the same ones.
+    let kept: Set<str> = Set.new()
+    for n in names { kept.insert(n.clone()) }
+    let again = Keep.Rules(read_rules(write_rules(d, h, kept))?).plan(d, h)?.wanted
+    for k in 0..d.modules.len() { assert d.modules[k].name == "top" || again[k] == wanted[k] }
+    std.text.join(names, " ")
+}
+
+test "what to keep can be a number of levels or a list" {
+    assert kept_by(.Nothing)? == ""
+    assert kept_by(.Levels(0, 0))? == ""
+    // `b` is also used directly by the top.
+    assert kept_by(.Levels(1, 0))? == "a b"
+    assert kept_by(.Levels(2, 0))? == "a b c"
+    // The modules above are kept as well.
+    assert kept_by(.Rules(read_rules("# comment\n\n  keep b # why\n")?))? == "a b"
+    assert kept_by(.Rules(read_rules("keep c\ninline b\r\n")?))? == "a c"
+    assert kept_by(.Rules(read_rules("keep *\ninline a")?))? == "b c"
+    let problem = try {
+        kept_by(.Rules(read_rules("keep a\nkeep d\n")?))?
+    } catch {
+        RuleError { line, message } => "$line: $message"
+        _ => ?
+    }
+    assert problem == "2: the design has no module d"
+    let wrong = try { "${read_rules("keep a\nkeep\n")?.len()}" } catch { RuleError { line, .. } => "$line" }
+    assert wrong == "2"
+}

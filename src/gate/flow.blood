@@ -5,6 +5,8 @@ pub struct Result {
     pub warnings: Vec<str>
     pub verilog: str
     pub report: str
+    /// Rules that keep the same modules again.
+    pub kept: str
 }
 
 /// What to do besides the obvious.
@@ -18,8 +20,8 @@ pub struct Options {
     pub recipe: Option<str>
     /// How much a percent of leakage counts, next to a percent of area.
     pub leakage_weight: f64
-    /// Modules with at least this many ANDs of logic are mapped separately. The others are inlined.
-    pub keep_from: Option<u64>
+    /// Which modules are mapped separately. The others are inlined.
+    pub plan: KeepPlan
 }
 
 /// The recipe to try the arithmetic styles with, by its place in `recipes`. It does well on most modules.
@@ -368,19 +370,25 @@ priv fn Kit.refine(mut kit: Kit, mut p: Parts, move first: Whole) -> Whole needs
     now
 }
 
-/// Whether a module is worth mapping on its own.
-priv fn Kit.is_kept(kit: Kit, m: synth.ir.Module, controls: Set<str>) -> bool {
-    let .Some(least) = kit.options.keep_from else { return false }
-    if controls.contains(m.name) || kit.model.library.cells.any({ c => c.name == m.name && !c.is_module() }) { return false }
-    if !m.nodes.any({ n => n.op.is_input() }) || m.outputs.is_empty() { return false }
+/// Whether a module can be mapped on its own.
+priv enum Alone {
+    /// Yes, and it has this many ANDs of logic.
+    Fits(u64)
+    /// No, because of this.
+    Not(str)
+}
+
+priv fn Kit.alone(kit: Kit, m: synth.ir.Module, controls: Set<str>) -> Alone {
+    if controls.contains(m.name) { return .Not("it makes a clock") }
+    if kit.model.library.cells.any({ c => c.name == m.name && !c.is_module() }) { return .Not("a library cell has the same name") }
+    if !m.nodes.any({ n => n.op.is_input() }) || m.outputs.is_empty() { return .Not("it has no inputs or no outputs") }
     // One that can't be measured is inlined. If something is wrong with it, that shows later.
-    let low = try { lower(build_memories(m, Map.new())?, kit.model, Style.plain(), Idle.new())? } catch { MapError { .. } | synth.ir.Loop { .. } => return false }
+    let low = try { lower(build_memories(m, Map.new())?, kit.model, Style.plain(), Idle.new())? } catch { MapError { .. } | synth.ir.Loop { .. } => return .Not("it can't be mapped on its own") }
     // The parent has to know which edge to gate a clock for.
-    if low.clock_edges.values().any({ x => x.0 && x.1 }) { return false }
-    let logic = low.graph
+    if low.clock_edges.values().any({ x => x.0 && x.1 }) { return .Not("it uses a clock on both edges") }
     let ands: u64 = 0
-    for v in 1..logic.len() { if logic.is_and(v) { ands += 1 } }
-    ands >= least
+    for v in 1..low.graph.len() { if low.graph.is_and(v) { ands += 1 } }
+    .Fits(ands)
 }
 
 /// The modules with an output that's used directly as a clock, and those that it comes from inside them.
@@ -409,7 +417,7 @@ priv fn clock_makers(d: synth.ir.Design, children_first: Vec<u64>) -> Set<str> {
 /// Maps the modules of a design that are worth it, with the others and those that are `dissolved` inlined into them. Units from
 /// `before` are used again if they'd be the same. While it runs, `d` has the module that it's working on, for messages.
 /// `.None` means that the modules only form a loop because they're apart.
-priv fn Kit.map_parts(mut kit: Kit, mut d: synth.ir.Design, original: synth.ir.Design, order: Vec<u64>, rams: Vec<RamMacro>, dissolved: Set<str>, before: Vec<Unit>) -> Option<Parts> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { MapError, FormatError, synth.ir.Loop, std.sys.IoError } {
+priv fn Kit.map_parts(mut kit: Kit, mut d: synth.ir.Design, original: synth.ir.Design, order: Vec<u64>, rams: Vec<RamMacro>, dissolved: Set<str>, before: Vec<Unit>, mut notes: Vec<str>) -> Option<Parts> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { MapError, FormatError, synth.ir.Loop, std.sys.IoError } {
     let inlined: Map<str, synth.ir.Module> = Map.new()
     // The modules inside each of those, itself included.
     let inside: Map<str, Vec<str>> = Map.new()
@@ -422,7 +430,18 @@ priv fn Kit.map_parts(mut kit: Kit, mut d: synth.ir.Design, original: synth.ir.D
         within.sort()
         d.modules = [m.clone()]
         let is_top = at + 1 == order.len()
-        if !is_top && !kit.is_kept(m, dissolved) {
+        let is_kept = is_top || kit.options.plan.wanted[order[at]]
+        if is_kept && !is_top {
+            match kit.alone(m, dissolved) {
+                .Fits(ands) => is_kept = ands >= kit.options.plan.least
+                .Not(why) => {
+                    is_kept = false
+                    // Someone who asked for a module wants to know. This runs only once then.
+                    if !kit.options.plan.is_open { notes.push("inlined ${m.name}, although it's in what to keep, because $why") }
+                }
+            }
+        }
+        if !is_kept {
             within.push(m.name.clone())
             inside.insert(m.name.clone(), within)
             inlined.insert(m.name.clone(), m)
@@ -449,14 +468,15 @@ priv fn Kit.map_parts(mut kit: Kit, mut d: synth.ir.Design, original: synth.ir.D
     .Some(out)
 }
 
-/// Maps all modules, and inlines those that turn out to be in the way of a slow path until none are.
+/// Maps all modules. If it's up to us what to keep, those that turn out to be in the way of a slow path are inlined
+/// until none are.
 priv fn Kit.map_all(mut kit: Kit, mut d: synth.ir.Design, original: synth.ir.Design, order: Vec<u64>, rams: Vec<RamMacro>, mut notes: Vec<str>) -> Option<(Parts, Whole)> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { MapError, FormatError, synth.ir.Loop, std.sys.IoError } {
     let dissolved = clock_makers(original, order)
     let before: Vec<Unit> = []
     // In cells: what may still be copied by inlining modules that are used more than once.
     let spare: Option<f64> = .None
     loop {
-        let parts = kit.map_parts(mut d, original, order, rams, dissolved, before)? ?? (return .None)
+        let parts = kit.map_parts(mut d, original, order, rams, dissolved, before, mut notes)? ?? (return .None)
         let top = parts.units.len() - 1
         let whole = kit.join(parts.units, kit.options.period) ?? (return .None)
         let crossed = parts.crossed(whole, kit.options.period)
@@ -469,6 +489,10 @@ priv fn Kit.map_all(mut kit: Kit, mut d: synth.ir.Design, original: synth.ir.Des
         for k in 0..top {
             if !crossed[k] { continue }
             let name = parts.units[k].module.name.clone()
+            if !kit.options.plan.is_open {
+                stuck.push("kept $name as asked, although a slow path goes through its ports")
+                continue
+            }
             let copies = parts.copies(whole, k)
             let extra = (copies.to_f64() - 1.0) * parts.units[k].netlist().instances.len().to_f64()
             if extra > left {
@@ -504,14 +528,14 @@ pub fn map(mut d: synth.ir.Design, move model: synth.tech.Model, move options: O
     let cells = kit.model.library.cells.len()
     // Children come before their parents, so the top is last.
     let order = hierarchy.children_first.clone()
-    if kit.options.keep_from is .Some(_) { original.push_constants(order) }
+    if kit.options.plan.wanted.any({ x => x }) { original.push_constants(order) }
     let warnings: Vec<str> = []
     let notes: Vec<str> = []
     let found = kit.map_all(mut d, original, order, rams, mut notes)?
     if found is .None {
         warnings.push("note: the modules form a combinational loop if they're mapped separately, so all of them are inlined")
         kit.model.library.cells.truncate(cells)
-        kit.options.keep_from = .None
+        kit.options.plan.wanted = Vec.filled(original.modules.len(), false)
         notes.clear()
         found = kit.map_all(mut d, original, order, rams, mut notes)?
     }
@@ -561,5 +585,7 @@ pub fn map(mut d: synth.ir.Design, move model: synth.tech.Model, move options: O
         for w in u.warnings { warnings.push(w.clone()) }
         verilog.push(tied[k].verilog(d, u.module, kit.model))
     }
-    Result { warnings, verilog: std.text.join(verilog, "\n"), report: std.text.join(report, "") }
+    let kept: Set<str> = Set.new()
+    for u in parts.units { kept.insert(u.module.name.clone()) }
+    Result { warnings, kept: write_rules(original, hierarchy, kept), verilog: std.text.join(verilog, "\n"), report: std.text.join(report, "") }
 }
