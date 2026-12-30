@@ -619,7 +619,7 @@ pub fn map(mut d: synth.ir.Design, move model: synth.tech.Model, move options: O
         found = kit.map_all(mut d, original, order, rams, mut notes)?
     }
     let .Some((parts, joined)) = move found else { fail MapError { node: .None, message: "internal error: a loop in the netlist" } }
-    if parts.units.len() > 1 { joined = kit.refine(mut parts, move joined)? }
+    if parts.units.len() > 1 || !parts.units[0].netlist().macros.is_empty() { joined = kit.refine(mut parts, move joined)? }
     let top = parts.units.len() - 1
     let tied: Vec<Netlist> = []
     for u in parts.units {
