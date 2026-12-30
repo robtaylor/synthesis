@@ -344,6 +344,8 @@ const GROWTH: f64 = 0.5
 
 /// How often to go through all modules, at most. Once nothing changes any more, the other rounds cost nothing.
 const ROUNDS: u64 = 8
+/// How many more there are for making modules smaller again, once the design is as fast as it gets.
+const SPARE_ROUNDS: u64 = 3
 /// How much faster than now the critical modules should try to get.
 const AMBITION: f64 = 0.97
 /// How often to size a module that only just makes the design too slow, and how much too slow that is.
@@ -409,62 +411,71 @@ priv fn Kit.draft_late(kit: Kit, mut p: Parts, w: Whole) needs { std.sys.Fs, std
 priv fn Kit.refine(mut kit: Kit, mut p: Parts, move first: Whole) -> Whole needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { MapError, FormatError, synth.ir.Loop, std.sys.IoError } {
     let now = move first
     let own_cells: Map<(u64, u64), u64> = Map.new()
-    // How many changes were kept, and how many when each module last failed to get better. Nothing new comes out of
-    // trying one again before something else changes.
+    // How many changes were kept.
     let changes: u64 = 0
-    let failed: Vec<Option<u64>> = [.None for _ in p.units]
     // Drafts are only sized if they're new or something changed. With several modules, the first sizing was for other periods.
     let sized: Vec<Option<Sized>> = [.None for _ in p.units]
     if p.units.len() == 1 { sized[0] = .Some(Sized { aim: Aim { period: p.units[0].period, bounds: [] }, built: p.units[0].built.clone() }) }
     kit.draft_late(mut p, now)?
-    for _ in 0..ROUNDS {
-        for k in 0..p.units.len() {
-            if failed[k] == .Some(changes) { continue }
-            let period = std.num.max(kit.options.period, now.delay * AMBITION)
-            let (aim, is_same) = kit.look_around(mut now, mut p, k, period, mut own_cells)
-            let drafts = p.units[k].drafts
-            let built: Vec<Built> = if sized[k] is .Some(last) && is_same && last.aim == aim { last.built.clone() } else { [] }
-            assert built.len() <= drafts.len()
-            for b in kit.finish_all(drafts.slice(built.len(), drafts.len()), aim) { built.push(b.clone()) }
-            sized[k] = .Some(Sized { aim: move aim, built: built.clone() })
-            let old = (p.units[k].built.clone(), p.units[k].best)
-            // What's best for the module can be wrong for the design. Then a draft that knows nothing of arrivals may do.
-            let choices = [best_of(built, period, kit.options.leakage_weight)].to_vec()
-            let plain: Vec<u64> = [j for j in 0..drafts.len() if drafts[j].way.arrivals.is_empty()]
-            let second = plain[best_of([built[j].clone() for j in plain], period, kit.options.leakage_weight)]
-            if second != choices[0] { choices.push(second) }
-            p.units[k].built = move built
-            let is_better = false
-            let kept = old.1
-            for choice in choices {
-                p.units[k].best = choice
-                let target = period
-                for n in 1..TRIES + 1 {
-                    let .Some(then) = kit.join(p.units, kit.options.period) else { break }
-                    let (was, is) = (std.num.max(now.delay, kit.options.period), std.num.max(then.delay, kit.options.period))
-                    if is < was * 0.9999 || (is <= was && then.price < now.price) {
-                        now = move then
-                        is_better = true
-                        kept = choice
-                        break
+    // First, every module is sized for a little less time than the design takes, to make it faster. Most modules don't
+    // need that, so then they're sized for just the time it takes.
+    for (ambition, rounds) in [(AMBITION, ROUNDS), (1.0, SPARE_ROUNDS)] {
+        // How many changes were kept when each module last failed to get better. Nothing new comes out of trying one
+        // again before something else changes.
+        let failed: Vec<Option<u64>> = [.None for _ in p.units]
+        for _ in 0..rounds {
+            let before = changes
+            for k in 0..p.units.len() {
+                if failed[k] == .Some(changes) { continue }
+                let period = std.num.max(kit.options.period, now.delay * ambition)
+                let (aim, is_same) = kit.look_around(mut now, mut p, k, period, mut own_cells)
+                let drafts = p.units[k].drafts
+                let built: Vec<Built> = if sized[k] is .Some(last) && is_same && last.aim == aim { last.built.clone() } else { [] }
+                assert built.len() <= drafts.len()
+                for b in kit.finish_all(drafts.slice(built.len(), drafts.len()), aim) { built.push(b.clone()) }
+                sized[k] = .Some(Sized { aim: move aim, built: built.clone() })
+                let old = (p.units[k].built.clone(), p.units[k].best)
+                // What's best for the module can be wrong for the design. Then a draft that knows nothing of arrivals may do.
+                let choices = [best_of(built, period, kit.options.leakage_weight)].to_vec()
+                let plain: Vec<u64> = [j for j in 0..drafts.len() if drafts[j].way.arrivals.is_empty()]
+                let second = plain[best_of([built[j].clone() for j in plain], period, kit.options.leakage_weight)]
+                if second != choices[0] { choices.push(second) }
+                p.units[k].built = move built
+                let is_better = false
+                let kept = old.1
+                for choice in choices {
+                    p.units[k].best = choice
+                    let target = period
+                    for n in 1..TRIES + 1 {
+                        let .Some(then) = kit.join(p.units, kit.options.period) else { break }
+                        let (was, is) = (std.num.max(now.delay, kit.options.period), std.num.max(then.delay, kit.options.period))
+                        if is < was * 0.9999 || (is <= was && then.price < now.price) {
+                            now = move then
+                            is_better = true
+                            kept = choice
+                            break
+                        }
+                        // One that's a little too slow is worth sizing again for a little less time.
+                        let miss = is - was
+                        if n == TRIES || miss <= 0.0 || miss > was * NEAR_MISS || then.price >= now.price { break }
+                        target -= miss * 1.5
+                        let (closer, is_still) = kit.look_around(mut now, mut p, k, target, mut own_cells)
+                        // The others were sized for other times of the modules inside.
+                        if !is_still { sized[k] = .None }
+                        p.units[k].built[choice] = kit.finish(p.units[k].drafts[choice], closer)
                     }
-                    // One that's a little too slow is worth sizing again for a little less time.
-                    let miss = is - was
-                    if n == TRIES || miss <= 0.0 || miss > was * NEAR_MISS || then.price >= now.price { break }
-                    target -= miss * 1.5
-                    let (closer, is_still) = kit.look_around(mut now, mut p, k, target, mut own_cells)
-                    // The others were sized for other times of the modules inside.
-                    if !is_still { sized[k] = .None }
-                    p.units[k].built[choice] = kit.finish(p.units[k].drafts[choice], closer)
+                }
+                p.units[k].best = kept
+                if is_better { changes += 1 } else {
+                    p.units[k].built = old.0
+                    p.units[k].best = old.1
+                    failed[k] = .Some(changes)
                 }
             }
-            p.units[k].best = kept
-            if is_better { changes += 1 } else {
-                p.units[k].built = old.0
-                p.units[k].best = old.1
-                failed[k] = .Some(changes)
-            }
+            if changes == before { break }
         }
+        // With time to spare, the period was what they were sized for already.
+        if now.delay <= kit.options.period { break }
     }
     now
 }

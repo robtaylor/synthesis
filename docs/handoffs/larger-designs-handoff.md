@@ -39,6 +39,7 @@ A build that's refused leaves the old binary in place, so check for `ok: built`.
 | #15 | Buffer signals that pass straight through a kept module |
 | #16 | Compare a Gemmini tile with Yosys, before and after routing |
 | #17 | Count the load outside a module once for outputs that share a net |
+| #18 | Make modules smaller again when the design is as fast as it gets |
 
 ## Open follow-ups (priority-ordered)
 
@@ -55,7 +56,7 @@ The reported delay is right, because the linked design has one wire. But `refine
 **Tried, and not merged:** the branch `see-through` connects whatever such an output feeds to the net at the input, and leaves the output pin open. The proof accepts that, and the design is right. But on top of #17 it made the Gemmini array 0.3 to 2.4% larger at fixed periods, and 17% larger as fast as possible, for 1 ps. With `--keep-from 300` it was 3% faster and 22% larger. `ibex_core` got 1.2% smaller in one setting and 1.4% slower in another. A better model shouldn't make designs larger, so something else is probably off. Two suspects:
 
 - **Outputs that share a net.** `Linked.describe` times each of them without the load of the others, so the parent sees them too early. Either note in the `Cell` which outputs are one net, or let the parent read only one of them.
-- **`refine` takes any gain in speed at any price.** As fast as possible, it accepted 3 ps for 18% more area. Try a limit on what a picosecond may cost.
+- **`refine` takes any gain in speed at any price.** As fast as possible, it accepted 3 ps for 18% more area. Since #18 it makes modules smaller again where that costs no speed, but the tiles of Gemmini are on the slowest paths and stay large. Try a limit on what a picosecond may cost.
 
 Do those first, and then measure `see-through` again.
 
