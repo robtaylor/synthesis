@@ -105,12 +105,12 @@ With a description of the ASAP7 RAM `fakeram7_256x32`, whose area is 344, two si
 
 ### WS3 — Hierarchy
 
-**Status:** In progress. Designed in [Decision 0006](../architecture/decisions/0006-keep-modules-in-the-ir-and-inline-them-in-the-mapper.md). Steps 1, 2 and 5 are done, and so are the naming in step 3, the sizing in step 6 and a first policy for step 7.
+**Status:** In progress. Designed in [Decision 0006](../architecture/decisions/0006-keep-modules-in-the-ir-and-inline-them-in-the-mapper.md). Steps 1, 2, 4 and 5 are done, and so are the naming in step 3, the sizing in step 6 and a first policy for step 7.
 
 1. Check the connections between modules, and add an inliner that `synth map` uses for every instance. Loops, clock crossings and resets are checked on an inlined copy of the design, so they're found exactly as in a flat one.
 2. Let the importer keep instances, behind an option. sv-elab has an experimental mode for this. The kept design, inlined, has to be equivalent to the flat import.
 3. Give modules with the same content one name, and flatten the instances that can't be kept. Left to do: hierarchical references and ports used as reset values, which are errors today.
-4. Prove equivalence one module at a time.
+4. Prove equivalence one module at a time. Done: `check_netlists.py` does this for every netlist that keeps modules. All of `gemm_layer` is proved, and all of `ibex_core` but the module with the multiplier.
 5. Map kept modules separately, link them for timing, and write a hierarchical netlist. Modules that make a clock are inlined. We first wanted the `pin` of a module to be a clock or reset in the file. That was dropped, because a module that only passes a clock on never uses its input as one, so its type would still be unknown.
 6. Give each module the arrival times, required times and loads of its instances. Done: sizing uses all of them, and ABC gets the arrival times. With that and a fix to buffering, the area of `ibex_core` with seven modules kept at 1300 ps fell by 14%. ABC still doesn't know when outputs are needed.
 7. Decide what to inline. Engineers can list the modules to keep in a file, or give a number of levels. Or the tool decides: `--keep-from` sets how small is too small, and modules on slow paths are inlined unless that makes too many copies. Left to do: arithmetic that would merge across a boundary, a number for what each boundary costs, and finding modules on slow paths before they've been mapped.
@@ -153,14 +153,14 @@ First result on 2026-12-29: `ibex_core` was imported with 33 instances, inlined 
 
 **Status:** Not started. Taken over from the first prototype.
 
-Eight designs pass simulation, but Yosys can't finish proving them equivalent to their RTL: `mac`, `sums`, `widths`, `mock-alu`, `ibex_core`, `ibex_ex_block`, `ibex_multdiv_fast` and `ibex_cs_registers`. Most have multipliers.
+Nine designs pass simulation, but Yosys can't finish proving their flat netlists equivalent: `mac`, `sums`, `widths`, `mock-alu`, `ibex_core`, `ibex_ex_block`, `ibex_multdiv_fast`, `ibex_cs_registers` and `ibex_pmp`. Most have multipliers. In `ibex_core` with modules kept, only `ibex_ex_block` is left, and `ibex_cs_registers` is proved when it gets more than a minute. The multipliers in `seq_mac` of `gemm_layer`, which work on 16-bit floats, are proved in seconds.
 
 - Find out for each one which part of the proof doesn't finish.
 - Prove multipliers separately, with a checker that knows about them, and the logic around them as usual.
 
 **Exit criteria:**
 
-- All eight are proved, or the report says which part isn't and why.
+- All nine are proved, or the report says which part isn't and why.
 
 ## Phase exit criteria
 
