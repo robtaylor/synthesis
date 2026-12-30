@@ -1,0 +1,38 @@
+{
+  "mac": {
+    "delay": 441.0,
+    "area": 88.34
+  },
+  "mac --period 300": {
+    "delay": 431.41,
+    "area": 89.78
+  },
+  "sums": {
+    "delay": 602.24,
+    "area": 237.2
+  },
+  "boundaries --keep-levels 9": {
+    "delay": 252.26,
+    "area": 48.55
+  },
+  "hierarchy --keep-levels 9": {
+    "delay": 73.87,
+    "area": 7.76
+  },
+  "macros --keep-levels 9": {
+    "delay": 320.74,
+    "area": 519.64
+  },
+  "ibex_core --period 1300": {
+    "delay": 1291.5,
+    "area": 1169.13
+  },
+  "ibex_core --keep-levels 1": {
+    "delay": 1054.47,
+    "area": 1378.44
+  },
+  "ibex_core --period 1300 --keep-levels 1": {
+    "delay": 1296.76,
+    "area": 1307.74
+  }
+}

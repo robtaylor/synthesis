@@ -31,29 +31,40 @@ def fix_sv2v(verilog: str) -> str:
     return body.sub(lambda m: re.sub(r"\bdecr = 1'b0;", "", m[0]), verilog)
 
 
-def designs(ibex: str, mock_alu: str, only: list[str], examine: Callable[[list[str], Path], str]) -> int:
-    """Run `examine` on each design, with the arguments that import it and the design as plain Verilog."""
+def ibex_sources(ibex: str) -> tuple[list[str], list[str], list[str]]:
+    """The files of Ibex, the options they need, and the folders with the modules they use."""
     rtl, prim = Path(ibex, "rtl"), Path(ibex, "vendor/lowrisc_ip/ip")
     libraries = [prim / "prim/rtl", prim / "prim_generic/rtl"]
     options = [f"-I{prim / 'prim/rtl'}", f"-I{Path(ibex, 'vendor/lowrisc_ip/dv/sv/dv_utils')}", "-DSYNTHESIS"]
-    ibex_files = [*sorted(libraries[0].glob("*_pkg.sv")), rtl / "ibex_pkg.sv", rtl / "ibex_cheriot_pkg.sv",
-                  *(rtl / f"ibex_{m}.sv" for m in IBEX + IBEX_PARTS)]
+    files = [*sorted(libraries[0].glob("*_pkg.sv")), rtl / "ibex_pkg.sv", rtl / "ibex_cheriot_pkg.sv",
+             *(rtl / f"ibex_{m}.sv" for m in IBEX + IBEX_PARTS)]
+    return [*map(str, files)], options, [*map(str, libraries)]
+
+
+def ibex_import(ibex: str, top: str) -> list[str]:
+    """The importer's arguments for a module of Ibex."""
+    files, options, libraries = ibex_sources(ibex)
+    return [*files, *options, *(x for d in libraries for x in ("-y", d)), "--top", top]
+
+
+def designs(ibex: str, mock_alu: str, only: list[str], examine: Callable[[list[str], Path], str]) -> int:
+    """Run `examine` on each design, with the arguments that import it and the design as plain Verilog."""
+    ibex_files, options, libraries = ibex_sources(ibex)
     alu_files = [Path(mock_alu, "MockAlu.v"), Path(mock_alu, "BarrelShifter.v"), MULTIPLIER]
 
     def check_plain(top: str, arguments: list[str], plain: str) -> str:
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory, top + ".v")
             path.write_text(plain)
-            return examine([*arguments, "--top", top], path)
+            return examine(arguments, path)
 
     def check_ibex(top: str) -> str:
-        plain = run("sv2v", *options, *(f"--libdir={d}" for d in libraries), f"--top={top}", *map(str, ibex_files))
+        plain = run("sv2v", *options, *(f"--libdir={d}" for d in libraries), f"--top={top}", *ibex_files)
         if plain.returncode:
             return plain.stderr
-        search = [x for d in libraries for x in ("-y", str(d))]
-        return check_plain(top, [*map(str, ibex_files), *options, *search], fix_sv2v(plain.stdout))
+        return check_plain(top, ibex_import(ibex, top), fix_sv2v(plain.stdout))
 
-    jobs = {"MockAlu": lambda: check_plain("MockAlu", [*map(str, alu_files)],
+    jobs = {"MockAlu": lambda: check_plain("MockAlu", [*map(str, alu_files), "--top", "MockAlu"],
                                            "\n".join(f.read_text() for f in alu_files))}
     jobs |= {f"ibex_{m}": partial(check_ibex, f"ibex_{m}") for m in IBEX}
     unknown = set(only) - set(jobs)
