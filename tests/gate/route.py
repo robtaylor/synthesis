@@ -59,7 +59,6 @@ export MAX_ROUTING_LAYER = M7
     ),
 }
 TOOLS = ("ours", "yosys")
-SECONDS = 3000
 # The utilization of small designs, in percent.
 SPARSE = 20
 
@@ -152,11 +151,11 @@ export OR_SEED = {seed}
             (work / name).write_text(text)
     found = list(work.glob("run/logs/**/6_report.json"))
     if not found:
-        flow = "make DESIGN_CONFIG=/work/config.mk WORK_HOME=/work/run NUM_CORES=2 finish"
+        flow = "make DESIGN_CONFIG=/work/config.mk WORK_HOME=/work/run NUM_CORES={options.cores} finish"
         command = ["docker", "run", "--rm", "--platform", "linux/amd64", "-v", f"{work.resolve()}:/work", options.image]
         with (work / "log").open("w") as log:
             subprocess.run(
-                [*command, "timeout", str(SECONDS), "bash", "-c", f"cd /OpenROAD-flow-scripts/flow && {flow}"],
+                [*command, "timeout", str(options.seconds), "bash", "-c", f"cd /OpenROAD-flow-scripts/flow && {flow}"],
                 stdout=log,
                 stderr=subprocess.STDOUT,
                 check=False,
@@ -193,6 +192,8 @@ def add_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--tightness", type=float, default=0.75, help="the clock period, relative to the faster netlist"
     )
+    parser.add_argument("--cores", type=int, default=2, help="how many each run may use")
+    parser.add_argument("--seconds", type=int, default=3000, help="how long each run may take")
     parser.add_argument("--image", default="openroad/orfs:latest")
     parser.add_argument("--only", nargs="*", default=[], help="modules to route, instead of all of them")
 
