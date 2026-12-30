@@ -571,6 +571,20 @@ test "a parent sees the same delay through described modules as through linked o
     assert free[1][0].rise_limit == 100.0
 }
 
+test "an output that comes straight from an input gets later with its load" {
+    let m = two_kinds()?
+    let (choices, quick) = inverters(m)
+    let own = child(m)
+    let alone = link([own.seen()], m)
+    // The input gets 2 ps later with each fF.
+    let edge = Bound { wave: IDEAL, at_load: 0.0, resistance: 2.0, load: 1.0, rise_limit: 100.0, fall_limit: 100.0 }
+    let around = Surroundings { driver: choices[quick].clone(), load: 1.0, period: 100.0, bounds: [[edge.clone()] for _ in own.ports] }
+    let t = Timer.new(alone.netlist, m, move around)
+    t.rebuild(alone.netlist, m)
+    // `z` is the input, passed on.
+    assert alone.describe(t, m, [0], own, [.None, .None, .None, .None], []).resistance(2) == 2.0
+}
+
 test "a signal that feeds many modules gets buffers" {
     let m = two_kinds()?
     let (choices, quick) = inverters(m)

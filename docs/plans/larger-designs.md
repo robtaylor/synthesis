@@ -138,7 +138,7 @@ First result on 2026-12-29: `ibex_core` was imported with 33 instances, inlined 
 
 ### WS5 — Accelerators
 
-**Status:** Not started. Needs WS2 and WS3.
+**Status:** In progress. The compute array of Gemmini maps, see [Modules](../architecture/mapping.md#modules). Its memories and controller, the comparison with Yosys and routing are left.
 
 - Pin the generated Verilog of one Gemmini configuration. Then do the small NVDLA configuration, if its licence allows.
 - Compare with Yosys and ABC after routing, as the first prototype did. Do it on GT2N as well as ASAP7, starting with one threshold voltage. See the [notes on GT2N](../research/process-aware.md#11-inventory-of-open-libraries-measured-typical-corner-unless-stated).
