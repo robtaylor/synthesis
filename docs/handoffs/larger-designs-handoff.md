@@ -17,7 +17,7 @@
 ~/.blood/bin/blood build synth.main -o build/synth
 python3 tests/gate/check_netlists.py SYNTH_IMPORT build/synth ABC LIBERTY... \
   --rtl importer/tests/rtl/{boundaries,hierarchy,macros,kept_clocks}.sv "--map=--keep-levels 9" --break 8
-# Expect: 49 tests pass, "ok: built", "ok" for each of the four files, and all 104 wrong netlists found.
+# Expect: 50 tests pass, "ok: built", "ok" for each of the four files, and all 104 wrong netlists found.
 ```
 
 A build that's refused leaves the old binary in place, so check for `ok: built`.
@@ -36,6 +36,7 @@ A build that's refused leaves the old binary in place, so check for `ok: built`.
 | #12 | Size drafts only once for the same surroundings |
 | #13 | Map modules that don't use each other at the same time |
 | #14 | Share the time of paths that come back to a module |
+| #15 | Buffer signals that pass straight through a kept module |
 
 ## Open follow-ups (priority-ordered)
 
@@ -63,6 +64,14 @@ It's the only module of `ibex_core` without a proof. This belongs to WS6, with t
 
 `excludes` does since #9, but `implies` and `ReadUse.ignores` still take it as one item. That can cost a register or a macro. One function that says whether a condition forces a literal could serve all three.
 
+### 7. Compare the Gemmini array with Yosys (in progress)
+
+- **Input:** `gemmini.v` from HighTide's commit `0f386b8`, in `designs/src/gemmini/`. Its SHA-256 starts with `60f4edab`. Import it with `--top gemmini --best-effort-hierarchy`, and map it with a `--keep` file that says `keep Tile*`.
+- **One tile first:** cut the file before `module Tile_240`, so that `Tile` is the top. Run `tests/gate/compare_yosys.py` on it with five runs.
+- **Then the array,** and then routing with `tests/gate/route.py`. HighTide routes it at 1500 ps on ASAP7, with 660,386 cells and a shortest period of 1416 ps.
+- **Same cells for both tools:** use `--dont-use '*x1p*_ASAP7*,*xp*_ASAP7*,SDF*,ICG*'`, as OpenROAD-flow-scripts does. The 622 ps in the mapping reference were measured with all cells.
+- **Not run with the final version of #15:** the small RAM designs, `gemm_layer`, and Gemmini with `--keep-from 300`. A stricter version left the first two as they were, and got 811 ps for the third.
+
 ## Critical context
 
 - **Test the proof after changing it.** `check_netlists.py --break 8` makes wrong netlists, and the proof has to fail on them. Yosys's `opt` after a first round of `equiv_simple` removed points that weren't proved yet, so wrong netlists passed. `connect -set` without `-nounset` takes away drivers.
@@ -73,6 +82,7 @@ It's the only module of `ibex_core` without a proof. This belongs to WS6, with t
 - **Small changes move the results.** Other orders of the same steps moved the delay or area of `ibex_core` by several percent in either direction. Measure `ibex_core` with `--period 1300 --keep-levels 1`, with `--keep-levels 1`, with `--period 1300 --keep-from 500`, with `--period 1300 --keep-from 1`, and `gemm_layer` with `--keep-from 300`.
 - **Time old and new in turn, with nothing else running.** The CPU time of the same run varies by up to 30% with what runs next to it. This made a change look 13% faster on `ibex_core` that gains nothing there.
 - **Keep the order of `Parts.units`.** `refine` goes through them in order, and another order gives other results.
+- **The importer stays on slang and sv-elab.** The user confirmed this on 2026-12-30, instead of Surelog. If sv-elab gets in the way, write our own lowering on slang's syntax tree. Its project doesn't accept contributions written with AI.
 - **The ABC in use** is upstream commit `f53b016`, unmodified. Its `&dch` loses some origins. The user has said that fixing this can follow the prototype.
 
 ## References
