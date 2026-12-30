@@ -133,7 +133,7 @@ The search repeats until it finds no more, because leaving a bit out can show th
 
 ## Candidates
 
-`flow.blood` builds up to 15 netlists for a module, in parallel. It first tries eight arithmetic styles with one ABC recipe, leaving out those that give the same logic as another. It then tries seven more recipes with the best style. The recipes differ in how much they restructure and how much delay they trade for area.
+`flow.blood` builds up to 15 netlists for a module, in parallel. It first tries eight arithmetic styles with one ABC recipe, leaving out those that give the same logic as another. It then tries seven more recipes with the best style. While `--keep-from` is still deciding what to inline, that second step waits, because most of those netlists would be thrown away. The recipes differ in how much they restructure and how much delay they trade for area.
 
 Each candidate is buffered and sized before they're compared. Of those that meet `--period`, the one with the lowest price wins. If none does, or no period was given, the winner has the lowest price of those within 2% of the fastest. The [price](#leakage) combines area and leakage. The report lists them all.
 
@@ -166,8 +166,8 @@ First, `Design.push_constants` looks for inputs that get the same constant in ev
 
 `link` puts the mapped modules together into one flat netlist, which the usual `Timer` times. This serves two purposes:
 
-- **Finding modules in the way.** `Linked.crossed` finds modules with a slow path that has at least 12% of the slowest path's delay on each side of a port. Nothing can restructure the logic on both sides together, so such a path would stay slow. With `--keep-from` alone, the module is inlined, and its parents are mapped again. With the other options it stays, and the report says so. A path that meets `--period` doesn't count. All the copies together may add up to half of the cells that the design has with each module counted once. Modules over that limit are kept, and the report names them.
-- **Mapping again for what's around.** `Kit.draft_late` runs ABC again for each module, with the latest arrival of each input of its logic over all uses of the module. Then `Kit.refine` goes through the modules three times. It sizes all drafts of a module for the latest arrival, earliest requirement and largest load over all its uses. In the whole design, it tries the best draft, and also the best of those that were made without arrivals. It keeps a change only if the design gets better.
+- **Finding modules in the way.** `Linked.crossed` finds modules with a slow path that has at least 12% of the slowest path's delay on each side of a port. Nothing can restructure the logic on both sides together, so such a path would stay slow. With `--keep-from` alone, the module is inlined, and its parents are mapped again. When no more modules are in the way, the other recipes are tried and the check is repeated. With the other options it stays, and the report says so. A path that meets `--period` doesn't count. All the copies together may add up to half of the cells that the design has with each module counted once. Modules over that limit are kept, and the report names them.
+- **Mapping again for what's around.** `Kit.draft_late` runs ABC again for each module, with the latest arrival of each input of its logic over all uses of the module. Then `Kit.refine` goes through the modules three times. It sizes all drafts of a module for the latest arrival, earliest requirement and largest load over all its uses. In the whole design, it tries the best draft, and also the best of those that were made without arrivals. It keeps a change only if the design gets better. If a module saves area but makes the design up to 5% too slow, it's sized again for a little less time, up to three times.
 
 ABC gets the arrivals twice, because its commands read them from different places. `&nf` takes them in ps from a file of constraints. `&syn2`, `&syn4` and `&b` take them as levels from the timing part of the XAIGER file, with one fanout-of-4 delay as a level. `&if` works with that too, but `&dch` and `&synch2` ignored them in our test and can undo what the others did. No change to ABC was needed. In the report, `arrivals` marks the drafts that were made this way.
 
@@ -178,14 +178,17 @@ Results on ASAP7 before placement, on 2026-12-30. The last column is from before
 | Design | Options | Modules left | Delay, ps | Area | Time, s | Delay and area before |
 |---|---|---|---|---|---|---|
 | `ibex_core` | `--period 1300` | 1 | 1291.5 | 1169 | 31 | the same |
-| `ibex_core` | `--period 1300 --keep-from 500` | 4 | 1297.3 | 1216 | 57 | 1294.5, 1239 |
+| `ibex_core` | `--period 1300 --keep-from 500` | 2 | 1298.4 | 1197 | 48 | 1294.5, 1239 |
+| `ibex_core` | `--period 1300 --keep-from 1` | 9 | 1298.9 | 1237 | 133 | not run |
 | `ibex_core` | `--period 1300 --keep-levels 1` | 7 | 1299.2 | 1322 | 42 | 1298.4, 1538 |
 | `ibex_core` | `--period 1300`, keeping `ibex_ex_block*` and `ibex_if_stage*` | 3 | 1295.4 | 1239 | 34 | 1289.1, 1313 |
 | `ibex_core` | none | 1 | 796.7 | 1512 | 34 | the same |
 | `ibex_core` | `--keep-levels 1` | 7 | 1162.4 | 1448 | 43 | 1166.9, 1446 |
-| `gemm_layer` | `--keep-from 300` | 2 | 423.3 | 158,487 | 149 | 837.8, 134,543 |
+| `gemm_layer` | `--keep-from 300` | 2 | 423.3 | 158,508 | 145 | 837.8, 134,543 |
 
-Keeping modules hardly pays off for `ibex_core`. At 1300 ps it costs 4 to 13% more area. As fast as possible, seven kept modules make it 46% slower. At 1000 ps, `--keep-from 500` finds every module on a slow path and inlines all of them, so the time spent on them is lost.
+Keeping modules hardly pays off for `ibex_core`. At 1300 ps it costs 2 to 13% more area. As fast as possible, seven kept modules make it 46% slower. At 1000 ps, `--keep-from 500` finds every module on a slow path and inlines all of them, so the time spent on them is lost. That's the right choice. We tried `Kit.refine` on the modules before deciding, and inlined only those that were still in the way. It kept three more modules at 1150 and 1200 ps, for 8 to 9% more area and no less time. At 1000 ps it still inlined all of them.
+
+Sizing again after a near miss matters most when nearly all logic is in one module. With `--period 1300 --keep-from 1`, `refine` used to reject a much smaller top module because the design then took 1302.9 ps. The area was 1531, and it's 1237 now. At 1150 and 1200 ps with `--keep-from 500`, the area is up to 1.7% larger than before these changes.
 
 `Kit.refine` changes one module at a time and never goes back, so where it ends depends on the order. Small changes to it moved single results by several percent in either direction. An earlier version reached 1119.6 ps with `--keep-levels 1`.
 
