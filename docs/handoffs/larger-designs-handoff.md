@@ -73,7 +73,12 @@ The second suspect was right, for Gemmini. `refine` tries two drafts for each mo
 
 With a period, the limit changes nothing. There, `see-through` alone made the Gemmini array 2.4% larger at 640 ps and 0.6% larger at 700 ps, and `ibex_core` with `--keep-levels 1` 1.2% smaller at 1300 ps.
 
-**Next:** look into outputs that share a net, the first suspect, because the tiles still get 3% slower with `see-through`. Then decide whether to merge. Both branches still need a unit test, the netlist check with `--break 8`, new numbers in `results.json` if they change, and /simplify.
+**The tiles get 3% slower with `see-through` because of how they're sized.** One draft of `Tile` (number 11) gives `main` its good result: when it's sized for 606 ps, it gets 622 ps with an area of 281. With `see-through`, the same draft sized for 607 ps only gets 638 ps with 277. Two other ideas were tried, made no difference, and were taken out again:
+
+- **Outputs that share a net:** `Linked.describe` added the load of the others to each of them, in equal shares. All three designs came out the same.
+- **A third choice in `refine`:** the draft with the least `price * delay^4`, next to the two that it tries now.
+
+**Next:** find out what stops the sizing of draft 11 at 638 ps. Compare its bounds with and without `see-through`, first for the inputs that go straight through, which now have the load of what's behind them. If it's fixed, merge both branches. Until then, `price` alone is hardly worth it. Both still need a unit test, the netlist check with `--break 8`, new numbers in `results.json` if they change, and /simplify.
 
 ### 2. Keep whole tiles on Gemmini (medium)
 
