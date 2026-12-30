@@ -8,7 +8,7 @@
 
 **Goal of this session:** map designs with many copies of a module without flattening them, at little cost in speed and area. This is WS3 of the [plan](../plans/larger-designs.md).
 
-**Next session should pick up:** finish follow-up 8 on the branch `yosys-results`, which contains `route-arrays`. Then read the routed array from Yosys (follow-up 7) and route both arrays again with `--latency 400`. After that comes follow-up 1, starting with a limit on what a picosecond may cost.
+**Next session should pick up:** follow-up 1. The branch `price` has a try at a limit on what speed may cost. Then route both arrays again, each with its own `--latency` (follow-up 7).
 
 **Verification command:**
 
@@ -41,6 +41,7 @@ A build that's refused leaves the old binary in place, so check for `ok: built`.
 | #17 | Count the load outside a module once for outputs that share a net |
 | #18 | Make modules smaller again when the design is as fast as it gets |
 | #20 | Run the tests, proofs and a comparison of results in CI |
+| #21 | Compare with stored results of Yosys in CI |
 
 ## Open follow-ups (priority-ordered)
 
@@ -89,25 +90,16 @@ It's the only module of `ibex_core` without a proof. This belongs to WS6, with t
 - **To repeat it for the tile:** cut the file before `module Tile_240`, so that `Tile` is the top. Then run `tests/gate/compare_yosys.py` with `--keep`, and `tests/gate/route.py` on what it leaves.
 - **One tile is done,** with results in WS5 of the [plan](../plans/larger-designs.md). After routing it's 21% faster than that of Yosys at the same area, or 43% smaller and 14% faster when it only aims for the speed of Yosys.
 - **The array is done before placement,** with results in WS5 too. Aiming for the speed of Yosys, ours has 28% less area. As fast as possible, it's 37% faster and 38% larger.
-- **Our array is routed,** aiming for the speed of Yosys: 818 ps between registers, with a cell area of 61,582 and 490,118 cells, no design rule errors and no hold violations. It took about an hour on the eight cores of Docker. That's one run, on 2026-12-30.
-- **Its delay with ports is wrong.** `route.py` assumed that the clock takes 36 ps to the registers, and in the array it takes about 400. So every path to an output looked 350 ps too slow, and the flow spent its effort there. The tile isn't affected, because its slowest paths go from port to port. `route.py` now has `--latency`, and reports the delay between registers by itself.
-- **The array from Yosys was started with the same wrong assumption.** Compare the two between registers only. For a clean comparison, route both again with `--latency 400`.
+- **Both arrays are routed,** ours aiming for the speed of Yosys, with results in WS5. Ours gets 818 ps between registers with an area of 61,268, and that of Yosys 1042 ps with 95,116. It took 74 and 90 minutes on the eight cores of Docker. That's one run of each, on 2026-12-30.
+- **The delay with ports is wrong in both.** `route.py` assumed that the clock takes 36 ps to the registers, and it takes about 400 in our array and 515 in that of Yosys. The flow spent its effort on paths to outputs that only looked slow. The tile isn't affected, because its slowest paths go from port to port. `route.py` now has `--latency`, but it's the same for both tools. For a clean comparison, route each with its own.
+- **The last step runs out of memory for the array from Yosys.** The power analysis needs more than the 15 GB that Docker has. The routed design is complete before that. OpenSTA can time it from `6_final.v`, `6_final.sdc` and `6_final.spef`. For our array that gives exactly the timing of the flow. The areas above are from OpenSTA too, for both. They leave out 10,774 cells that aren't in the netlist, worth 0.5% of our area.
 - **To start it again:** make a directory with the netlists and a `summary.json` like the one that `compare_yosys.py --keep` writes, with `gemmini` as `top`. Then run `route.py DIRECTORY --runs 1 --jobs 1 --cores 6 --seconds 28800 --latency 400 --equal-speed`.
 - **After that:** our netlist for full speed. HighTide routes the array at 1500 ps on ASAP7, with 660,386 cells and a shortest period of 1416 ps.
 - **Same cells for both tools:** use `--dont-use '*x1p*_ASAP7*,*xp*_ASAP7*,SDF*,ICG*'`, as OpenROAD-flow-scripts does. The 622 ps in the mapping reference were measured with all cells.
 
-### 8. Results of Yosys in CI (in progress)
+### 8. Run time in CI (small)
 
-Since #20, CI runs the tests, the proofs of four small designs, and `tests/gate/check_results.py`, which compares our delay and area with `results.json`. The user wants a comparison with Yosys too. They suggested to store its results by version, and to make them again only when that changes.
-
-**State of the branch `yosys-results` (pull request #21):** `check_results.py` compares `mac`, `sums` and `ibex_core` with `yosys.json`, at full speed and at the speed of Yosys. Each entry has a key made from everything that its results depend on, including our code that runs Yosys. A wrong key fails the check, and `--yosys STA --update` makes the results again. For that, put the Yosys of the same version as in `.github/tools.sh` first on the path. CI only checks keys, so it doesn't need OpenSTA or sv2v. Their versions are stored with the results, but not checked.
-
-/simplify was run on the branch, and a wrong key was seen to fail on `mac`.
-
-**Left to do:**
-
-- Merge #21 once its CI passes. That's also the check that Linux makes the same keys as macOS.
-- Show run time, but only as a trend. Compare with `main` or Yosys in the same job.
+CI compares our delay and area with `results.json`, and with stored results of Yosys in `yosys.json` (#20, #21). The user also asked for execution speed. Only show it as a trend, and compare with `main` or Yosys in the same job, because the runners vary.
 
 ### 9. `mac` is slower without a period (small)
 
