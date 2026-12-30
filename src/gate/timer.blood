@@ -60,6 +60,9 @@ pub struct Bound {
     pub load: f64
     pub rise_limit: f64
     pub fall_limit: f64
+    /// The first output bit, counted over all ports, that's on the same net outside. Copies of a sign bit share one,
+    /// for example. Each of them has the whole load.
+    pub outside: u64
 }
 
 /// What timing needs to know about one choice in a family.
@@ -253,6 +256,8 @@ pub fn Timer.connect(mut t: Timer, n: Netlist, m: synth.tech.Model) {
     t.bounds = Vec.filled(n.nets, .None)
     t.port_limits = Vec.filled(n.nets, (ALWAYS, ALWAYS))
     t.fixed_loads = Vec.filled(n.nets, 0.0f64)
+    // The nets here that already have the load of a net outside.
+    let counted: Set<(u64, u64)> = Set.new()
     for k in 0..n.ports.len() {
         let p = n.ports[k]
         for b in 0..p.nets.len() {
@@ -265,6 +270,7 @@ pub fn Timer.connect(mut t: Timer, n: Netlist, m: synth.tech.Model) {
             }
             t.ports[x] += 1
             let (load, rise, fall) = if bound is .Some(o) { (o.load, o.rise_limit, o.fall_limit) } else { (t.around.load, t.around.period, t.around.period) }
+            if bound is .Some(o) && !counted.insert((x, o.outside)) { load = 0.0 }
             t.fixed_loads[x] += load
             t.port_limits[x] = (std.num.min(t.port_limits[x].0, rise), std.num.min(t.port_limits[x].1, fall))
         }

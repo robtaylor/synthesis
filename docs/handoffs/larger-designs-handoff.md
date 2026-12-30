@@ -8,7 +8,7 @@
 
 **Goal of this session:** map designs with many copies of a module without flattening them, at little cost in speed and area. This is WS3 of the [plan](../plans/larger-designs.md).
 
-**Next session should pick up:** WS5 of the [plan](../plans/larger-designs.md), which has started with the compute array of Gemmini. Compare it with Yosys, before and after routing. Follow-ups 1 and 2 come from there, and follow-up 1 is the most important one. Remapping before deciding what to inline was tried, and it made designs larger.
+**Next session should pick up:** WS5 of the [plan](../plans/larger-designs.md), which has started with the compute array of Gemmini. Follow-up 1 is the most important one, and then the array has to be routed. Remapping before deciding what to inline was tried, and it made designs larger.
 
 **Verification command:**
 
@@ -17,7 +17,7 @@
 ~/.blood/bin/blood build synth.main -o build/synth
 python3 tests/gate/check_netlists.py SYNTH_IMPORT build/synth ABC LIBERTY... \
   --rtl importer/tests/rtl/{boundaries,hierarchy,macros,kept_clocks}.sv "--map=--keep-levels 9" --break 8
-# Expect: 50 tests pass, "ok: built", "ok" for each of the four files, and all 104 wrong netlists found.
+# Expect: 51 tests pass, "ok: built", "ok" for each of the four files, and all 104 wrong netlists found.
 ```
 
 A build that's refused leaves the old binary in place, so check for `ok: built`.
@@ -37,6 +37,8 @@ A build that's refused leaves the old binary in place, so check for `ok: built`.
 | #13 | Map modules that don't use each other at the same time |
 | #14 | Share the time of paths that come back to a module |
 | #15 | Buffer signals that pass straight through a kept module |
+| #16 | Compare a Gemmini tile with Yosys, before and after routing |
+| #17 | Count the load outside a module once for outputs that share a net |
 
 ## Open follow-ups (priority-ordered)
 
@@ -50,13 +52,16 @@ The user asked on 2026-12-30 to treat this as important. An output that comes st
 
 The reported delay is right, because the linked design has one wire. But `refine` can only reject a bad result, and not find the better one.
 
-**Proposed fix:** while mapping the parent, connect whatever the output feeds to the net at the input, and leave the output pin open. The special cases in `Linked.describe` then go. The Verilog writer and the netlist proof have to accept open outputs. A buffer inside the module for each such signal is simpler, but costs area and delay in every copy.
+**Tried, and not merged:** the branch `see-through` connects whatever such an output feeds to the net at the input, and leaves the output pin open. The proof accepts that, and the design is right. But on top of #17 it made the Gemmini array 0.3 to 2.4% larger at fixed periods, and 17% larger as fast as possible, for 1 ps. With `--keep-from 300` it was 3% faster and 22% larger. `ibex_core` got 1.2% smaller in one setting and 1.4% slower in another. A better model shouldn't make designs larger, so something else is probably off. Two suspects:
 
-**Test:** a driver with a sink of its own and a load behind a module that passes the signal on. The parent alone has to give the same delay as the linked design. Then measure the Gemmini array and the four `ibex_core` settings.
+- **Outputs that share a net.** `Linked.describe` times each of them without the load of the others, so the parent sees them too early. Either note in the `Cell` which outputs are one net, or let the parent read only one of them.
+- **`refine` takes any gain in speed at any price.** As fast as possible, it accepted 3 ps for 18% more area. Try a limit on what a picosecond may cost.
+
+Do those first, and then measure `see-through` again.
 
 ### 2. Keep whole tiles on Gemmini (medium)
 
-`--keep-from 300` keeps processing elements and gets 811 ps, and keeping the tiles by name gets 622. The report says that the processing elements stay because inlining them would make 512 copies. But they'd go into two kinds of tile, so only two of each have to be mapped. Check how `Parts.copies` counts that, and why the tiles didn't stay.
+`--keep-from 300` keeps processing elements and gets 831 ps, and keeping the tiles by name gets 622. The report says that the processing elements stay because inlining them would make 512 copies. But they'd go into two kinds of tile, so only two of each have to be mapped. Check how `Parts.copies` counts that, and why the tiles didn't stay.
 
 ### 3. Limits for each use of a module (medium)
 
@@ -79,10 +84,9 @@ It's the only module of `ibex_core` without a proof. This belongs to WS6, with t
 - **Input:** `gemmini.v` from HighTide's commit `0f386b8`, in `designs/src/gemmini/`. Its SHA-256 starts with `60f4edab`. Import it with `--top gemmini --best-effort-hierarchy`, and map it with a `--keep` file that says `keep Tile*`.
 - **To repeat it for the tile:** cut the file before `module Tile_240`, so that `Tile` is the top. Then run `tests/gate/compare_yosys.py` with `--keep`, and `tests/gate/route.py` on what it leaves.
 - **One tile is done,** with results in WS5 of the [plan](../plans/larger-designs.md). After routing it's 21% faster than that of Yosys at the same area, or 43% smaller and 14% faster when it only aims for the speed of Yosys.
-- **Our array** reaches 648 ps with an area of 118,419 before placement, with the same cells for both tools. It takes 54 s.
-- **Left: the array with Yosys.** Mapping it flat takes ABC more than 13 minutes. Then route both arrays with `tests/gate/route.py`. HighTide routes it at 1500 ps on ASAP7, with 660,386 cells and a shortest period of 1416 ps.
+- **The array is done before placement,** with results in WS5 too. Aiming for the speed of Yosys, ours has 28% less area. As fast as possible, it's 37% faster and 38% larger.
+- **Left: route both arrays** with `tests/gate/route.py`. HighTide routes it at 1500 ps on ASAP7, with 660,386 cells and a shortest period of 1416 ps.
 - **Same cells for both tools:** use `--dont-use '*x1p*_ASAP7*,*xp*_ASAP7*,SDF*,ICG*'`, as OpenROAD-flow-scripts does. The 622 ps in the mapping reference were measured with all cells.
-- **Not run with the final version of #15:** the small RAM designs, `gemm_layer`, and Gemmini with `--keep-from 300`. A stricter version left the first two as they were, and got 811 ps for the third.
 
 ## Critical context
 
