@@ -60,9 +60,20 @@ The reported delay is right, because the linked design has one wire. But `refine
 - **Outputs that share a net.** `Linked.describe` times each of them without the load of the others, so the parent sees them too early. Either note in the `Cell` which outputs are one net, or let the parent read only one of them.
 - **`refine` takes any gain in speed at any price.** As fast as possible, it accepted 3 ps for 18% more area. Since #18 it makes modules smaller again where that costs no speed, but the tiles of Gemmini are on the slowest paths and stay large. Try a limit on what a picosecond may cost.
 
-The parent's own delay was within about 1% of the design's, and on the slow side, in a trace of the Gemmini array with `see-through`. So the second suspect is more likely.
+The second suspect was right, for Gemmini. `refine` tries two drafts for each module, and it took the second for 0.4% more speed and 21% more area.
 
-On top of #18 (branch `see-through-2`), as fast as possible, the Gemmini array with tiles kept gets 619.9 ps and an area of 99,662, against 622.5 ps and 84,333 without. `ibex_core` with `--keep-levels 1` gets 1060.9 ps and 1371, against 1054.5 ps and 1378. At 1300 ps, `--keep-levels 1` gets smaller, 1292 against 1308, and `--keep-from 1` stays about the same, 1297 against 1295. So it still isn't worth merging. Measure it again when `refine` has a limit on cost.
+**A limit on the price** is on the branch `price`, and on `see-through-2` together with `see-through`. Without a period, a design is as good as `price * delay^4`. `refine` first takes everything that's faster, as before, and notes the best design on the way, after every change it keeps. It goes back to that one before it makes modules smaller, and from then on more speed has to be worth its price. Limiting each step instead doesn't work, because a costly step can pay off later. With 8 instead of 4, the tiles stay as large as before. Delay in ps and area, as fast as possible:
+
+| | `main` | `price` | `see-through-2` |
+|---|---|---|---|
+| Gemmini, tiles kept by name | 622.5 / 84,333 | 622.5 / 84,297 | 642.7 / 80,675 |
+| Gemmini, `--keep-from 300` | 831.4 / 68,458 | 845.5 / 62,799 | 814.2 / 61,068 |
+| `ibex_core`, `--keep-levels 1` | 1054.5 / 1378 | 1055.6 / 1376 | 1060.9 / 1371 |
+| `gemm_layer`, `--keep-from 300` | 423.2 / 156,758 | not measured | 423.2 / 156,758 |
+
+With a period, the limit changes nothing. There, `see-through` alone made the Gemmini array 2.4% larger at 640 ps and 0.6% larger at 700 ps, and `ibex_core` with `--keep-levels 1` 1.2% smaller at 1300 ps.
+
+**Next:** look into outputs that share a net, the first suspect, because the tiles still get 3% slower with `see-through`. Then decide whether to merge. Both branches still need a unit test, the netlist check with `--break 8`, new numbers in `results.json` if they change, and /simplify.
 
 ### 2. Keep whole tiles on Gemmini (medium)
 
