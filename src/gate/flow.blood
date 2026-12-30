@@ -220,7 +220,7 @@ priv fn lower_all(m: synth.ir.Module, model: synth.tech.Model, idle: Idle) -> Ve
 priv fn best_of(built: Vec<Built>, period: f64, weight: f64) -> u64 {
     let fastest = std.f64.INFINITY
     for b in built { fastest = std.num.min(fastest, b.delay) }
-    let limit = std.num.max(period, fastest * 1.02)
+    let limit = if fastest <= period { period } else { fastest * 1.02 }
     let best: Option<u64> = .None
     for k in 0..built.len() {
         if built[k].delay > limit { continue }
