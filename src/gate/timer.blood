@@ -18,6 +18,8 @@ const ALWAYS: f64 = 1.0e30
 
 /// A signal that never switches.
 const STILL: Wave = Wave { rise: NEVER, fall: NEVER, rise_slew: 0.0, fall_slew: 0.0 }
+/// One that switches at once, at the start.
+const IDEAL: Wave = Wave { rise: 0.0, fall: 0.0, rise_slew: 0.0, fall_slew: 0.0 }
 
 /// When the later edge is there.
 fn Wave.latest(w: Wave) -> f64 { std.num.max(w.rise, w.fall) }
@@ -155,7 +157,7 @@ priv fn Drive.setup(d: Drive, m: synth.tech.Model, input: Wave) -> (f64, f64) {
 }
 
 /// The longest setup time of each edge at a pin, or 0 if it has none. It can be negative.
-priv fn worst_setup(pin: synth.tech.Pin, input: Wave) -> (f64, f64) {
+fn worst_setup(pin: synth.tech.Pin, input: Wave) -> (f64, f64) {
     let (rise, fall) = (NEVER, NEVER)
     for a in pin.arcs {
         if !(a.kind is .Setup(_)) { continue }
@@ -320,8 +322,7 @@ fn Timer.drive(t: Timer, n: Netlist, i: u64) -> view Drive {
 
 /// The wave on a net whose driver sees a load.
 fn Timer.wave_at(t: Timer, n: Netlist, m: synth.tech.Model, net: u64, load: f64) -> Wave {
-    let ideal = Wave { rise: 0.0, fall: 0.0, rise_slew: 0.0, fall_slew: 0.0 }
-    if t.is_clock[net] { return ideal }
+    if t.is_clock[net] { return IDEAL }
     if t.driver[net] == NOBODY {
         if t.launches[net] is .Some(from) { return launch_wave(m.library.cells[from.1], from.2, load) }
         // A constant never switches.
@@ -334,8 +335,8 @@ fn Timer.wave_at(t: Timer, n: Netlist, m: synth.tech.Model, net: u64, load: f64)
                 ..o.wave
             }
         }
-        let loaded = t.port_driver.wave([ideal], load)
-        let empty = t.port_driver.wave([ideal], 0.0)
+        let loaded = t.port_driver.wave([IDEAL], load)
+        let empty = t.port_driver.wave([IDEAL], 0.0)
         return Wave { rise: loaded.rise - empty.rise, fall: loaded.fall - empty.fall, rise_slew: loaded.rise_slew, fall_slew: loaded.fall_slew }
     }
     let i = t.driver[net]
@@ -350,7 +351,7 @@ pub fn Timer.update(mut t: Timer, n: Netlist, m: synth.tech.Model) {
         let x = n.instances[i]
         for k in 0..x.inputs.len() { t.loads[x.inputs[k]] += t.drives[x.family][x.size].loads[k] }
     }
-    t.waves = [if t.driver[x] == NOBODY { t.wave_at(n, m, x, t.loads[x]) } else { Wave { rise: 0.0, fall: 0.0, rise_slew: 0.0, fall_slew: 0.0 } } for x in 0..n.nets]
+    t.waves = [if t.driver[x] == NOBODY { t.wave_at(n, m, x, t.loads[x]) } else { IDEAL } for x in 0..n.nets]
     for i in t.order {
         let net = n.instances[i].output
         t.waves[net] = t.wave_at(n, m, net, t.loads[net])
