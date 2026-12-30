@@ -138,7 +138,7 @@ First result on 2026-12-29: `ibex_core` was imported with 33 instances, inlined 
 
 ### WS5 — Accelerators
 
-**Status:** In progress. The compute array of Gemmini maps, see [Modules](../architecture/mapping.md#modules). Its memories and controller are left, and so is routing the array.
+**Status:** In progress. The compute array of Gemmini maps, see [Modules](../architecture/mapping.md#modules). Its memories and controller are left, and so is routing the array at full speed.
 
 - Pin the generated Verilog of one Gemmini configuration. Then do the small NVDLA configuration, if its licence allows.
 - Compare with Yosys and ABC after routing, as the first prototype did. Do it on GT2N as well as ASAP7, starting with one threshold voltage. See the [notes on GT2N](../research/process-aware.md#11-inventory-of-open-libraries-measured-typical-corner-unless-stated).
@@ -160,6 +160,16 @@ The whole array, with 1024 processing elements, before placement and with the sa
 | Ours, aiming for the speed of Yosys | 849 | 61,427 | 30 s |
 | Yosys, full speed, Kogge-Stone adders | 1043 | 84,932 | 21 minutes, with other jobs running |
 | Yosys, full speed, its default adders | 1071 | 86,510 | 21 minutes, with other jobs running |
+
+The array was also routed once for each tool, ours aiming for the speed of Yosys:
+
+| | Ours | Yosys | Ours relative to Yosys |
+|---|---|---|---|
+| Delay between registers, ps | 818 | 1042 | 0.78 |
+| Cell area | 61,268 | 95,116 | 0.64 |
+| Gates and registers | 479,344 | 790,235 | 0.61 |
+
+Neither has violations of hold times or design rules. The delay only counts paths between registers, because both runs assumed that the clock takes 36 ps to the registers. It takes 400 to 535 ps, so paths to the outputs looked too slow, and the flow worked on those for nothing. That can have made both designs larger or slower.
 
 **Exit criteria:**
 
