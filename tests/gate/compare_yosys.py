@@ -168,6 +168,10 @@ def best_yosys(
     return adder, runs[adder]
 
 
+def clocks_of(ir: str) -> list[str]:
+    return re.findall(r'input "(\S+)" clock', ir)
+
+
 def our_netlist(period: float, seed: int) -> str:
     return f"ours-{period:.0f}-{seed}.v"
 
@@ -191,7 +195,7 @@ def compare(options: argparse.Namespace, arguments: list[str], rtl: Path) -> str
         return imported.stderr
     ir = imported.stdout
     top = re.search(r'^module "(.*)"', ir, re.MULTILINE).group(1)
-    clocks = re.findall(r'input "(\S+)" clock', ir)
+    clocks = clocks_of(ir)
     seeds = range(options.runs)
     with nullcontext(tempfile.mkdtemp(dir=options.keep)) if options.keep else tempfile.TemporaryDirectory() as name:
         directory = Path(name)

@@ -89,7 +89,7 @@ It's the only module of `ibex_core` without a proof. This belongs to WS6, with t
 - **To repeat it for the tile:** cut the file before `module Tile_240`, so that `Tile` is the top. Then run `tests/gate/compare_yosys.py` with `--keep`, and `tests/gate/route.py` on what it leaves.
 - **One tile is done,** with results in WS5 of the [plan](../plans/larger-designs.md). After routing it's 21% faster than that of Yosys at the same area, or 43% smaller and 14% faster when it only aims for the speed of Yosys.
 - **The array is done before placement,** with results in WS5 too. Aiming for the speed of Yosys, ours has 28% less area. As fast as possible, it's 37% faster and 38% larger.
-- **Our array is routed,** aiming for the speed of Yosys: 818 ps between registers, with a cell area of 61,582 and 490,118 cells, no design rule errors and no hold violations. It took 2.3 hours on six cores. That's one run, on 2026-12-30.
+- **Our array is routed,** aiming for the speed of Yosys: 818 ps between registers, with a cell area of 61,582 and 490,118 cells, no design rule errors and no hold violations. It took about an hour on the eight cores of Docker. That's one run, on 2026-12-30.
 - **Its delay with ports is wrong.** `route.py` assumed that the clock takes 36 ps to the registers, and in the array it takes about 400. So every path to an output looked 350 ps too slow, and the flow spent its effort there. The tile isn't affected, because its slowest paths go from port to port. `route.py` now has `--latency`, and reports the delay between registers by itself.
 - **The array from Yosys was started with the same wrong assumption.** Compare the two between registers only. For a clean comparison, route both again with `--latency 400`.
 - **To start it again:** make a directory with the netlists and a `summary.json` like the one that `compare_yosys.py --keep` writes, with `gemmini` as `top`. Then run `route.py DIRECTORY --runs 1 --jobs 1 --cores 6 --seconds 28800 --latency 400 --equal-speed`.
@@ -100,15 +100,14 @@ It's the only module of `ibex_core` without a proof. This belongs to WS6, with t
 
 Since #20, CI runs the tests, the proofs of four small designs, and `tests/gate/check_results.py`, which compares our delay and area with `results.json`. The user wants a comparison with Yosys too. They suggested to store its results by version, and to make them again only when that changes.
 
-**State of the branch `yosys-results`:** `check_results.py` compares `mac`, `sums` and `ibex_core` with `yosys.json`, at full speed and at the speed of Yosys. Each entry has a key made from the version of Yosys, the RTL (the commit for Ibex), the ABC script, the libraries, the driver, load and tie cells from our report, the adders, the number of runs and the time limit. A wrong key fails the check, and `--yosys STA --update` makes the results again. CI only checks keys, so it doesn't need OpenSTA or sv2v. Their versions aren't in the key. It was tried on `mac` only.
+**State of the branch `yosys-results` (pull request #21):** `check_results.py` compares `mac`, `sums` and `ibex_core` with `yosys.json`, at full speed and at the speed of Yosys. Each entry has a key made from everything that its results depend on, including our code that runs Yosys. A wrong key fails the check, and `--yosys STA --update` makes the results again. For that, put the Yosys of the same version as in `.github/tools.sh` first on the path. CI only checks keys, so it doesn't need OpenSTA or sv2v. Their versions are stored with the results, but not checked.
+
+/simplify was run on the branch, and a wrong key was seen to fail on `mac`.
 
 **Left to do:**
 
-- Run it for all designs with `--yosys STA --update`, and commit `results.json` and the new `yosys.json`. Put the Yosys of the same version as in `.github/tools.sh` first on the path. The release of OSS CAD Suite for macOS from the same day has it.
-- Let `.github/tools.sh` fetch `flow/scripts/abc_speed.script` from the pinned commit of OpenROAD-flow-scripts. Its SHA-256 starts with `b9fdf10e`. In `ci.yml`, load the environment of OSS CAD Suite in the results step, and pass the script after Ibex.
-- See the check fail with a wrong key, as was done for a wrong number.
-- Run /simplify on this branch, including the changes to `route.py`, before merging.
-- Run time is only worth showing as a trend. Compare with `main` or Yosys in the same job.
+- Merge #21 once its CI passes. That's also the check that Linux makes the same keys as macOS.
+- Show run time, but only as a trend. Compare with `main` or Yosys in the same job.
 
 ### 9. `mac` is slower without a period (small)
 
