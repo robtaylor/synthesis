@@ -21,6 +21,9 @@ pub struct Linked {
     pub netlist: Netlist
     /// The top module comes first.
     pub uses: Vec<Use>
+    /// The ports of each module, with the nets that `Use.nets` goes by. Another netlist for the same module can number
+    /// them differently.
+    ports: Vec<Vec<NetPort>>
 }
 
 priv struct Linker {
@@ -50,7 +53,7 @@ pub fn link(netlists: Vec<view Netlist>, m: synth.tech.Model) -> Linked {
     let l = Linker {
         by_name
         first_family
-        out: Linked { netlist: Netlist { name: netlists[top].name.clone(), families, instances: [], macros: [], nets: 2, ports: [] }, uses: [] }
+        out: Linked { netlist: Netlist { name: netlists[top].name.clone(), families, instances: [], macros: [], nets: 2, ports: [] }, uses: [], ports: [n.ports.clone() for n in netlists] }
         instead: Map.new()
     }
     let given: Vec<Option<u64>> = []
@@ -153,22 +156,78 @@ priv fn Timer.is_made_in(t: Timer, u: Use, net: u64) -> bool {
     if t.launches[net] is .Some(from) { is_within(from.0, u.macros) } else { false }
 }
 
+/// Where a net on a path that comes back is taken to switch, between its arrival and its limit. The agreed time has to
+/// be a fixed mix of the two: then the netlist as it is fits, and if each part of a path keeps to the agreed times, the
+/// whole path meets its limit. That's per use. With three or more uses in a row, the worst over all of them asks for more
+/// than any one needs.
+const SPLIT: f64 = 0.5
+
+/// How much later an edge could come, or 0 if it never comes or nothing waits for it.
+priv fn room(arrival: f64, limit: f64) -> f64 { if arrival <= NEVER || limit >= ALWAYS { 0.0 } else { limit - arrival } }
+
+/// A wave on a net, moved to the agreed time if the net is one of `returning`.
+priv fn Timer.agreed_wave(t: Timer, returning: Vec<bool>, net: u64, w: Wave) -> Wave {
+    if returning.is_empty() || !returning[net] { return w }
+    let own = t.waves[net]
+    Wave { rise: w.rise + SPLIT * room(own.rise, t.rise_limit[net]), fall: w.fall + SPLIT * room(own.fall, t.fall_limit[net]), ..w }
+}
+
+/// Limits for the edges of a net, moved to the agreed time if the net is one of `returning`.
+priv fn Timer.agreed_limits(t: Timer, returning: Vec<bool>, net: u64, limits: (f64, f64)) -> (f64, f64) {
+    if returning.is_empty() || !returning[net] { return limits }
+    let w = t.waves[net]
+    (limits.0 - (1.0 - SPLIT) * room(w.rise, limits.0), limits.1 - (1.0 - SPLIT) * room(w.fall, limits.1))
+}
+
+/// Whether something in one use of a module is fed from elsewhere.
+priv fn enters(into: u64, from: u64) -> bool { into != NOBODY && into != from }
+
+/// The nets on a path that leaves a use of a module and enters a use of it again, the same or another. Each time
+/// through, the module could use up all the slack of such a path. So the two sides have to agree on a time in between.
+pub fn Linked.returning(l: Linked, t: Timer, unit: u64) -> Vec<bool> {
+    let n = l.netlist
+    // The use of the module that each instance and macro is directly in.
+    let instance_in = Vec.filled(n.instances.len(), NOBODY)
+    let macro_in = Vec.filled(n.macros.len(), NOBODY)
+    // A use comes before those inside it.
+    for k in 0..l.uses.len() {
+        let u = l.uses[k]
+        let own = if u.unit == unit { k } else { NOBODY }
+        for i in u.instances.0..u.instances.1 { instance_in[i] = own }
+        for i in u.macros.0..u.macros.1 { macro_in[i] = own }
+    }
+    let made_in: Vec<u64> = [if t.driver[x] != NOBODY { instance_in[t.driver[x]] } else if t.launches[x] is .Some(from) { macro_in[from.0] } else { NOBODY } for x in 0..n.nets]
+    let outside = [i for i in t.order if instance_in[i] == NOBODY && n.is_gate(i)]
+    let after = [k != NOBODY for k in made_in]
+    for i in outside {
+        if n.instances[i].inputs.any({ x => after[x] }) { after[n.instances[i].output] = true }
+    }
+    let before = [t.sinks[x].any({ s => enters(instance_in[s.0], made_in[x]) }) || t.captures[x].any({ s => enters(macro_in[s.0], made_in[x]) }) for x in 0..n.nets]
+    for k in 0..outside.len() {
+        let x = n.instances[outside[outside.len() - 1 - k]]
+        if before[x.output] { for net in x.inputs { before[net] = true } }
+    }
+    [after[x] && before[x] && !t.is_clock[x] for x in 0..n.nets]
+}
+
 /// What the ports of a module see, at worst over all its uses.
-pub fn Linked.bounds(l: Linked, t: Timer, m: synth.tech.Model, unit: u64, own: Netlist) -> Vec<Vec<Bound>> {
+pub fn Linked.bounds(l: Linked, t: Timer, m: synth.tech.Model, unit: u64) -> Vec<Vec<Bound>> {
+    let returning = l.returning(t, unit)
+    let ports = l.ports[unit]
     let nothing = Bound { wave: STILL, at_load: 0.0, resistance: 0.0, load: 0.0, rise_limit: ALWAYS, fall_limit: ALWAYS }
-    let out: Vec<Vec<Bound>> = [[nothing.clone() for _ in p.nets] for p in own.ports]
+    let out: Vec<Vec<Bound>> = [[nothing.clone() for _ in p.nets] for p in ports]
     for u in l.uses {
         if u.unit != unit { continue }
-        for k in 0..own.ports.len() {
-            for b in 0..own.ports[k].nets.len() {
-                let net = u.nets[own.ports[k].nets[b]]
+        for k in 0..ports.len() {
+            for b in 0..ports[k].nets.len() {
+                let net = u.nets[ports[k].nets[b]]
                 let x = out[k][b].clone()
-                if own.ports[k].is_input {
-                    x.wave = x.wave.worst(t.waves[net])
+                if ports[k].is_input {
+                    x.wave = x.wave.worst(t.agreed_wave(returning, net, t.waves[net]))
                     x.at_load = t.load_from(l.netlist, m, u, net, true)
                     x.resistance = std.num.max(x.resistance, t.resistance(l.netlist, m, net))
                 } else if t.is_made_in(u, net) {
-                    let (rise, fall) = t.limits_from(l.netlist, m, u, net, false)
+                    let (rise, fall) = t.agreed_limits(returning, net, t.limits_from(l.netlist, m, u, net, false))
                     x.load = std.num.max(x.load, t.load_from(l.netlist, m, u, net, false))
                     x.rise_limit = std.num.min(x.rise_limit, rise)
                     x.fall_limit = std.num.min(x.fall_limit, fall)
@@ -202,13 +261,13 @@ const NEARLY: f64 = 0.85
 
 /// The modules with a slow path that has logic on both sides of one of their ports. Nothing can restructure that
 /// logic as a whole while the module is apart. Paths that meet `period` don't matter.
-pub fn Linked.crossed(l: Linked, t: Timer, netlists: Vec<view Netlist>, period: f64) -> Vec<bool> {
-    let out = Vec.filled(netlists.len(), false)
+pub fn Linked.crossed(l: Linked, t: Timer, period: f64) -> Vec<bool> {
+    let out = Vec.filled(l.ports.len(), false)
     let slowest = t.around.period - t.worst
     let limit = std.num.max(period, slowest * NEARLY)
     for u in l.uses {
         if u.parent is .None || out[u.unit] { continue }
-        for p in netlists[u.unit].ports {
+        for p in l.ports[u.unit] {
             for x in p.nets {
                 let net = u.nets[x]
                 if t.is_clock[net] || t.around.period - t.slack(net) <= limit { continue }
@@ -228,8 +287,9 @@ const LOADS: [f64; 7] = [0.0, 0.25, 1.0, 4.0, 16.0, 64.0, 256.0]
 priv fn row(columns: Vec<f64>, values: Vec<f64>) -> Option<synth.tech.Grid> { .Some(synth.tech.Grid { rows: [0.0], columns: columns.clone(), values: values.clone() }) }
 
 /// A cell that stands for a mapped module in its parent, at worst over the given uses. `edges` has the clock edge for
-/// each port that's a clock. It has a pin for each bit of each port, in order.
-pub fn Linked.describe(l: Linked, t: Timer, m: synth.tech.Model, uses: Vec<u64>, own: Netlist, edges: Vec<Option<synth.tech.Edge>>) -> synth.tech.Cell {
+/// each port that's a clock. `returning` is what the function of that name gives for the parent, or empty if there's no
+/// parent yet. The cell has a pin for each bit of each port, in order.
+pub fn Linked.describe(l: Linked, t: Timer, m: synth.tech.Model, uses: Vec<u64>, own: Netlist, edges: Vec<Option<synth.tech.Edge>>, returning: Vec<bool>) -> synth.tech.Cell {
     let n = l.netlist
     let c = synth.tech.Cell {
         name: own.name.clone()
@@ -273,14 +333,16 @@ pub fn Linked.describe(l: Linked, t: Timer, m: synth.tech.Model, uses: Vec<u64>,
                 if p.is_input {
                     pin.capacitance = std.num.max(pin.capacitance, inside)
                     // One that goes straight out again is needed when anything outside needs it.
-                    let (r, f) = if is_output[p.nets[b]] { (t.rise_limit[net], t.fall_limit[net]) } else { t.limits_from(n, m, u, net, true) }
+                    let limits = if is_output[p.nets[b]] { (t.rise_limit[net], t.fall_limit[net]) } else { t.limits_from(n, m, u, net, true) }
+                    let (r, f) = t.agreed_limits(returning, net, limits)
                     if r < ALWAYS { rise = std.num.max(rise, t.around.period - r) }
                     if f < ALWAYS { fall = std.num.max(fall, t.around.period - f) }
                     continue
                 }
                 let is_made = t.is_made_in(u, net)
                 for j in 0..loads.len() {
-                    waves[j] = waves[j].worst(if is_made { t.wave_at(n, m, net, inside + loads[j]) } else { t.waves[net] })
+                    let w = if is_made { t.wave_at(n, m, net, inside + loads[j]) } else { t.waves[net] }
+                    waves[j] = waves[j].worst(t.agreed_wave(returning, net, w))
                 }
             }
             if edges[k] is .None {

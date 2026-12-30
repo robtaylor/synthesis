@@ -8,7 +8,7 @@
 
 **Goal of this session:** map designs with many copies of a module without flattening them, at little cost in speed and area. This is WS3 of the [plan](../plans/larger-designs.md).
 
-**Next session should pick up:** a better search in `Kit.refine` (follow-up 1). It decides the delay of designs with modules kept, and it's now also the largest part that goes one module at a time. Remapping before deciding what to inline was tried, and it made designs larger.
+**Next session should pick up:** WS4 or WS5 of the [plan](../plans/larger-designs.md), because the follow-ups below are small gains. Remapping before deciding what to inline was tried, and it made designs larger.
 
 **Verification command:**
 
@@ -35,12 +35,13 @@ A build that's refused leaves the old binary in place, so check for `ok: built`.
 | #9 | Find RAMs with banked write enables, and tell ABC when RAM outputs arrive |
 | #12 | Size drafts only once for the same surroundings |
 | #13 | Map modules that don't use each other at the same time |
+| #14 | Share the time of paths that come back to a module |
 
 ## Open follow-ups (priority-ordered)
 
-### 1. A better search in `Kit.refine` (small to medium)
+### 1. Limits for each use of a module (medium)
 
-It changes one module at a time and never goes back. `ibex_core` with `--keep-levels 1` gives 1162 ps, and an earlier version found 1120 ps. Sizing for 99.8% of the period from the start made things worse. After a near miss, the module is now sized again for less time, which helps.
+`Linked.bounds` gives a module the worst arrival, limit and load over all its uses. With three or more uses in a row without registers, that asks for more than any one use needs, and the module gets larger than necessary. No design we measure has such a chain. Timing a module against each use, or each group of similar uses, would fix it. Try it on a design with a combinational chain of modules first.
 
 ### 2. Buffers for critical pins of macros (small)
 
@@ -60,6 +61,7 @@ It's the only module of `ibex_core` without a proof. This belongs to WS6, with t
 - **To test the arrivals, force them.** The small designs in the netlist check rarely end up with a draft made with arrivals: 1 of 13 modules did. For the pull request, a changed copy of `refine` that always took such a draft was built and proved too. With it, 12 of the 13 used one.
 - **`refine` needs a way out.** Drafting with arrivals from the first link made `gemm_layer` 18% slower than no arrivals at all, until `refine` also tried the best draft without them.
 - **Keeping small wrappers was tried and dropped.** When inlining a module would make 400 copies, its small parent can be kept instead, so that it's merged there. That worked, but once the buffers were fixed, the mapper found as good a split without it.
+- **When a module meets its limits but the design gets slower, the limits are wrong.** Compare the module's own delay with that of the design for each try in `refine`. That found two bugs, which had looked like bad luck with the order of changes. Printing the lines in the report works, because `dbg` does nothing in a release build.
 - **Small changes move the results.** Other orders of the same steps moved the delay or area of `ibex_core` by several percent in either direction. Measure `ibex_core` with `--period 1300 --keep-levels 1`, with `--keep-levels 1`, with `--period 1300 --keep-from 500`, with `--period 1300 --keep-from 1`, and `gemm_layer` with `--keep-from 300`.
 - **Time old and new in turn, with nothing else running.** The CPU time of the same run varies by up to 30% with what runs next to it. This made a change look 13% faster on `ibex_core` that gains nothing there.
 - **Keep the order of `Parts.units`.** `refine` goes through them in order, and another order gives other results.

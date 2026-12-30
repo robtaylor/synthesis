@@ -329,12 +329,6 @@ priv fn Kit.join(kit: Kit, units: Vec<Unit>, period: f64) -> Option<Whole> {
     .Some(Whole { delay: period - timer.worst, linked, timer, price })
 }
 
-/// The modules that are in the way of a slow path.
-priv fn Parts.crossed(p: Parts, w: Whole, period: f64) -> Vec<bool> {
-    let netlists: Vec<view Netlist> = [p.units[k].netlist() for k in 0..p.units.len()]
-    w.linked.crossed(w.timer, netlists, period)
-}
-
 /// The number of places that a module is used in, where a place in a module that's used often counts once.
 priv fn Parts.copies(p: Parts, w: Whole, k: u64) -> u64 {
     let places: Set<(u64, u64)> = Set.new()
@@ -348,18 +342,42 @@ priv fn Parts.copies(p: Parts, w: Whole, k: u64) -> u64 {
 /// module counts once.
 const GROWTH: f64 = 0.5
 
-/// How often to go through all modules again.
-const ROUNDS: u64 = 3
+/// How often to go through all modules, at most. Once nothing changes any more, the other rounds cost nothing.
+const ROUNDS: u64 = 8
 /// How much faster than now the critical modules should try to get.
 const AMBITION: f64 = 0.97
 /// How often to size a module that only just makes the design too slow, and how much too slow that is.
 const TRIES: u64 = 4
 const NEAR_MISS: f64 = 0.05
 
-/// What the ports of a module see when the design has to meet `period`. Those of the top only see the usual surroundings.
-priv fn Kit.bounds_at(kit: Kit, mut w: Whole, p: Parts, k: u64, period: f64) -> Vec<Vec<Bound>> {
+/// What a module sees when the design has to meet `period`. The ports of the top only see the usual surroundings.
+/// The modules inside it get cells with their times in the design, and the second result says whether those are as before.
+/// `own_cells` has the cell for each macro that's a module, by unit and macro, because each one has its own timing.
+priv fn Kit.look_around(mut kit: Kit, mut w: Whole, mut p: Parts, k: u64, period: f64, mut own_cells: Map<(u64, u64), u64>) -> (Aim, bool) {
     w.timer.set_period(w.linked.netlist, kit.model, period)
-    if k + 1 == p.units.len() { [] } else { w.linked.bounds(w.timer, kit.model, k, p.units[k].netlist()) }
+    // The uses of each module inside this one, over all uses of this one.
+    let inside: Map<u64, Vec<u64>> = Map.new()
+    for i in 0..w.linked.uses.len() {
+        if w.linked.uses[i].parent is .Some((at, macro)) && w.linked.uses[at].unit == k { inside.push_entry(macro, i) }
+    }
+    let is_same = true
+    let returning = if inside.is_empty() { [] } else { w.linked.returning(w.timer, k) }
+    for macro in inside.keys() {
+        let uses = inside.get_cloned(macro) ?? []
+        let child = w.linked.uses[uses[0]].unit
+        let c = w.linked.describe(w.timer, kit.model, uses, p.units[child].netlist(), p.units[child].edges, returning)
+        let cell = own_cells.lookup((k, macro)) ?? kit.model.library.cells.len()
+        if cell == kit.model.library.cells.len() {
+            is_same = false
+            own_cells.insert((k, macro), cell)
+            kit.model.library.cells.push(c)
+        } else if kit.model.library.cells[cell] != c {
+            is_same = false
+            kit.model.library.cells[cell] = c
+        }
+        for d in mut p.units[k].drafts { d.netlist.macros[macro].cell = cell }
+    }
+    (Aim { period, bounds: if k + 1 == p.units.len() { [] } else { w.linked.bounds(w.timer, kit.model, k) } }, is_same)
 }
 
 /// Drafts each module again for when its inputs really arrive.
@@ -390,7 +408,6 @@ priv fn Kit.draft_late(kit: Kit, mut p: Parts, w: Whole) needs { std.sys.Fs, std
 /// makes the whole design better.
 priv fn Kit.refine(mut kit: Kit, mut p: Parts, move first: Whole) -> Whole needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { MapError, FormatError, synth.ir.Loop, std.sys.IoError } {
     let now = move first
-    // The cell for each macro that's a module, by unit and macro, because each one has its own timing.
     let own_cells: Map<(u64, u64), u64> = Map.new()
     // How many changes were kept, and how many when each module last failed to get better. Nothing new comes out of
     // trying one again before something else changes.
@@ -404,28 +421,7 @@ priv fn Kit.refine(mut kit: Kit, mut p: Parts, move first: Whole) -> Whole needs
         for k in 0..p.units.len() {
             if failed[k] == .Some(changes) { continue }
             let period = std.num.max(kit.options.period, now.delay * AMBITION)
-            let aim = Aim { period, bounds: kit.bounds_at(mut now, p, k, period) }
-            let is_same = true
-            // The uses of each module inside this one, over all uses of this one.
-            let inside: Map<u64, Vec<u64>> = Map.new()
-            for i in 0..now.linked.uses.len() {
-                if now.linked.uses[i].parent is .Some((at, macro)) && now.linked.uses[at].unit == k { inside.push_entry(macro, i) }
-            }
-            for macro in inside.keys() {
-                let uses = inside.get_cloned(macro) ?? []
-                let child = now.linked.uses[uses[0]].unit
-                let c = now.linked.describe(now.timer, kit.model, uses, p.units[child].netlist(), p.units[child].edges)
-                let cell = own_cells.lookup((k, macro)) ?? kit.model.library.cells.len()
-                if cell == kit.model.library.cells.len() {
-                    is_same = false
-                    own_cells.insert((k, macro), cell)
-                    kit.model.library.cells.push(c)
-                } else if kit.model.library.cells[cell] != c {
-                    is_same = false
-                    kit.model.library.cells[cell] = c
-                }
-                for d in mut p.units[k].drafts { d.netlist.macros[macro].cell = cell }
-            }
+            let (aim, is_same) = kit.look_around(mut now, mut p, k, period, mut own_cells)
             let drafts = p.units[k].drafts
             let built: Vec<Built> = if sized[k] is .Some(last) && is_same && last.aim == aim { last.built.clone() } else { [] }
             assert built.len() <= drafts.len()
@@ -456,7 +452,10 @@ priv fn Kit.refine(mut kit: Kit, mut p: Parts, move first: Whole) -> Whole needs
                     let miss = is - was
                     if n == TRIES || miss <= 0.0 || miss > was * NEAR_MISS || then.price >= now.price { break }
                     target -= miss * 1.5
-                    p.units[k].built[choice] = kit.finish(p.units[k].drafts[choice], Aim { period: target, bounds: kit.bounds_at(mut now, p, k, target) })
+                    let (closer, is_still) = kit.look_around(mut now, mut p, k, target, mut own_cells)
+                    // The others were sized for other times of the modules inside.
+                    if !is_still { sized[k] = .None }
+                    p.units[k].built[choice] = kit.finish(p.units[k].drafts[choice], closer)
                 }
             }
             p.units[k].best = kept
@@ -644,7 +643,7 @@ priv fn Kit.map_parts(mut kit: Kit, mut d: synth.ir.Design, job: Job, hierarchy:
                     if x.is_top { break }
                     let whole = kit.join(out.units, kit.options.period) ?? (return .None)
                     let last = out.units[out.units.len() - 1]
-                    let c = whole.linked.describe(whole.timer, kit.model, [0], last.netlist(), last.edges)
+                    let c = whole.linked.describe(whole.timer, kit.model, [0], last.netlist(), last.edges, [])
                     // Netlists refer to a module by the place of its cell, so that never changes.
                     if kit.model.library.cells.find_index({ y => y.is_module() && y.name == c.name }) is .Some(place) { kit.model.library.cells[place] = c } else { kit.model.library.cells.push(c) }
                 }
@@ -675,7 +674,7 @@ priv fn Kit.map_all(mut kit: Kit, mut d: synth.ir.Design, original: synth.ir.Des
         let parts = kit.map_parts(mut d, job, hierarchy, mut notes)? ?? (return .None)
         let top = parts.units.len() - 1
         let whole = kit.join(parts.units, kit.options.period) ?? (return .None)
-        let crossed = parts.crossed(whole, kit.options.period)
+        let crossed = whole.linked.crossed(whole.timer, kit.options.period)
         let left = spare ?? 0.0
         if spare is .None {
             for u in parts.units { left += u.netlist().instances.len().to_f64() * GROWTH }
