@@ -8,7 +8,7 @@
 
 **Goal of this session:** map designs with many copies of a module without flattening them, at little cost in speed and area. This is WS3 of the [plan](../plans/larger-designs.md).
 
-**Next session should pick up:** check that the netlist of `gemm_layer` with modules kept does what the RTL does. It went from 838 to 423 ps, and only its timing has been checked, with OpenSTA. Start with `seq_mac`, the one module that's kept: `check_netlists.py` can take its RTL with `--rtl`. Multipliers are hard to prove, so expect a simulation there.
+**Next session should pick up:** check that the netlist of `gemm_layer` with modules kept does what the RTL does. It went from 838 to 423 ps, and only its timing has been checked, with OpenSTA. `seq_mac`, the one module that's kept, was mapped by itself from its RTL, flat and with modules kept. Those netlists match the RTL in simulation, and the proof ran out of time. What's left is the whole design: the 400 uses of `seq_mac`, and the logic and buffers around them. Proving that part with `seq_mac` as a black box avoids the multipliers.
 
 **Verification command:**
 
