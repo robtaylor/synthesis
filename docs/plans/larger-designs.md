@@ -138,7 +138,7 @@ First result on 2026-12-29: `ibex_core` was imported with 33 instances, inlined 
 
 ### WS5 — Accelerators
 
-**Status:** In progress. The compute array of Gemmini maps, see [Modules](../architecture/mapping.md#modules). Its memories and controller, the comparison with Yosys and routing are left.
+**Status:** In progress. The compute array of Gemmini maps, see [Modules](../architecture/mapping.md#modules). Its memories and controller are left, and so is routing the array.
 
 - Pin the generated Verilog of one Gemmini configuration. Then do the small NVDLA configuration, if its licence allows.
 - Compare with Yosys and ABC after routing, as the first prototype did. Do it on GT2N as well as ASAP7, starting with one threshold voltage. See the [notes on GT2N](../research/process-aware.md#11-inventory-of-open-libraries-measured-typical-corner-unless-stated).
@@ -151,6 +151,15 @@ One tile of the array, with four processing elements, on ASAP7 on 2026-12-30. Th
 | Full speed, before placement | 578 | 833 | 343 | 333 |
 | Full speed, after routing | 651 (634 to 657) | 825 (785 to 912) | 422 (398 to 491) | 426 (411 to 439) |
 | Aiming for the speed of Yosys, after routing | 711 (701 to 742) | 826 (789 to 909) | 234 (217 to 254) | 407 (398 to 424) |
+
+The whole array, with 1024 processing elements, before placement and with the same cells. These are single runs. Ours keeps the tiles, and Yosys maps the array flat:
+
+| | Delay, ps | Area | Time |
+|---|---|---|---|
+| Ours, full speed | 652 | 117,566 | 1 minute |
+| Ours, aiming for the speed of Yosys | 849 | 61,427 | 30 s |
+| Yosys, full speed, Kogge-Stone adders | 1043 | 84,932 | 21 minutes, with other jobs running |
+| Yosys, full speed, its default adders | 1071 | 86,510 | 21 minutes, with other jobs running |
 
 **Exit criteria:**
 

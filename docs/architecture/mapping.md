@@ -172,6 +172,8 @@ First, `Design.push_constants` looks for inputs that get the same constant in ev
 
 An output can come straight from an input of its module. It's one wire, but the parent sees two: the module's input, and an output that gets later with its load. This is only roughly right. The driver of the input doesn't see the load behind the output, and the output doesn't show the other loads on the input. The linked design has the real times, so the reported delay is right.
 
+One net can also drive several outputs, such as copies of a sign bit. While a module is sized, each of them has the whole load outside, and `Bound.outside` says which ones share it. The timer counts it once for each net, so a draft that drives these outputs from separate gates still sees a load on all of them. The parent doesn't know that such outputs are one net yet, so it times each of them without the load of the others.
+
 ABC gets the arrivals twice, because its commands read them from different places. `&nf` takes them in ps from a file of constraints. `&syn2`, `&syn4` and `&b` take them as levels from the timing part of the XAIGER file, with one fanout-of-4 delay as a level. `&if` works with that too, but `&dch` and `&synch2` ignored them in our test and can undo what the others did. No change to ABC was needed. In the report, `arrivals` marks the drafts that were made this way. A flat design with macros gets the same treatment, because a RAM's outputs arrive much later than registers.
 
 These are always inlined, with a line in the report if you asked to keep them: modules with an output that's used directly as a clock, also through other modules, modules that use a clock on both edges, modules without inputs or outputs, and modules with the name of a library cell. If mapping modules separately closes a combinational loop, all of them are inlined and a note says so.
@@ -181,19 +183,19 @@ Results on ASAP7 before placement, on 2026-12-30. The last column is from before
 | Design | Options | Modules left | Delay, ps | Area | Time, s | Delay and area before |
 |---|---|---|---|---|---|---|
 | `ibex_core` | `--period 1300` | 1 | 1291.5 | 1169 | 31 | the same |
-| `ibex_core` | `--period 1300 --keep-from 500` | 2 | 1293.0 | 1197 | 48 | 1294.5, 1239 |
-| `ibex_core` | `--period 1300 --keep-from 1` | 9 | 1298.9 | 1237 | 84 | not run |
-| `ibex_core` | `--period 1300 --keep-levels 1` | 7 | 1299.1 | 1315 | 42 | 1298.4, 1538 |
+| `ibex_core` | `--period 1300 --keep-from 500` | 2 | 1292.1 | 1200 | 48 | 1294.5, 1239 |
+| `ibex_core` | `--period 1300 --keep-from 1` | 9 | 1254.2 | 1295 | 84 | not run |
+| `ibex_core` | `--period 1300 --keep-levels 1` | 7 | 1296.8 | 1308 | 42 | 1298.4, 1538 |
 | `ibex_core` | `--period 1300`, keeping `ibex_ex_block*` and `ibex_if_stage*` | 3 | 1289.3 | 1211 | 34 | 1289.1, 1313 |
 | `ibex_core` | none | 1 | 796.7 | 1512 | 34 | the same |
-| `ibex_core` | `--keep-levels 1` | 7 | 1082.5 | 1381 | 32 | 1166.9, 1446 |
+| `ibex_core` | `--keep-levels 1` | 7 | 1058.1 | 1386 | 32 | 1166.9, 1446 |
 | `gemm_layer` | `--keep-from 300` | 2 | 423.3 | 158,508 | 145 | 837.8, 134,543 |
 
 The two times of 84 and 32 seconds are with modules mapped at the same time. The others are from before that. The time of 32 seconds also has more rounds of `Kit.refine`, which take about 7 of them. In turns on the same machine, `--keep-levels 1` took 50 seconds without it and 30 with it, for the same netlist. `--period 1300 --keep-from 500` hardly gains, because nearly everything ends up in one module. We couldn't tell for `gemm_layer`, because the machine was too busy.
 
-The compute array of Gemmini has 1024 processing elements in 256 tiles, and about half a million cells. The Verilog is what [HighTide](https://github.com/VLSIDA/HighTide) had in its commit `0f386b8`, and imports as it is. With the tiles kept by name, it reaches 622 ps with an area of 86,462, before placement. One tile mapped flat by itself takes 546 ps. The mesh around the tiles and the top are proved. The proofs of the two kinds of tile, with four multipliers each, didn't finish in four minutes, but both pass simulation against their RTL. With `--keep-from 300`, the mapper keeps the processing elements instead of the tiles, and gets 811 ps. A tile passes some control signals straight through. Before the mapper knew that these get later with their load, one small inverter drove 177 gates through a tile, and the array took 1458 ps.
+The compute array of Gemmini has 1024 processing elements in 256 tiles, and about half a million cells. The Verilog is what [HighTide](https://github.com/VLSIDA/HighTide) had in its commit `0f386b8`, and imports as it is. With the tiles kept by name, it reaches 622 ps with an area of 85,054, before placement. At 700 ps the area is 55,775. The last row of tiles is a module of its own, where one gate drives 13 copies of a sign bit. While each copy counted the load of all of them, that module never got smaller, and the array was 5% larger at 700 ps. One tile mapped flat by itself takes 546 ps. The mesh around the tiles and the top are proved. The proofs of the two kinds of tile, with four multipliers each, didn't finish in four minutes, but both pass simulation against their RTL. With `--keep-from 300`, the mapper keeps the processing elements instead of the tiles, and gets 831 ps with an area of 68,458. A tile passes some control signals straight through. Before the mapper knew that these get later with their load, one small inverter drove 177 gates through a tile, and the array took 1458 ps.
 
-Keeping modules hardly pays off for `ibex_core`. At 1300 ps it costs 2 to 12% more area. As fast as possible, seven kept modules make it 36% slower. At 1000 ps, `--keep-from 500` finds every module on a slow path and inlines all of them, so the time spent on them is lost. That's the right choice. We tried `Kit.refine` on the modules before deciding, and inlined only those that were still in the way. It kept three more modules at 1150 and 1200 ps, for 8 to 9% more area and no less time. At 1000 ps it still inlined all of them.
+Keeping modules hardly pays off for `ibex_core`. At 1300 ps it costs 3 to 12% more area. As fast as possible, seven kept modules make it 33% slower. At 1000 ps, `--keep-from 500` finds every module on a slow path and inlines all of them, so the time spent on them is lost. That's the right choice. We tried `Kit.refine` on the modules before deciding, and inlined only those that were still in the way. It kept three more modules at 1150 and 1200 ps, for 8 to 9% more area and no less time. At 1000 ps it still inlined all of them.
 
 Sizing again after a near miss matters most when nearly all logic is in one module. With `--period 1300 --keep-from 1`, `refine` used to reject a much smaller top module because the design then took 1302.9 ps. The area was 1531, and it's 1237 now. At 1150 and 1200 ps with `--keep-from 500`, the area is up to 1.7% larger than before these changes.
 

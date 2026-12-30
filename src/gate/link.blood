@@ -214,10 +214,13 @@ pub fn Linked.returning(l: Linked, t: Timer, unit: u64) -> Vec<bool> {
 pub fn Linked.bounds(l: Linked, t: Timer, m: synth.tech.Model, unit: u64) -> Vec<Vec<Bound>> {
     let returning = l.returning(t, unit)
     let ports = l.ports[unit]
-    let nothing = Bound { wave: STILL, at_load: 0.0, resistance: 0.0, load: 0.0, rise_limit: ALWAYS, fall_limit: ALWAYS }
+    let nothing = Bound { wave: STILL, at_load: 0.0, resistance: 0.0, load: 0.0, rise_limit: ALWAYS, fall_limit: ALWAYS, outside: 0 }
     let out: Vec<Vec<Bound>> = [[nothing.clone() for _ in p.nets] for p in ports]
     for u in l.uses {
         if u.unit != unit { continue }
+        // The first output on each net. Its place stays the same when the design is linked again, unlike the net.
+        let first: Map<u64, u64> = Map.new()
+        let place: u64 = 0
         for k in 0..ports.len() {
             for b in 0..ports[k].nets.len() {
                 let net = u.nets[ports[k].nets[b]]
@@ -229,10 +232,13 @@ pub fn Linked.bounds(l: Linked, t: Timer, m: synth.tech.Model, unit: u64) -> Vec
                 } else if t.is_made_in(u, net) {
                     let (rise, fall) = t.agreed_limits(returning, net, t.limits_from(l.netlist, m, u, net, false))
                     x.load = std.num.max(x.load, t.load_from(l.netlist, m, u, net, false))
+                    x.outside = first.lookup(net) ?? place
+                    first.insert(net, x.outside)
                     x.rise_limit = std.num.min(x.rise_limit, rise)
                     x.fall_limit = std.num.min(x.fall_limit, fall)
                 }
                 out[k][b] = move x
+                place += 1
             }
         }
     }

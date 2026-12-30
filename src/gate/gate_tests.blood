@@ -528,16 +528,21 @@ priv fn parent(cell: u64, nets: u64, uses: Vec<Vec<u64>>, output: u64) -> Netlis
     }
 }
 
+/// Adds a cell to the library that stands for a module with the ports of `child`, and returns its place.
+priv fn described(mut m: synth.tech.Model, own: Netlist, around: Surroundings) -> u64 {
+    let alone = link([own.seen()], m)
+    let t = Timer.new(alone.netlist, m, around.clone())
+    t.rebuild(alone.netlist, m)
+    m.library.cells.push(alone.describe(t, m, [0], own, [.None, .None, .None, .None], []))
+    m.library.cells.len() - 1
+}
+
 test "a parent sees the same delay through described modules as through linked ones" {
     let m = two_kinds()?
     let (choices, quick) = inverters(m)
     let around = Surroundings { driver: choices[quick].clone(), load: 1.0, period: 100.0, bounds: [] }
     let own = child(m)
-    let alone = link([own.seen()], m)
-    let t = Timer.new(alone.netlist, m, around.clone())
-    t.rebuild(alone.netlist, m)
-    let cell = m.library.cells.len()
-    m.library.cells.push(alone.describe(t, m, [0], own, [.None, .None, .None, .None], []))
+    let cell = described(mut m, own, around)
     assert m.library.cells[cell].is_module() && m.library.cells[cell].area == 1.0
     assert m.library.cells[cell].pins[0].capacitance == 1.0
 
@@ -577,12 +582,40 @@ test "an output that comes straight from an input gets later with its load" {
     let own = child(m)
     let alone = link([own.seen()], m)
     // The input gets 2 ps later with each fF.
-    let edge = Bound { wave: IDEAL, at_load: 0.0, resistance: 2.0, load: 1.0, rise_limit: 100.0, fall_limit: 100.0 }
+    let edge = Bound { wave: IDEAL, at_load: 0.0, resistance: 2.0, load: 1.0, rise_limit: 100.0, fall_limit: 100.0, outside: 0 }
     let around = Surroundings { driver: choices[quick].clone(), load: 1.0, period: 100.0, bounds: [[edge.clone()] for _ in own.ports] }
     let t = Timer.new(alone.netlist, m, move around)
     t.rebuild(alone.netlist, m)
     // `z` is the input, passed on.
     assert alone.describe(t, m, [0], own, [.None, .None, .None, .None], []).resistance(2) == 2.0
+}
+
+test "outputs that share a net get the load outside once" {
+    let m = two_kinds()?
+    let (choices, quick) = inverters(m)
+    let around = Surroundings { driver: choices[quick].clone(), load: 1.0, period: 100.0, bounds: [] }
+    let own = child(m)
+    // `w` is the same signal as `y`.
+    own.ports[3].nets = [3]
+    let cell = described(mut m, own, around)
+
+    // The second use has an input of 1 fF on `y`, and the port of the design has 1 fF on `w`.
+    let all = link([own.seen(), parent(cell, 9, [[2, 3, 4, 5], [3, 6, 7, 8]], 5).seen()], m)
+    let linked = Timer.new(all.netlist, m, around.clone())
+    linked.rebuild(all.netlist, m)
+    around.bounds = all.bounds(linked, m, 0)
+    let alone = Timer.new(own, m, around.clone())
+    alone.rebuild(own, m)
+    assert alone.loads[3] == 2.0
+
+    // Another draft can have a net for each. Either of them could get all of the load.
+    let split = own.clone()
+    split.nets = 5
+    split.instances.push(Instance.unnamed(0, quick, [2], 4, [0]))
+    split.ports[3].nets = [4]
+    let apart = Timer.new(split, m, around.clone())
+    apart.rebuild(split, m)
+    assert apart.loads[3] == 2.0 && apart.loads[4] == 2.0
 }
 
 test "a signal that feeds many modules gets buffers" {
@@ -600,7 +633,7 @@ test "a signal that feeds many modules gets buffers" {
     let top = parent(cell, 303, [[2, 3 + 3 * k, 4 + 3 * k, 5 + 3 * k] for k in 0..100], 3)
     // Real buffers don't invert, but nothing here looks at that.
     top.families.push(Family { part: .Gate, choices, ties: [[], []] })
-    let edge = Bound { wave: IDEAL, at_load: 0.0, resistance: 1.0, load: 1.0, rise_limit: 100.0, fall_limit: 100.0 }
+    let edge = Bound { wave: IDEAL, at_load: 0.0, resistance: 1.0, load: 1.0, rise_limit: 100.0, fall_limit: 100.0, outside: 0 }
     around.bounds = [[edge.clone()], [edge.clone()]]
     let above = Timer.new(top, m, move around)
     top.prepare(m, above, 0, 10.0)
@@ -617,11 +650,8 @@ test "constants and wires through a module don't leave nets behind, and a loop t
     let m = two_kinds()?
     let (choices, quick) = inverters(m)
     let own = child(m)
-    let alone = link([own.seen()], m)
-    let t = Timer.new(alone.netlist, m, Surroundings { driver: choices[quick].clone(), load: 1.0, period: 100.0, bounds: [] })
-    t.rebuild(alone.netlist, m)
-    let cell = m.library.cells.len()
-    m.library.cells.push(alone.describe(t, m, [0], own, [.None, .None, .None, .None], []))
+    let around = Surroundings { driver: choices[quick].clone(), load: 1.0, period: 100.0, bounds: [] }
+    let cell = described(mut m, own, around)
 
     let constant = parent(cell, 6, [[2, 3, 4, 5]], 5)
     assert link([own.seen(), constant.seen()], m).netlist.ports[1].nets == [ONE]
@@ -631,7 +661,7 @@ test "constants and wires through a module don't leave nets behind, and a loop t
 
     let looped = parent(cell, 8, [[3, 4, 5, 6], [4, 3, 7, 7]], 3)
     let both = link([own.seen(), looped.seen()], m)
-    assert Timer.new(both.netlist, m, t.around.clone()).has_loop(both.netlist)
+    assert Timer.new(both.netlist, m, around.clone()).has_loop(both.netlist)
 }
 
 /// The names of the modules that are kept, in a design where `top` uses `a` and `b`, `a` uses `b`, and `b` uses `c`.
