@@ -144,6 +144,14 @@ First result on 2026-12-29: `ibex_core` was imported with 33 instances, inlined 
 - Compare with Yosys and ABC after routing, as the first prototype did. Do it on GT2N as well as ASAP7, starting with one threshold voltage. See the [notes on GT2N](../research/process-aware.md#11-inventory-of-open-libraries-measured-typical-corner-unless-stated).
 - Check on RTL variants of real modules how often we pick the winner, and whether pairs within 2% are really too close to tell. On ten small functions we predicted 21 of 24 clear differences.
 
+One tile of the array, with four processing elements, on ASAP7 on 2026-12-30. These are medians of five shuffled runs with the cells that OpenROAD-flow-scripts allows. Yosys used its best of three adders, Kogge-Stone:
+
+| | Our delay, ps | Yosys delay, ps | Our area | Yosys area |
+|---|---|---|---|---|
+| Full speed, before placement | 578 | 833 | 343 | 333 |
+| Full speed, after routing | 651 (634 to 657) | 825 (785 to 912) | 422 (398 to 491) | 426 (411 to 439) |
+| Aiming for the speed of Yosys, after routing | 711 (701 to 742) | 826 (789 to 909) | 234 (217 to 254) | 407 (398 to 424) |
+
 **Exit criteria:**
 
 - Both designs are mapped, pass simulation against their RTL, and are routed.
