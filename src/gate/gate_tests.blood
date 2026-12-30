@@ -420,6 +420,11 @@ test "a memory becomes a RAM only where the RAM does the same" {
     let bypassed = lost.replace("mux %11, %12, %7", "mux %11, %5, %7")
     assert choose_ram(bypassed, "1", lost)? == one
 
+    // A read that happens unless this bank is written, and one that also happens during some writes.
+    let banked = PLAIN_RAM.replace("next %7 enable %2", "next %7 enable %10").replace("output", "%9 = and %1, %2 !0\n%10 = not %9 !0\noutput")
+    assert choose_ram(banked.replace("data %5 enable %1", "data %5 enable %9"), "1", lost)? == one
+    assert choose_ram(banked, "1", lost)? == "memory m flops: ram: it doesn't give the old word while writing it"
+
     let falling = PLAIN_RAM.replace("write posedge", "write negedge")
     assert choose_ram(falling, "1", PLAIN_RAM)? == "memory m flops: ram: it writes on the other clock edge"
     let unclocked = PLAIN_RAM.replace("output \"q\" %8", "output \"q\" %7")

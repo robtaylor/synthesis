@@ -117,14 +117,18 @@ class Memory:
 
         def port(clock: str, enable: str, mask: str, address: str, data: str, out: str) -> str:
             enable = enable if self.has_enable else "1'b1"
+            # A write that isn't for this bank is a read. With `overlap`, some that are for it read too.
+            write = f"({enable} && e[0])" if self.style in ("bank", "overlap") else enable
             read = {
                 "old": f"if ({enable}) {out} <= mem[{address}];",
                 "new": f"if ({enable}) {out} <= |{mask} ? {data} : mem[{address}];",
                 "swapped": f"if ({enable}) {out} <= !(|{mask}) ? mem[{address}] : {data};",
                 "keep": f"if ({enable} && !(|{mask})) {out} <= mem[{address}];",
+                "bank": f"if ({enable} && !(|{mask} && e[0])) {out} <= mem[{address}];",
+                "overlap": f"if ({enable} && !(|{mask} && e[1])) {out} <= mem[{address}];",
                 "any": f"if ({enable}) {out} <= |{mask} ? {self.width}'bx : mem[{address}];",
             }[self.style]
-            return f"always @(posedge {clock}) begin {lane_writes(enable, mask, address, data, self.lanes, size)} {read} end"
+            return f"always @(posedge {clock}) begin {lane_writes(write, mask, address, data, self.lanes, size)} {read} end"
 
         body = []
         if self.kind == "1rw":
@@ -292,9 +296,12 @@ def pick(r: random.Random) -> tuple[Macro, Memory]:
         r.random() < 0.15,
     )
     lanes = r.choice([1, 1, 2, 3])
+    kind = r.choice(["1rw", "1rw", "1r1w", "1r1w", "2rw", "1rw2", "two"])
+    # The others only make a difference if one port reads and writes.
+    banks = ["bank", "overlap"] if kind in ("1rw", "2rw") else []
     memory = Memory(
-        r.choice(["1rw", "1rw", "1r1w", "1r1w", "2rw", "1rw2", "two"]),
-        r.choice(["old", "new", "swapped", "keep", "any"]),
+        kind,
+        r.choice(["old", "new", "swapped", "keep", "any", *banks]),
         r.choice([3, 4, 7, 8, 13, 16]),
         r.choice([0, 0, 0, 1, 5]),
         lanes * r.choice([2, 3, 4, 8]),

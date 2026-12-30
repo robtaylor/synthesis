@@ -19,8 +19,6 @@ pub fn Condition.implies(a: Condition, b: Condition) -> bool { b.all.all({ l => 
 
 pub fn Condition.is_same(a: Condition, b: Condition) -> bool { a.implies(b) && b.implies(a) }
 
-pub fn Condition.excludes(a: Condition, b: Condition) -> bool { a.all.any({ l => b.all.contains(l.opposite()) }) }
-
 pub fn Condition.and(a: Condition, b: Condition) -> Condition {
     let all = a.all.clone()
     for l in b.all { if !all.contains(l) { all.push(l) } }
@@ -39,6 +37,13 @@ priv fn condition_of(m: synth.ir.Module, node: u64, bit: u64, inverted: bool) ->
         if !m.expand(l, mut left) { out.push(l) }
     }
     Condition { all: out }
+}
+
+/// Whether `a` and `b` can't hold at once, because together they imply the opposite of one of their literals. That
+/// opposite can be a whole conjunction: `!(x & y)` is a single literal.
+pub fn synth.ir.Module.excludes(m: synth.ir.Module, a: Condition, b: Condition) -> bool {
+    let both = a.and(b)
+    both.all.any({ l => both.implies(condition_of(m, l.node, l.bit, !l.inverted)) })
 }
 
 /// Replaces a literal by simpler ones that together mean the same, if there are any.
