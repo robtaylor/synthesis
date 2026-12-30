@@ -5,7 +5,7 @@
 namespace synth.gate
 
 /// When each edge of a signal arrives, and its slew.
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct Wave {
     pub rise: f64
     pub fall: f64
@@ -49,6 +49,7 @@ pub struct Surroundings {
 }
 
 /// What one bit of a port sees outside of its module.
+@derive(Eq)
 pub struct Bound {
     /// For an input: how it switches when the module puts `at_load` on it.
     pub wave: Wave

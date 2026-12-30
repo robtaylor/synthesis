@@ -2,6 +2,7 @@
 namespace synth.tech
 
 /// One output of a combinational cell.
+@derive(Eq)
 pub struct Logic {
     pub output: u64
     /// The function of `inputs`. It depends on all of them.
@@ -33,6 +34,7 @@ pub struct Scan {
 }
 
 /// A flop or a latch. Everything is described as seen at its first output pin.
+@derive(Eq)
 pub struct Storage {
     pub is_latch: bool
     /// A flop with `active_low` captures on the falling edge. A latch with it is open while the clock is low.
@@ -47,7 +49,7 @@ pub struct Storage {
     pub scan: Option<Scan>
 }
 
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct ClockGate {
     /// Whether the output rests high, for registers on the falling edge.
     pub is_negedge: bool
@@ -57,6 +59,7 @@ pub struct ClockGate {
     pub output: u64
 }
 
+@derive(Eq)
 pub enum Role {
     /// Combinational logic. Every output is listed.
     Logic(Vec<Logic>)
