@@ -305,8 +305,6 @@ pub fn Linked.describe(l: Linked, t: Timer, m: synth.tech.Model, uses: Vec<u64>,
         role: .Module
     }
     let loads: Vec<f64> = [x * t.around.load for x in LOADS]
-    let is_output = Vec.filled(own.nets, false)
-    for p in own.ports { if !p.is_input { for x in p.nets { is_output[x] = true } } }
     for k in 0..own.ports.len() {
         let p = own.ports[k]
         let first = c.pins.len()
@@ -332,9 +330,8 @@ pub fn Linked.describe(l: Linked, t: Timer, m: synth.tech.Model, uses: Vec<u64>,
                 let inside = t.load_from(n, m, u, net, true)
                 if p.is_input {
                     pin.capacitance = std.num.max(pin.capacitance, inside)
-                    // One that goes straight out again is needed when anything outside needs it.
-                    let limits = if is_output[p.nets[b]] { (t.rise_limit[net], t.fall_limit[net]) } else { t.limits_from(n, m, u, net, true) }
-                    let (r, f) = t.agreed_limits(returning, net, limits)
+                    // One that goes straight out again has loads outside too, but the parent sees those itself.
+                    let (r, f) = t.agreed_limits(returning, net, t.limits_from(n, m, u, net, true))
                     if r < ALWAYS { rise = std.num.max(rise, t.around.period - r) }
                     if f < ALWAYS { fall = std.num.max(fall, t.around.period - f) }
                     continue
