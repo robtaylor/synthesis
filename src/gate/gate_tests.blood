@@ -537,7 +537,7 @@ test "a parent sees the same delay through described modules as through linked o
     let t = Timer.new(alone.netlist, m, around.clone())
     t.rebuild(alone.netlist, m)
     let cell = m.library.cells.len()
-    m.library.cells.push(alone.describe(t, m, [0], own, [.None, .None, .None, .None]))
+    m.library.cells.push(alone.describe(t, m, [0], own, [.None, .None, .None, .None], []))
     assert m.library.cells[cell].is_module() && m.library.cells[cell].area == 1.0
     assert m.library.cells[cell].pins[0].capacitance == 1.0
 
@@ -555,10 +555,20 @@ test "a parent sees the same delay through described modules as through linked o
     above.rebuild(top, m)
     assert around.period - above.worst == 20.0
 
-    // The third use gets its input after one inverter, and the first one's output is needed one inverter before the end.
-    let bounds = all.bounds(linked, m, 0, own)
-    assert bounds[0][0].wave.rise == 10.0
-    assert bounds[1][0].rise_limit == 90.0
+    // The third use gets its input after one inverter, at 10 ps, and the first one's output is needed one inverter before
+    // the end, at 90 ps. The module can't have those 80 ps twice, so both sides meet halfway.
+    let bounds = all.bounds(linked, m, 0)
+    assert bounds[0][0].wave.rise == 50.0
+    assert bounds[1][0].rise_limit == 50.0
+
+    // A module that's used once has all the time to itself.
+    let once = link([own.seen(), parent(cell, 6, [[2, 3, 4, 5]], 3).seen()], m)
+    let timed = Timer.new(once.netlist, m, around.clone())
+    timed.rebuild(once.netlist, m)
+    assert !once.returning(timed, 0).any({ x => x })
+    let free = once.bounds(timed, m, 0)
+    assert free[0][0].wave.rise == 0.0
+    assert free[1][0].rise_limit == 100.0
 }
 
 test "a signal that feeds many modules gets buffers" {
@@ -570,7 +580,7 @@ test "a signal that feeds many modules gets buffers" {
     let t = Timer.new(alone.netlist, m, around.clone())
     t.rebuild(alone.netlist, m)
     let cell = m.library.cells.len()
-    m.library.cells.push(alone.describe(t, m, [0], own, [.None, .None, .None, .None]))
+    m.library.cells.push(alone.describe(t, m, [0], own, [.None, .None, .None, .None], []))
 
     // A hundred uses share an input that gets 1 ps later with each fF, so 10 ps are enough for ten of them.
     let top = parent(cell, 303, [[2, 3 + 3 * k, 4 + 3 * k, 5 + 3 * k] for k in 0..100], 3)
@@ -597,7 +607,7 @@ test "constants and wires through a module don't leave nets behind, and a loop t
     let t = Timer.new(alone.netlist, m, Surroundings { driver: choices[quick].clone(), load: 1.0, period: 100.0, bounds: [] })
     t.rebuild(alone.netlist, m)
     let cell = m.library.cells.len()
-    m.library.cells.push(alone.describe(t, m, [0], own, [.None, .None, .None, .None]))
+    m.library.cells.push(alone.describe(t, m, [0], own, [.None, .None, .None, .None], []))
 
     let constant = parent(cell, 6, [[2, 3, 4, 5]], 5)
     assert link([own.seen(), constant.seen()], m).netlist.ports[1].nets == [ONE]
