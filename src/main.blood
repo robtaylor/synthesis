@@ -16,7 +16,11 @@ const USAGE: str = """
            --dont-use NAMES  cells to avoid, separated by commas. A '*' stands for any text
            --leakage-weight N  how much a percent of leakage counts next to a percent of area (default: 0.25)
            --rams FILES     IR files that describe RAM macros of the library, separated by commas
-           --keep-from N    map modules with N or more ANDs of logic separately (default: inline all of them)
+           --keep FILE      map the modules that this file lists separately (default: inline all of them)
+           --keep-levels N  do that with the modules up to N levels below the top
+           --keep-from N    do that with modules of N or more ANDs of logic, but inline those on slow paths.
+                            Together with --keep-levels, it only leaves out the small ones
+           --write-keep FILE  write a file for --keep that keeps the same modules as this run
            --work DIR       keep the files exchanged with ABC in this directory
            --recipe TEXT    ABC commands to restructure and map the logic, such as '&dch; &nf' (default: try several)
     """
@@ -76,6 +80,11 @@ priv fn load_design(path: str) -> synth.ir.Design needs { std.sys.Fs, std.sys.St
     design
 }
 
+const OPTIONS: [str; 11] = [
+    "--abc", "--period", "--dont-use", "--leakage-weight", "--rams", "--keep", "--keep-levels", "--keep-from"
+    "--write-keep", "--work", "--recipe"
+]
+
 /// Words that aren't options, and the value of each option.
 priv struct Arguments {
     words: Vec<str>
@@ -92,15 +101,42 @@ priv fn Arguments.read() -> Arguments needs { std.sys.Env } fails { Problem } {
             continue
         }
         let value = std.sys.Env.arg(at) ?? (fail Problem { text: "$a needs a value" })
-        if a != "--abc" && a != "--dont-use" && a != "--period" && a != "--work" && a != "--recipe" && a != "--rams" && a != "--leakage-weight" && a != "--keep-from" { fail Problem { text: "unknown option $a" } }
+        if !OPTIONS.any({ o => o == a }) { fail Problem { text: "unknown option $a" } }
         out.options.insert(a, value)
         at += 1
     }
     out
 }
 
+/// The whole number that an option gives, if it's there.
+priv fn Arguments.number(a: Arguments, option: str) -> Option<u64> fails { Problem } {
+    let .Some(text) = a.options.lookup(option) else { return .None }
+    .Some(std.num.parse_u64(text) catch { _ => fail Problem { text: "$option needs a whole number" } })
+}
+
+/// Which modules of a design to keep.
+priv fn Arguments.plan(a: Arguments, d: synth.ir.Design) -> synth.gate.KeepPlan needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let least = a.number("--keep-from")?
+    let levels = a.number("--keep-levels")?
+    let path = a.options.lookup("--keep") ?? ""
+    if path != "" && (least is .Some(_) || levels is .Some(_)) { fail Problem { text: "--keep can't be used with --keep-from or --keep-levels" } }
+    try {
+        let keep: synth.gate.Keep = if path != "" { .Rules(synth.gate.read_rules(std.sys.Fs.read_text(path)?)?) }
+            else if levels is .Some(n) { .Levels(n, least ?? 0) }
+            else if least is .Some(n) { .Large(n) }
+            else { .Nothing }
+        keep.plan(d, d.hierarchy()?)?
+    } catch {
+        synth.gate.RuleError { line, message } => fail Problem { text: "$path:$line: error: $message" }
+        synth.ir.Recursion { module } => fail Problem { text: "${a.words[1]}: error: module ${d.modules[module].name} contains itself" }
+        std.Malformed { .. } => fail Problem { text: "$path: error: not UTF-8 text" }
+        _ => ?
+    }
+}
+
 priv fn run_map(a: Arguments) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Process } fails { Problem, std.sys.IoError } {
     let design = load_design(a.words[1])?
+    let plan = a.plan(design)?
     let model = load_model(a.words.slice(3, a.words.len()), a.options.lookup("--dont-use") ?? "")?
     let descriptions: Vec<synth.ir.Module> = []
     if a.options.lookup("--rams") is .Some(paths) {
@@ -110,13 +146,9 @@ priv fn run_map(a: Arguments) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio
     let period = std.num.parse_f64(a.options.lookup("--period") ?? "0") catch { _ => fail Problem { text: "--period needs a number" } }
     let leakage_weight = std.num.parse_f64(a.options.lookup("--leakage-weight") ?? "0.25") catch { _ => fail Problem { text: "--leakage-weight needs a number" } }
     if !(leakage_weight >= 0.0) { fail Problem { text: "--leakage-weight can't be negative" } }
-    let keep_from: Option<u64> = .None
-    if a.options.lookup("--keep-from") is .Some(text) {
-        keep_from = .Some(std.num.parse_u64(text) catch { _ => fail Problem { text: "--keep-from needs a whole number" } })
-    }
     let work = kept.clone() ?? "${std.sys.temp_dir()}/synth-${std.sys.Process.pid()}"
     std.sys.Fs.make_dir_all(work)?
-    let options = synth.gate.Options { abc: a.options.lookup("--abc") ?? "abc", work: work.clone(), period, recipe: a.options.lookup("--recipe"), leakage_weight, keep_from }
+    let options = synth.gate.Options { abc: a.options.lookup("--abc") ?? "abc", work: work.clone(), period, recipe: a.options.lookup("--recipe"), leakage_weight, plan }
     let out = try { synth.gate.map(mut design, move model, move options, descriptions)? } catch {
         synth.gate.MapError { node, message } => {
             let place = if node is .Some(n) { design.place_of(design.modules[0], n) } else { a.words[1].clone() }
@@ -128,6 +160,7 @@ priv fn run_map(a: Arguments) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio
     }
     if kept is .None { std.sys.Fs.remove_tree(work)? }
     std.sys.Fs.write(a.words[2], std.bytes.of_str(out.verilog))?
+    if a.options.lookup("--write-keep") is .Some(path) { std.sys.Fs.write(path, std.bytes.of_str(out.kept))? }
     for w in out.warnings { std.sys.Stdio.eprintln(w) }
     std.sys.Stdio.write_out(out.report)?
 }

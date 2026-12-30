@@ -7,8 +7,9 @@ our reading of a cell's function shows up here.
     python3 tests/gate/check_netlists.py IMPORTER SYNTH ABC LIBERTY... [--rtl FILES | --designs IBEX MOCK_ALU [modules]]
         [--map OPTIONS]
 
-If the options have `--keep-from`, the design is imported with its hierarchy. A long `--period` stops the mapper from
-inlining modules because of slow paths. The netlist is compared with the whole design, and not module by module.
+If the options have `--keep`, `--keep-levels` or `--keep-from`, the design is imported with its hierarchy. With
+`--keep-from`, a long `--period` stops the mapper from inlining modules because of slow paths. The netlist is compared
+with the whole design, and not module by module.
 """
 
 import argparse
@@ -213,7 +214,7 @@ def flattened(synth: str, ir: str, top: str, directory: Path) -> str:
 
 
 def check(options: argparse.Namespace, models: str, arguments: list[str], rtl: Path) -> str:
-    keeps = "--keep-from" in options.map
+    keeps = "--keep" in options.map
     imported = run(options.importer, *arguments, *([KEEP] if keeps else []))
     if imported.returncode:
         return imported.stderr
@@ -252,6 +253,8 @@ def check(options: argparse.Namespace, models: str, arguments: list[str], rtl: P
         problem = simulate(rtl, top, ir, directory, netlist=cells + renamed) or prove(
             black_boxes(rtl.read_text()), ir, "".join(shown.values()), options.cells, top, directory
         )
+        if keeps and not children:
+            print(f"{rtl.name}: no modules kept", flush=True)
         kept = f" with {len(children)} modules kept" if children else ""
         return f"{problem}{kept}" if problem and problem != TOO_SLOW else problem
 

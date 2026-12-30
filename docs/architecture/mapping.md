@@ -21,6 +21,7 @@ Mapping turns a checked module into a sized netlist of library cells in Verilog,
 | Netlist and Verilog | `netlist.blood`, `verilog.blood` |
 | Timing, buffering and sizing | `timer.blood`, `size.blood` |
 | Trying several candidates, and mapping modules separately | `flow.blood` |
+| Choosing which modules to keep | `keep.blood` |
 | Linking modules for timing | `link.blood` |
 
 **Not done:**
@@ -146,28 +147,43 @@ A buffer takes the origin of its driver. Every cell in the Verilog has a `src` a
 
 ## Modules
 
-By default, `synth map` inlines every module into the top one. With `--keep-from N`, modules with at least N ANDs of logic are mapped on their own, and the netlist has a module for each. Rationale: [Decision 0006](decisions/0006-keep-modules-in-the-ir-and-inline-them-in-the-mapper.md).
+By default, `synth map` inlines every module into the top one. It can also map some of them on their own, and then the netlist has a module for each. Rationale: [Decision 0006](decisions/0006-keep-modules-in-the-ir-and-inline-them-in-the-mapper.md). There are three ways to say which:
+
+- **`--keep FILE`** keeps the modules that a file lists. Each line is `keep NAME` or `inline NAME`, and a `*` in a name stands for any text. `keep` also keeps every module above, so it's enough to list the bottom-most ones. Everything else is inlined. `inline` makes an exception, and later lines win. A name that matches no module is an error. Comments start with `#`.
+- **`--keep-levels N`** keeps the modules up to N levels below the top. A module that's used at several levels counts at the highest.
+- **`--keep-from N`** leaves the choice to the tool. It keeps modules with at least N ANDs of logic, unless they turn out to be on a slow path. Together with `--keep-levels`, it only inlines the smaller modules.
+
+For example, this keeps the execution block of `ibex_core` and the core around it:
+
+```text
+# The ALU and the multiplier are inlined into it.
+keep ibex_ex_block*
+```
+
+`--write-keep FILE` writes a file that keeps the same modules as the current run. That's a way to start from what the tool chose and edit it. The names are those in the IR, which include the parameters. The code is in `keep.blood`.
 
 First, `Design.push_constants` looks for inputs that get the same constant in every use of a module, and uses the constant inside. Then modules are mapped children first, all as fast as possible. A parent sees a mapped child as a cell of the library, described by `Linked.describe`. A path through a child looks like one that ends at its input and another that starts at its output, at the times that they really have.
 
-`link` puts the mapped modules together into one flat netlist, which the usual `Timer` times. This decides two things:
+`link` puts the mapped modules together into one flat netlist, which the usual `Timer` times. This serves two purposes:
 
-- **What to inline after all.** `Linked.crossed` finds modules with a slow path that has at least 12% of the slowest path's delay on each side of a port. ABC restructures logic as if all inputs arrived at once, so such a path would stay slow. The module is inlined, and its parents are mapped again. A path that meets `--period` doesn't count. All the copies together may add up to half of the cells that the design has with each module counted once. Modules over that limit are kept, and the report names them.
-- **How to size what's left.** `Kit.refine` sizes each kept module again, for the latest arrival, earliest requirement and largest load over all its uses. It keeps a change only if the whole design gets better. ABC doesn't run again.
+- **Finding modules in the way.** `Linked.crossed` finds modules with a slow path that has at least 12% of the slowest path's delay on each side of a port. ABC restructures logic as if all inputs arrived at once, so such a path would stay slow. With `--keep-from` alone, the module is inlined, and its parents are mapped again. With the other options it stays, and the report says so. A path that meets `--period` doesn't count. All the copies together may add up to half of the cells that the design has with each module counted once. Modules over that limit are kept, and the report names them.
+- **Sizing what's kept.** `Kit.refine` sizes each kept module again, for the latest arrival, earliest requirement and largest load over all its uses. It keeps a change only if the whole design gets better. ABC doesn't run again.
 
-These are always inlined: modules with an output that's used directly as a clock, also through other modules, modules that use a clock on both edges, modules without inputs or outputs, and modules with the name of a library cell. If mapping modules separately closes a combinational loop, all of them are inlined and a note says so.
+These are always inlined, with a line in the report if you asked to keep them: modules with an output that's used directly as a clock, also through other modules, modules that use a clock on both edges, modules without inputs or outputs, and modules with the name of a library cell. If mapping modules separately closes a combinational loop, all of them are inlined and a note says so.
 
-Results on ASAP7 before placement, on 2026-12-29:
+Results on ASAP7 before placement, on 2026-12-29 and 2026-12-30:
 
 | Design | Options | Modules left | Delay, ps | Area | Time, s |
 |---|---|---|---|---|---|
 | `ibex_core` | `--period 1300` | 1 | 1291.5 | 1169 | 33 |
 | `ibex_core` | `--period 1300 --keep-from 500` | 4 | 1294.5 | 1239 | 41 to 46 |
+| `ibex_core` | `--period 1300 --keep-levels 1` | 7 | 1298.4 | 1538 | 25 |
+| `ibex_core` | `--period 1300`, keeping `ibex_ex_block*` and `ibex_if_stage*` | 3 | 1289.1 | 1313 | 25 |
 | `ibex_core` | `--period 1000` | 1 | 999.8 | 1259 | 32 |
 | `ibex_core` | `--period 1000 --keep-from 500` | 1 | 999.8 | 1259 | 71 |
 | `gemm_layer` | `--keep-from 300` | 11 | 837.8 | 134,543 | 78 to 83 |
 
-Keeping modules doesn't pay off for `ibex_core`. At 1300 ps it costs 6% more area. At 1000 ps every module turns out to be on a slow path, so all of them are inlined and the time spent on them is lost. Without the inlining, seven kept modules made the core 59% slower than a flat one.
+Keeping modules hardly pays off for `ibex_core`. At 1300 ps it costs 6 to 32% more area, and the more modules are kept, the more it costs. At 1000 ps every module turns out to be on a slow path, so all of them are inlined and the time spent on them is lost. Without the inlining, seven kept modules made the core 59% slower than a flat one.
 
 It's meant for designs with many copies. `gemm_layer` from LogikBench has 400 processing elements and 1.3 million cells. OpenSTA times its netlist at 835.6 ps. With the single recipe `&syn4; &dch; &nf`, we also mapped it flat:
 
@@ -211,7 +227,7 @@ The mean delay changed by at most 0.3% when going as fast as possible. With a pe
 ## Command
 
 ```sh
-synth map [--abc PROGRAM] [--period PS] [--dont-use NAMES] [--work DIR] [--recipe TEXT] [--leakage-weight N] [--rams FILES] [--keep-from N] FILE OUTPUT LIBERTY...
+synth map [--abc PROGRAM] [--period PS] [--dont-use NAMES] [--work DIR] [--recipe TEXT] [--leakage-weight N] [--rams FILES] [--keep FILE] [--keep-levels N] [--keep-from N] [--write-keep FILE] FILE OUTPUT LIBERTY...
 ```
 
 `--dont-use` takes a list with `*` wildcards. `--work` keeps the files exchanged with ABC.
@@ -221,7 +237,7 @@ synth map [--abc PROGRAM] [--period PS] [--dont-use NAMES] [--work DIR] [--recip
 `src/gate/gate_tests.blood` checks adders and sums of products against integer arithmetic, nested selects against choosing one at a time, graph files, clock-gate edges, origin recovery on a small example, and that modules time the same linked as described to a parent. The scripts in `tests/gate/` need Liberty files, the importer, ABC and Yosys:
 
 - `check_netlists.py` simulates each netlist next to its RTL, and has Yosys prove it equivalent to the IR. Its cell models come from Yosys's own reading of the library. A proof that takes over 40 seconds counts as simulated only.
-  With `--keep-from` among the `--map` options, it checks netlists that keep modules, as a whole and not module by module.
+  With one of the `--keep` options in `--map`, it checks netlists that keep modules, as a whole and not module by module.
   It treats macros as the importer's check does. `test_ram.lib` has a made-up RAM that works with any standard cells.
 - `check_rams.py` makes up memories and RAM macros, maps one with the other, and simulates the netlist next to the RTL. An X in the netlist where the RTL has a value is an error, so it shows when a design relies on something that the macro leaves undefined.
 - `check_origins.py` takes the right answers from the graph that `synth map` gives to ABC, so it tests recovery but not the lowering before it. It measures how many gates name the right line, and fails if a gate names none, if fewer than 98% of the gates with a known function are right, or if fewer than 95% of the new ones are near.

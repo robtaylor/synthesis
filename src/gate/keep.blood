@@ -1,0 +1,108 @@
+/// Which modules of a design stay modules in the netlist.
+namespace synth.gate
+
+pub enum Keep {
+    Nothing
+    /// Those with at least this many ANDs of logic, apart from those in the way of a slow path.
+    Large(u64)
+    /// Those at most this many levels below the top that have at least this many ANDs.
+    Levels(u64, u64)
+    /// What a file says.
+    Rules(Vec<Rule>)
+}
+
+/// The same for one design.
+pub struct KeepPlan {
+    /// Whether to map each module separately, if nothing prevents it.
+    wanted: Vec<bool>
+    /// Modules with fewer ANDs of logic than this are inlined after all.
+    least: u64
+    /// Whether the choice is up to the mapper, so that it can inline modules on slow paths too.
+    is_open: bool
+}
+
+/// One line of a file that says what to keep.
+pub struct Rule {
+    /// Whether to keep the modules, or else inline them.
+    keeps: bool
+    /// A module name, where a '*' stands for any text.
+    pattern: str
+    line: u64
+}
+
+/// What's wrong with a file of rules.
+pub struct RuleError {
+    pub line: u64
+    pub message: str
+}
+
+/// Reads one rule for each line: `keep NAME` or `inline NAME`. A comment starts with a `#` at the start of a word.
+pub fn read_rules(text: str) -> Vec<Rule> fails { RuleError } {
+    let out: Vec<Rule> = []
+    let line: u64 = 0
+    for whole in text.lines() {
+        line += 1
+        let words: Vec<str> = []
+        for w in whole.split_whitespace() {
+            if w.starts_with("#") { break }
+            words.push(w.clone())
+        }
+        if words.is_empty() { continue }
+        if words.len() != 2 || (words[0] != "keep" && words[0] != "inline") {
+            fail RuleError { line, message: "expected 'keep NAME' or 'inline NAME'" }
+        }
+        out.push(Rule { keeps: words[0] == "keep", pattern: words[1].clone(), line })
+    }
+    out
+}
+
+/// The modules above each one in `below`, at any distance.
+priv fn above(h: synth.ir.Hierarchy, below: Vec<bool>) -> Vec<bool> {
+    let out = Vec.filled(below.len(), false)
+    for k in h.children_first { out[k] = h.uses[k].any({ c => below[c] || out[c] }) }
+    out
+}
+
+pub fn Keep.plan(keep: Keep, d: synth.ir.Design, h: synth.ir.Hierarchy) -> KeepPlan fails { RuleError } {
+    let count = d.modules.len()
+    match keep {
+        .Nothing => KeepPlan { wanted: Vec.filled(count, false), least: 0, is_open: false }
+        .Large(least) => KeepPlan { wanted: Vec.filled(count, true), least, is_open: true }
+        .Levels(most, least) => {
+            // The fewest levels to each module from the top. Parents come first.
+            let level = Vec.filled(count, std.u64.MAX)
+            for k in h.tops { level[k] = 0 }
+            for at in 0..count {
+                let k = h.children_first[count - 1 - at]
+                for c in h.uses[k] { level[c] = std.num.min(level[c], level[k] + 1) }
+            }
+            KeepPlan { wanted: [x <= most for x in level], least, is_open: false }
+        }
+        .Rules(rules) => {
+            let said: Vec<Option<bool>> = Vec.filled(count, .None)
+            let index = d.module_indices()
+            for r in rules {
+                let found: Vec<u64> = []
+                if std.text.contains(r.pattern, "*") {
+                    found = [k for k in 0..count if synth.tech.matches_pattern(d.modules[k].name, r.pattern)]
+                } else if index.lookup(r.pattern) is .Some(k) { found = [k].to_vec() }
+                // Later lines are exceptions to earlier ones.
+                for k in found { said[k] = .Some(r.keeps) }
+                if found.is_empty() { fail RuleError { line: r.line, message: "the design has no module ${r.pattern}" } }
+            }
+            let higher = above(h, [x == .Some(true) for x in said])
+            KeepPlan { wanted: [said[k] ?? higher[k] for k in 0..count], least: 0, is_open: false }
+        }
+    }
+}
+
+/// Rules that keep exactly the modules in `kept`. The top module doesn't matter.
+pub fn write_rules(d: synth.ir.Design, h: synth.ir.Hierarchy, kept: Set<str>) -> str {
+    let is_kept = [kept.contains(m.name) for m in d.modules]
+    for k in h.tops { is_kept[k] = false }
+    let higher = above(h, is_kept)
+    let out = ["# What 'synth map --keep' keeps as modules. A '*' in a name stands for any text.\n# 'keep' also keeps the modules above. 'inline' makes an exception, and later lines win.\n"].to_vec()
+    for k in 0..d.modules.len() { if is_kept[k] { out.push("keep ${d.modules[k].name}\n") } }
+    for k in 0..d.modules.len() { if higher[k] && !is_kept[k] && !h.tops.contains(k) { out.push("inline ${d.modules[k].name}\n") } }
+    std.text.join(out, "")
+}
