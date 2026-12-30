@@ -8,7 +8,7 @@
 
 **Goal of this session:** map designs with many copies of a module without flattening them, at little cost in speed and area. This is WS3 of the [plan](../plans/larger-designs.md).
 
-**Next session should pick up:** WS5 of the [plan](../plans/larger-designs.md), which has started with the compute array of Gemmini. Follow-up 1 is the most important one, and then the array has to be routed. Remapping before deciding what to inline was tried, and it made designs larger.
+**Next session should pick up:** the results of routing the Gemmini array, see follow-up 7. Then follow-up 1, which is the most important one, starting with a limit on what a picosecond may cost. Remapping before deciding what to inline was tried, and it made designs larger.
 
 **Verification command:**
 
@@ -58,7 +58,9 @@ The reported delay is right, because the linked design has one wire. But `refine
 - **Outputs that share a net.** `Linked.describe` times each of them without the load of the others, so the parent sees them too early. Either note in the `Cell` which outputs are one net, or let the parent read only one of them.
 - **`refine` takes any gain in speed at any price.** As fast as possible, it accepted 3 ps for 18% more area. Since #18 it makes modules smaller again where that costs no speed, but the tiles of Gemmini are on the slowest paths and stay large. Try a limit on what a picosecond may cost.
 
-Do those first, and then measure `see-through` again.
+The parent's own delay was within about 1% of the design's, and on the slow side, in a trace of the Gemmini array with `see-through`. So the second suspect is more likely.
+
+On top of #18 (branch `see-through-2`), as fast as possible, the Gemmini array with tiles kept gets 619.9 ps and an area of 99,662, against 622.5 ps and 84,333 without. `ibex_core` with `--keep-levels 1` gets 1060.9 ps and 1371, against 1054.5 ps and 1378. At 1300 ps, `--keep-levels 1` gets smaller, 1292 against 1308, and `--keep-from 1` stays about the same, 1297 against 1295. So it still isn't worth merging. Measure it again when `refine` has a limit on cost.
 
 ### 2. Keep whole tiles on Gemmini (medium)
 
@@ -86,8 +88,19 @@ It's the only module of `ibex_core` without a proof. This belongs to WS6, with t
 - **To repeat it for the tile:** cut the file before `module Tile_240`, so that `Tile` is the top. Then run `tests/gate/compare_yosys.py` with `--keep`, and `tests/gate/route.py` on what it leaves.
 - **One tile is done,** with results in WS5 of the [plan](../plans/larger-designs.md). After routing it's 21% faster than that of Yosys at the same area, or 43% smaller and 14% faster when it only aims for the speed of Yosys.
 - **The array is done before placement,** with results in WS5 too. Aiming for the speed of Yosys, ours has 28% less area. As fast as possible, it's 37% faster and 38% larger.
-- **Left: route both arrays** with `tests/gate/route.py`. HighTide routes it at 1500 ps on ASAP7, with 660,386 cells and a shortest period of 1416 ps.
+- **Routing the array was started on 2026-12-30,** once for each tool, with our netlist aiming for the speed of Yosys. It uses `tests/gate/route.py` with new options `--cores 6 --seconds 28800`, because the limit of 50 minutes is too short. The options are on the branch `route-arrays` and have to be merged. Our netlist got to detailed routing within 40 minutes, next to other jobs. The netlist from Yosys comes after it.
+- **To start it again:** make a directory with the netlists and a `summary.json` like the one that `compare_yosys.py --keep` writes, with `gemmini` as `top`. Then run `route.py DIRECTORY --runs 1 --jobs 1 --cores 6 --seconds 28800 --equal-speed`.
+- **After that:** our netlist for full speed. HighTide routes the array at 1500 ps on ASAP7, with 660,386 cells and a shortest period of 1416 ps.
 - **Same cells for both tools:** use `--dont-use '*x1p*_ASAP7*,*xp*_ASAP7*,SDF*,ICG*'`, as OpenROAD-flow-scripts does. The 622 ps in the mapping reference were measured with all cells.
+
+### 8. Benchmarks in CI (proposed)
+
+The user suggested on 2026-12-30 to compare run time and results with Yosys in CI. The repository has no CI yet. A proposal, not agreed on:
+
+- **First the checks:** `blood test`, `blood lint` and the proofs of the four small designs with `--break 8`, on each pull request. Find out first whether Blood 0.0.25 runs on the Linux runners, and cache the build of the importer, which compiles slang.
+- **Our results on each pull request:** delay and area of a few settings that take a minute or two, compared with numbers in the repository. A change that moves them has to update them. The mapper gives the same result each time, so no margin is needed on one platform. It has to be checked whether Linux gives the same results as macOS.
+- **Yosys less often:** weekly, and when its version changes. Its results depend on the order of its input by up to 10%, so it needs several runs, and pull requests can compare with stored numbers.
+- **Run time as a trend:** shared runners vary too much for a hard limit. Compare CPU time with that of the main branch, or of Yosys, in the same job.
 
 ## Critical context
 
