@@ -76,7 +76,8 @@ jobs:
           source "$TOOLS/oss-cad-suite/environment"
           python3 tests/gate/check_netlists.py build/importer/synth-import build/synth "$TOOLS/abc/abc" "$TOOLS"/asap7/*.lib* \
             --rtl importer/tests/rtl/{boundaries,hierarchy,macros,kept_clocks}.sv "--map=--keep-levels 9" --break 8
-      - name: Compare delay and area with results.json
+      - name: Compare delay and area with results.json and yosys.json
         run: |
+          source "$TOOLS/oss-cad-suite/environment"
           python3 tests/gate/check_results.py build/importer/synth-import build/synth "$TOOLS/abc/abc" "$TOOLS/ibex" \
-            "$TOOLS"/asap7/*.lib* | tee -a "$GITHUB_STEP_SUMMARY"
+            "$TOOLS/scripts/abc_speed.script" "$TOOLS"/asap7/*.lib* | tee -a "$GITHUB_STEP_SUMMARY"
