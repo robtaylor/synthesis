@@ -8,7 +8,7 @@
 
 **Goal of this session:** map designs with many copies of a module without flattening them, at little cost in speed and area. This is WS3 of the [plan](../plans/larger-designs.md).
 
-**Next session should pick up:** see whether calling `Kit.draft_late` before `Linked.crossed` saves any modules from being inlined (follow-up 1). The netlists of `gemm_layer` and `ibex_core` with modules kept are now proved, except for `ibex_ex_block`.
+**Next session should pick up:** map independent modules at the same time (follow-up 4), or search better in `Kit.refine` (follow-up 1). Remapping before deciding what to inline was tried, and it made designs larger.
 
 **Verification command:**
 
@@ -31,30 +31,27 @@ A build that's refused leaves the old binary in place, so check for `ok: built`.
 | #4 | Tell ABC when the inputs of kept modules arrive |
 | #5 | Buffer the pins of macros and kept modules, and don't miss a period that can be met |
 | #7 | Prove netlists one module at a time |
+| #8 | Try all recipes only on modules that stay, and size again after a near miss |
 
 ## Open follow-ups (priority-ordered)
 
-### 1. Remap before deciding what to inline (small)
+### 1. A better search in `Kit.refine` (small to medium)
 
-`Linked.crossed` picks the modules in the way of slow paths from netlists that ABC made without arrivals. `ibex_core` at 1000 ps inlines all of them and takes 71 s instead of 32. See whether calling `Kit.draft_late` first saves any.
+It changes one module at a time and never goes back. `ibex_core` with `--keep-levels 1` gives 1162 ps, and an earlier version found 1120 ps. Sizing for 99.8% of the period from the start made things worse. After a near miss, the module is now sized again for less time, which helps.
 
-### 2. A better search in `Kit.refine` (small to medium)
-
-It changes one module at a time and never goes back. `ibex_core` with `--keep-levels 1` gives 1162 ps, and an earlier version found 1120 ps. Sizing for 99.8% of the period, to avoid near misses, made things worse.
-
-### 3. Arrivals for flat designs with RAMs (small)
+### 2. Arrivals for flat designs with RAMs (small)
 
 Three flat designs without macros gained about 2% in delay for twice the time. RAM outputs arrive much later than registers, so designs with RAMs may gain more. To try it, let `map` call `Kit.refine` when there's only one unit.
 
-### 4. Buffers for critical pins of macros (small)
+### 3. Buffers for critical pins of macros (small)
 
 `Netlist.isolate` moves relaxed sinks of a critical net behind a buffer, but only sinks that are gates or registers. Pins of macros and kept modules stay where `prepare` put them.
 
-### 5. Map modules in parallel (small)
+### 4. Map modules in parallel (small)
 
 `Kit.map_parts` maps one module after another. Each needs the cells of its children, but the others could run at the same time.
 
-### 6. Proof of `ibex_ex_block` (medium)
+### 5. Proof of `ibex_ex_block` (medium)
 
 It's the only module of `ibex_core` without a proof. This belongs to WS6, with the other designs that have multipliers.
 
@@ -75,6 +72,6 @@ It's the only module of `ibex_core` without a proof. This belongs to WS6, with t
 
 ## Migration note
 
-- Follow-ups 1 to 5 go to WS3 in `docs/plans/larger-designs.md`, unless they're done.
+- Follow-ups 1 to 4 go to WS3 in `docs/plans/larger-designs.md`, unless they're done.
 - The first four points of critical context go to the sections "Tests" and "Modules" of `docs/architecture/mapping.md`.
 - Then `git rm docs/handoffs/larger-designs-handoff.md` in the same commit.
