@@ -5,7 +5,8 @@
   },
   "mac --period yosys": {
     "delay": 574.26,
-    "area": 46.13
+    "area": 46.13,
+    "period": 576.5
   },
   "mac --period 300": {
     "delay": 431.41,
@@ -17,7 +18,8 @@
   },
   "sums --period yosys": {
     "delay": 774.31,
-    "area": 126.67
+    "area": 126.67,
+    "period": 780.91
   },
   "boundaries --keep-levels 9": {
     "delay": 252.26,
@@ -37,7 +39,8 @@
   },
   "ibex_core --period yosys": {
     "delay": 1116.27,
-    "area": 1190.11
+    "area": 1190.11,
+    "period": 1123.57
   },
   "ibex_core --period 1300": {
     "delay": 1291.5,

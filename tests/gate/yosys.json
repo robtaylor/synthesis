@@ -1,32 +1,36 @@
 {
   "mac": {
-    "key": "40f65ff0ebab26b8",
+    "key": "6ee2913209041950",
     "delay": 576.5,
     "area": 74.87,
     "delays": [
       565.14,
       748.63
     ],
-    "adder": "default"
+    "adder": "default",
+    "sta": "3.2.0"
   },
   "sums": {
-    "key": "09b077be1da0f07b",
+    "key": "2980459ae5043bff",
     "delay": 780.91,
     "area": 205.23,
     "delays": [
       715.32,
       857.99
     ],
-    "adder": "default"
+    "adder": "default",
+    "sta": "3.2.0"
   },
   "ibex_core": {
-    "key": "3faefb8d0ef6fa7e",
+    "key": "5022dd8aa7f7dc37",
     "delay": 1123.57,
     "area": 1229.66,
     "delays": [
       1059.79,
       1193.6
     ],
-    "adder": "kogge-stone"
+    "adder": "kogge-stone",
+    "sta": "3.2.0",
+    "sv2v": "sv2v 0.0.13"
   }
 }

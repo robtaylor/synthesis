@@ -152,7 +152,7 @@ export OR_SEED = {seed}
             (work / name).write_text(text)
     found = list(work.glob("run/logs/**/6_report.json"))
     if not found:
-        flow = "make DESIGN_CONFIG=/work/config.mk WORK_HOME=/work/run NUM_CORES={options.cores} finish"
+        flow = f"make DESIGN_CONFIG=/work/config.mk WORK_HOME=/work/run NUM_CORES={options.cores} finish"
         command = ["docker", "run", "--rm", "--platform", "linux/amd64", "-v", f"{work.resolve()}:/work", options.image]
         with (work / "log").open("w") as log:
             subprocess.run(
