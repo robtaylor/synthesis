@@ -69,12 +69,16 @@ priv struct Candidate {
     recipe: str
     /// Where its files go.
     work: str
+    /// When each input of the logic is there, in ps, or empty if nobody knows yet.
+    arrivals: Vec<f64>
 }
 
 /// The gates of a candidate before buffering and sizing.
 priv struct Draft {
     way: Candidate
     netlist: Netlist
+    /// The net of each input of the logic.
+    starts: Vec<u64>
     recovery: Recovery
 }
 
@@ -116,10 +120,12 @@ priv struct Unit {
     period: f64
     logics: Vec<Logic>
     drafts: Vec<Draft>
-    /// Each draft, buffered and sized.
+    /// Each draft, buffered and sized. New drafts aren't here at first.
     built: Vec<Built>
     /// Which of `built` is in use.
     best: u64
+    /// Where its files go.
+    work: str
     /// The edge of each port that's a clock.
     edges: Vec<Option<synth.tech.Edge>>
     /// Lines for the report, and for the user.
@@ -133,9 +139,10 @@ priv fn Kit.draft(kit: Kit, u: Unit, c: Candidate) -> Draft needs { std.sys.Fs, 
     let low = u.logics[c.logic].low
     std.sys.Fs.make_dir_all(c.work)?
     let abc = Abc { program: kit.options.abc.clone(), work: c.work.clone(), recipe: c.recipe.clone() }
-    let mapped = abc.map(low, kit.gates, low.input_names(u.module))?
+    let mapped = abc.map(low, kit.gates, low.input_names(u.module), c.arrivals)?
     let recovery = mapped.recover(low.graph, low.outputs, low.owners)
-    Draft { way: c.clone(), netlist: assemble(u.module, low, kit.gates, mapped, kit.model)?, recovery }
+    let (netlist, starts) = assemble(u.module, low, kit.gates, mapped, kit.model)?
+    Draft { way: c.clone(), netlist: move netlist, starts: move starts, recovery }
 }
 
 /// Buffers and sizes a draft, for a period and for what the ports see.
@@ -150,36 +157,39 @@ priv fn Kit.finish(kit: Kit, draft: Draft, period: f64, bounds: Vec<Vec<Bound>>)
 
 /// Work on another thread can't fail across it, so failures travel as values.
 priv enum Outcome {
-    Built(Draft, Built)
+    Done(Draft)
     Map(MapError)
     Format(FormatError)
     Io(std.sys.IoError)
 }
 
 priv fn Kit.attempt(kit: Kit, u: Unit, c: Candidate) -> Outcome needs { std.sys.Fs, std.sys.Process } {
-    try {
-        let draft = kit.draft(u, c)?
-        let built = kit.finish(draft, u.period, [])
-        .Built(move draft, move built)
-    } catch {
+    try { .Done(kit.draft(u, c)?) } catch {
         MapError { node, message } => .Map(MapError { node, message })
         FormatError { message } => .Format(FormatError { message })
         std.sys.IoError { path, kind } => .Io(std.sys.IoError { path, kind })
     }
 }
 
+priv fn Outcome.draft(o: Outcome) -> Draft fails { MapError, FormatError, std.sys.IoError } {
+    match o {
+        .Done(d) => d.clone()
+        .Map(e) => fail e.clone()
+        .Format(e) => fail e.clone()
+        .Io(e) => fail e.clone()
+    }
+}
+
 /// Builds candidates at the same time.
 priv fn Kit.build_all(kit: Kit, mut u: Unit, candidates: Vec<Candidate>) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { MapError, FormatError, std.sys.IoError } {
-    for x in std.tasks.par_map(candidates, { c => kit.attempt(u, c) }) {
-        match x {
-            .Built(d, b) => {
-                u.drafts.push(d.clone())
-                u.built.push(b.clone())
-            }
-            .Map(e) => fail e.clone()
-            .Format(e) => fail e.clone()
-            .Io(e) => fail e.clone()
-        }
+    let done = std.tasks.par_map(candidates, { c =>
+        let o = kit.attempt(u, c)
+        let built: Option<Built> = if o is .Done(d) { .Some(kit.finish(d, u.period, [])) } else { .None }
+        (o, built)
+    })
+    for x in done {
+        u.drafts.push(x.0.draft()?)
+        if x.1 is .Some(b) { u.built.push(b.clone()) }
     }
     u.best = best_of(u.built, u.period, kit.options.leakage_weight)
 }
@@ -220,6 +230,9 @@ priv fn best_of(built: Vec<Built>, period: f64, weight: f64) -> u64 {
     best ?? 0
 }
 
+/// The recipes to try.
+priv fn Kit.ways(kit: Kit) -> Vec<str> { if kit.options.recipe is .Some(p) { [p.clone()].to_vec() } else { recipes() } }
+
 /// Maps one module, as if nothing but the usual surroundings were around it. `d` only has this module.
 priv fn Kit.map_module(kit: Kit, d: synth.ir.Design, rams: Vec<RamMacro>, work: str, period: f64) -> Unit needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { MapError, FormatError, synth.ir.Loop, std.sys.IoError } {
     let chosen = use_rams(d.modules[0], kit.model, rams)
@@ -243,14 +256,14 @@ priv fn Kit.map_module(kit: Kit, d: synth.ir.Design, rams: Vec<RamMacro>, work: 
             warnings.push("${d.place_of(original, i)}: warning: ${original.name_of(i)} has a power-up value, and a flop can't keep one")
         }
     }
-    let u = Unit { module, inlined: [], period, logics, drafts: [], built: [], best: 0, edges: [], memories: chosen.report.clone(), warnings }
-    let ways = if kit.options.recipe is .Some(p) { [p.clone()].to_vec() } else { recipes() }
+    let u = Unit { module, inlined: [], period, logics, drafts: [], built: [], best: 0, work: work.clone(), edges: [], memories: chosen.report.clone(), warnings }
+    let ways = kit.ways()
     let trial = std.num.min(TRIAL, ways.len() - 1)
-    kit.build_all(mut u, [Candidate { logic: k, recipe: ways[trial].clone(), work: "$work/style-${u.logics[k].style.name()}" } for k in 0..u.logics.len()])?
+    kit.build_all(mut u, [Candidate { logic: k, recipe: ways[trial].clone(), work: "$work/style-${u.logics[k].style.name()}", arrivals: [] } for k in 0..u.logics.len()])?
     let logic = u.drafts[u.best].way.logic
     let others: Vec<Candidate> = []
     for k in 0..ways.len() {
-        if k != trial { others.push(Candidate { logic, recipe: ways[k].clone(), work: "$work/recipe-$k" }) }
+        if k != trial { others.push(Candidate { logic, recipe: ways[k].clone(), work: "$work/recipe-$k", arrivals: [] }) }
     }
     kit.build_all(mut u, others)?
     let edges: Vec<Option<synth.tech.Edge>> = []
@@ -312,12 +325,32 @@ priv fn Parts.copies(p: Parts, w: Whole, k: u64) -> u64 {
 const GROWTH: f64 = 0.5
 
 /// How often to go through all modules again.
-const ROUNDS: u64 = 2
+const ROUNDS: u64 = 3
 /// How much faster than now the critical modules should try to get.
 const AMBITION: f64 = 0.97
 
-/// Sizes each module again for what's really around it, as long as that makes the whole design better.
-priv fn Kit.refine(mut kit: Kit, mut p: Parts, move first: Whole) -> Whole needs { std.tasks.Tasks } {
+/// Drafts each module again for when its inputs really arrive.
+priv fn Kit.draft_late(kit: Kit, mut p: Parts, w: Whole) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { MapError, FormatError, std.sys.IoError } {
+    let ways = kit.ways()
+    let late: Vec<(u64, Candidate)> = []
+    for k in 0..p.units.len() {
+        let u = p.units[k]
+        let now = u.drafts[u.best]
+        let arrivals = w.linked.arrivals(w.timer, k, now.starts)
+        // Less than half a level is nothing to restructure for.
+        if !arrivals.any({ x => x > kit.gates.fo4.delay / 2.0 }) { continue }
+        for j in 0..ways.len() { late.push((k, Candidate { logic: now.way.logic, recipe: ways[j].clone(), work: "${u.work}/late-$j", arrivals: arrivals.clone() })) }
+    }
+    let places: Set<str> = Set.new()
+    for x in late { assert places.insert(x.1.work.clone()) }
+    let units = p.units
+    let done = std.tasks.par_map(late, { x => kit.attempt(units[x.0], x.1) })
+    for i in 0..late.len() { p.units[late[i].0].drafts.push(done[i].draft()?) }
+}
+
+/// Maps each module again for when its inputs really arrive, and sizes it for what's really around it, as long as that
+/// makes the whole design better.
+priv fn Kit.refine(mut kit: Kit, mut p: Parts, move first: Whole) -> Whole needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { MapError, FormatError, std.sys.IoError } {
     let now = move first
     let top = p.units.len() - 1
     // The cell for each macro that's a module, by unit and macro, because each one has its own timing.
@@ -326,6 +359,7 @@ priv fn Kit.refine(mut kit: Kit, mut p: Parts, move first: Whole) -> Whole needs
     // trying one again before something else changes.
     let changes: u64 = 0
     let failed: Vec<Option<u64>> = [.None for _ in p.units]
+    kit.draft_late(mut p, now)?
     for _ in 0..ROUNDS {
         for k in 0..p.units.len() {
             if failed[k] == .Some(changes) { continue }
@@ -352,19 +386,30 @@ priv fn Kit.refine(mut kit: Kit, mut p: Parts, move first: Whole) -> Whole needs
             let built: Vec<Built> = []
             for b in std.tasks.par_map(drafts, { x => kit.finish(x, period, bounds) }) { built.push(b.clone()) }
             let old = (p.units[k].built.clone(), p.units[k].best)
-            p.units[k].best = best_of(built, period, kit.options.leakage_weight)
+            // What's best for the module can be wrong for the design. Then a draft that knows nothing of arrivals may do.
+            let choices = [best_of(built, period, kit.options.leakage_weight)].to_vec()
+            let plain: Vec<u64> = [j for j in 0..drafts.len() if drafts[j].way.arrivals.is_empty()]
+            let second = plain[best_of([built[j].clone() for j in plain], period, kit.options.leakage_weight)]
+            if second != choices[0] { choices.push(second) }
             p.units[k].built = move built
-            if kit.join(p.units, kit.options.period) is .Some(then) {
+            let is_better = false
+            let kept = old.1
+            for choice in choices {
+                p.units[k].best = choice
+                let .Some(then) = kit.join(p.units, kit.options.period) else { continue }
                 let (was, is) = (std.num.max(now.delay, kit.options.period), std.num.max(then.delay, kit.options.period))
                 if is < was * 0.9999 || (is <= was && then.price < now.price) {
                     now = move then
-                    changes += 1
-                    continue
+                    is_better = true
+                    kept = choice
                 }
             }
-            p.units[k].built = old.0
-            p.units[k].best = old.1
-            failed[k] = .Some(changes)
+            p.units[k].best = kept
+            if is_better { changes += 1 } else {
+                p.units[k].built = old.0
+                p.units[k].best = old.1
+                failed[k] = .Some(changes)
+            }
         }
     }
     now
@@ -453,7 +498,8 @@ priv fn Kit.map_parts(mut kit: Kit, mut d: synth.ir.Design, original: synth.ir.D
         if before.find_index({ u => u.module.name == m.name && u.inlined == within && u.period == period }) is .Some(k) {
             out.units.push(before[k].clone())
         } else {
-            let work = if is_top { kit.options.work.clone() } else { "${kit.options.work}/module-${out.units.len()}" }
+            // Named after its place in the design, which stays the same when others are inlined.
+            let work = if is_top { kit.options.work.clone() } else { "${kit.options.work}/module-${order[at]}" }
             let u = kit.map_module(d, rams, work, period)?
             u.inlined = move within
             out.units.push(move u)
@@ -540,7 +586,7 @@ pub fn map(mut d: synth.ir.Design, move model: synth.tech.Model, move options: O
         found = kit.map_all(mut d, original, order, rams, mut notes)?
     }
     let .Some((parts, joined)) = move found else { fail MapError { node: .None, message: "internal error: a loop in the netlist" } }
-    if parts.units.len() > 1 { joined = kit.refine(mut parts, move joined) }
+    if parts.units.len() > 1 { joined = kit.refine(mut parts, move joined)? }
     let top = parts.units.len() - 1
     let tied: Vec<Netlist> = []
     for u in parts.units {
@@ -579,7 +625,7 @@ pub fn map(mut d: synth.ir.Design, move model: synth.tech.Model, move options: O
         for j in 0..u.built.len() {
             let x = u.built[j]
             let way = u.drafts[j].way
-            report.push("${if j == u.best { "chosen" } else { "candidate" }} ${u.logics[way.logic].style.name()} delay ${x.delay} area ${x.area} leakage ${x.leakage} files ${way.work} recipe '${way.recipe}'\n")
+            report.push("${if j == u.best { "chosen" } else { "candidate" }} ${u.logics[way.logic].style.name()} delay ${x.delay} area ${x.area} leakage ${x.leakage}${if way.arrivals.is_empty() { "" } else { " arrivals" }} files ${way.work} recipe '${way.recipe}'\n")
         }
         for line in u.memories { report.push(line.clone()) }
         for w in u.warnings { warnings.push(w.clone()) }

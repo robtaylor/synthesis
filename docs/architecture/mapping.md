@@ -38,8 +38,8 @@ Mapping turns a checked module into a sized netlist of library cells in Verilog,
 - RAM macros with pins for tests or margins, because a description can't say what to put on them.
 - Copying a macro to get more read ports, and building memories from latches.
 - Macros with a combinational path, such as a RAM with an asynchronous read. They stop with an error.
-- Telling ABC when the outputs of a macro arrive. It restructures the logic after a RAM as if the data were there from the start of the cycle. Sizing does know.
-- Telling ABC when the inputs of a module arrive. It has the same problem as with macros, so modules on slow paths are [inlined](#modules).
+- Telling ABC when the outputs of macros and registers arrive, unless [modules are kept](#modules). It restructures the logic after a RAM as if the data were there from the start of the cycle. Sizing does know. Doing it for all designs was tried on 2026-12-30 with three flat ones without macros: they got 1.5 to 2.5% faster, area changed by -2.7 to +4.3%, and mapping took about twice as long. Designs with RAMs may gain more, and weren't tried.
+- Telling ABC when the outputs of a module are needed. Its mapper uses one required time for all of them.
 - Dropping logic in a kept module that feeds only outputs that no parent reads.
 - Files with more than one top module. The top one has to be the only module that no other uses.
 
@@ -166,33 +166,38 @@ First, `Design.push_constants` looks for inputs that get the same constant in ev
 
 `link` puts the mapped modules together into one flat netlist, which the usual `Timer` times. This serves two purposes:
 
-- **Finding modules in the way.** `Linked.crossed` finds modules with a slow path that has at least 12% of the slowest path's delay on each side of a port. ABC restructures logic as if all inputs arrived at once, so such a path would stay slow. With `--keep-from` alone, the module is inlined, and its parents are mapped again. With the other options it stays, and the report says so. A path that meets `--period` doesn't count. All the copies together may add up to half of the cells that the design has with each module counted once. Modules over that limit are kept, and the report names them.
-- **Sizing what's kept.** `Kit.refine` sizes each kept module again, for the latest arrival, earliest requirement and largest load over all its uses. It keeps a change only if the whole design gets better. ABC doesn't run again.
+- **Finding modules in the way.** `Linked.crossed` finds modules with a slow path that has at least 12% of the slowest path's delay on each side of a port. Nothing can restructure the logic on both sides together, so such a path would stay slow. With `--keep-from` alone, the module is inlined, and its parents are mapped again. With the other options it stays, and the report says so. A path that meets `--period` doesn't count. All the copies together may add up to half of the cells that the design has with each module counted once. Modules over that limit are kept, and the report names them.
+- **Mapping again for what's around.** `Kit.draft_late` runs ABC again for each module, with the latest arrival of each input of its logic over all uses of the module. Then `Kit.refine` goes through the modules three times. It sizes all drafts of a module for the latest arrival, earliest requirement and largest load over all its uses. In the whole design, it tries the best draft, and also the best of those that were made without arrivals. It keeps a change only if the design gets better.
+
+ABC gets the arrivals twice, because its commands read them from different places. `&nf` takes them in ps from a file of constraints. `&syn2`, `&syn4` and `&b` take them as levels from the timing part of the XAIGER file, with one fanout-of-4 delay as a level. `&if` works with that too, but `&dch` and `&synch2` ignored them in our test and can undo what the others did. No change to ABC was needed. In the report, `arrivals` marks the drafts that were made this way.
 
 These are always inlined, with a line in the report if you asked to keep them: modules with an output that's used directly as a clock, also through other modules, modules that use a clock on both edges, modules without inputs or outputs, and modules with the name of a library cell. If mapping modules separately closes a combinational loop, all of them are inlined and a note says so.
 
-Results on ASAP7 before placement, on 2026-12-29 and 2026-12-30:
+Results on ASAP7 before placement, on 2026-12-30. The last two columns are from before ABC knew about arrivals:
 
-| Design | Options | Modules left | Delay, ps | Area | Time, s |
-|---|---|---|---|---|---|
-| `ibex_core` | `--period 1300` | 1 | 1291.5 | 1169 | 33 |
-| `ibex_core` | `--period 1300 --keep-from 500` | 4 | 1294.5 | 1239 | 41 to 46 |
-| `ibex_core` | `--period 1300 --keep-levels 1` | 7 | 1298.4 | 1538 | 25 |
-| `ibex_core` | `--period 1300`, keeping `ibex_ex_block*` and `ibex_if_stage*` | 3 | 1289.1 | 1313 | 25 |
-| `ibex_core` | `--period 1000` | 1 | 999.8 | 1259 | 32 |
-| `ibex_core` | `--period 1000 --keep-from 500` | 1 | 999.8 | 1259 | 71 |
-| `gemm_layer` | `--keep-from 300` | 11 | 837.8 | 134,543 | 78 to 83 |
+| Design | Options | Modules left | Delay, ps | Area | Time, s | Delay without arrivals | Area without arrivals |
+|---|---|---|---|---|---|---|---|
+| `ibex_core` | `--period 1300` | 1 | 1291.5 | 1169 | 33 | | |
+| `ibex_core` | `--period 1300 --keep-from 500` | 4 | 1295.2 | 1192 | 57 to 59 | 1294.5 | 1239 |
+| `ibex_core` | `--period 1300 --keep-levels 1` | 7 | 1296.1 | 1344 | 41 to 48 | 1298.4 | 1538 |
+| `ibex_core` | `--keep-levels 1` | 7 | 1119.6 | 1387 | 47 | 1166.9 | 1446 |
+| `ibex_core` | `--period 1300`, keeping `ibex_ex_block*` and `ibex_if_stage*` | 3 | 1290.3 | 1362 | 32 to 37 | 1289.1 | 1313 |
+| `ibex_core` | `--period 1000` | 1 | 999.8 | 1259 | 32 | | |
+| `ibex_core` | `--period 1000 --keep-from 500` | 1 | 999.8 | 1259 | 71 | 999.8 | 1259 |
+| `gemm_layer` | `--keep-from 300` | 11 | 799.5 | 133,804 | 130 to 143 | 837.8 | 134,543 |
 
-Keeping modules hardly pays off for `ibex_core`. At 1300 ps it costs 6 to 32% more area, and the more modules are kept, the more it costs. At 1000 ps every module turns out to be on a slow path, so all of them are inlined and the time spent on them is lost. Without the inlining, seven kept modules made the core 59% slower than a flat one.
+Arrivals mostly help, and cost more time. One row got worse: with two modules chosen by hand, area went up by 4%. `Kit.refine` changes one module at a time and never goes back, so where it ends depends on the order.
 
-It's meant for designs with many copies. `gemm_layer` from LogikBench has 400 processing elements and 1.3 million cells. OpenSTA times its netlist at 835.6 ps. With the single recipe `&syn4; &dch; &nf`, we also mapped it flat:
+Keeping modules hardly pays off for `ibex_core`. At 1300 ps it costs 2 to 17% more area. At 1000 ps every module turns out to be on a slow path, so all of them are inlined and the time spent on them is lost. Without the inlining, seven kept modules made the core 59% slower than a flat one.
+
+It's meant for designs with many copies. `gemm_layer` from LogikBench has 400 processing elements and 1.3 million cells. OpenSTA times its netlist at 797.0 ps. With the single recipe `&syn4; &dch; &nf`, we also mapped it flat:
 
 | `gemm_layer`, one recipe | Delay, ps | Area | Time, s | Memory, GB |
 |---|---|---|---|---|
 | Flat | 687.9 | 126,754 | 658 | 9.5 |
-| `--keep-from 300` | 871.8 | 149,709 | 47 | 3.5 |
+| `--keep-from 300` | 870.9 | 148,427 | 50 | 4.5 |
 
-So the boundaries cost 27% in delay and 18% in area there, for a run that's 14 times faster. That suits a quick look, and not a final result. The slow path goes through `qadd` and `qmult`, which are kept because inlining them makes 400 copies.
+So the boundaries cost 27% in delay and 17% in area there, for a run that's 13 times faster. Arrivals made little difference with this recipe, which ends in `&dch`. That suits a quick look, and not a final result. The slow path goes through `qadd` and `qmult`, which are kept because inlining them makes 400 copies.
 
 ## Timing and sizing
 

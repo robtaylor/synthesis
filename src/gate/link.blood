@@ -180,6 +180,21 @@ pub fn Linked.bounds(l: Linked, t: Timer, m: synth.tech.Model, unit: u64, own: N
     out
 }
 
+/// When each of some nets of a module changes at the latest, over all its uses, in ps after the first of them.
+pub fn Linked.arrivals(l: Linked, t: Timer, unit: u64, nets: Vec<u64>) -> Vec<f64> {
+    let out = Vec.filled(nets.len(), NEVER)
+    for u in l.uses {
+        if u.unit != unit { continue }
+        for k in 0..nets.len() {
+            out[k] = std.num.max(out[k], t.waves[u.nets[nets[k]]].latest())
+        }
+    }
+    let first = ALWAYS
+    for x in out { if x > NEVER { first = std.num.min(first, x) } }
+    // Constants and clocks never arrive.
+    [if x > NEVER { x - first } else { 0.0 } for x in out]
+}
+
 /// How much of a path has to be on each side of a boundary for the boundary to matter.
 const SHARE: f64 = 0.12
 /// How close to the slowest path a path has to be, because a slower module can hide it for now.
@@ -197,8 +212,7 @@ pub fn Linked.crossed(l: Linked, t: Timer, netlists: Vec<view Netlist>, period: 
             for x in p.nets {
                 let net = u.nets[x]
                 if t.is_clock[net] || t.around.period - t.slack(net) <= limit { continue }
-                let w = t.waves[net]
-                let before = std.num.max(w.rise, w.fall)
+                let before = t.waves[net].latest()
                 let after = t.around.period - t.slack(net) - before
                 if before > SHARE * slowest && after > SHARE * slowest { out[u.unit] = true }
             }

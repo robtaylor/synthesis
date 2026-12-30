@@ -19,6 +19,9 @@ const ALWAYS: f64 = 1.0e30
 /// A signal that never switches.
 const STILL: Wave = Wave { rise: NEVER, fall: NEVER, rise_slew: 0.0, fall_slew: 0.0 }
 
+/// When the later edge is there.
+fn Wave.latest(w: Wave) -> f64 { std.num.max(w.rise, w.fall) }
+
 /// The latest arrival and the longest slew of each edge.
 fn Wave.worst(a: Wave, b: Wave) -> Wave {
     Wave {

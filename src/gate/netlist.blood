@@ -152,8 +152,8 @@ priv fn clock_for(clocks: Map<u64, u64>, node: u64) -> u64 fails { MapError } {
     clocks.lookup(node) ?? (fail MapError { node: .Some(node), message: "nothing drives this clock" })
 }
 
-/// Builds the netlist from the mapped logic and the registers around it.
-pub fn assemble(module: synth.ir.Module, low: Lowered, gates: Gates, mapped: Mapped, model: synth.tech.Model) -> Netlist fails { MapError } {
+/// Builds the netlist from the mapped logic and the registers around it. Also gives the net of each input of the graph.
+pub fn assemble(module: synth.ir.Module, low: Lowered, gates: Gates, mapped: Mapped, model: synth.tech.Model) -> (Netlist, Vec<u64>) fails { MapError } {
     let out = Netlist { name: module.name.clone(), families: [f.clone() for f in gates.families], instances: [], macros: [], nets: 2, ports: [] }
     // The net of each literal, and of each clock.
     let net_of: Map<u64, u64> = Map.new()
@@ -282,7 +282,8 @@ pub fn assemble(module: synth.ir.Module, low: Lowered, gates: Gates, mapped: Map
         }
         out.ports.push(NetPort { name: p.name.clone(), is_input: false, node: p.node, nets })
     }
-    out
+    let starts = [net_of.lookup((k + 1) * 2) ?? ZERO for k in 0..low.inputs.len()]
+    (move out, starts)
 }
 
 /// The origins of every AND that a gate covers, starting with its output.
