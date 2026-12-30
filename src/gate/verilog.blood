@@ -97,7 +97,7 @@ pub fn Netlist.verilog(n: Netlist, d: synth.ir.Design, module: synth.ir.Module, 
             assert on.len() == port.pins.len()
             connections.push(".${escaped(port.name)}(${if port.is_bus { "{${std.text.join(on, ", ")}}" } else { on[0] }})")
         }
-        out.push("  (* src = \"${attribute(d, module, [x.node])}\" *)\n  ${c.name} ${escaped(x.name)}(${std.text.join(connections, ", ")});\n")
+        out.push("  (* src = \"${attribute(d, module, [x.node])}\" *)\n  ${if c.is_module() { escaped(c.name) } else { c.name.clone() }} ${escaped(x.name)}(${std.text.join(connections, ", ")});\n")
     }
     out.push("endmodule\n")
     std.text.join(out, "")

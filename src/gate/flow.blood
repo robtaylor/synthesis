@@ -18,6 +18,8 @@ pub struct Options {
     pub recipe: Option<str>
     /// How much a percent of leakage counts, next to a percent of area.
     pub leakage_weight: f64
+    /// Modules with at least this many ANDs of logic are mapped separately. The others are inlined.
+    pub keep_from: Option<u64>
 }
 
 /// The recipe to try the arithmetic styles with, by its place in `recipes`. It does well on most modules.
@@ -67,14 +69,19 @@ priv struct Candidate {
     work: str
 }
 
-priv struct Built {
+/// The gates of a candidate before buffering and sizing.
+priv struct Draft {
     way: Candidate
+    netlist: Netlist
+    recovery: Recovery
+}
+
+priv struct Built {
     netlist: Netlist
     /// The slowest path.
     delay: f64
     area: f64
     leakage: f64
-    recovery: Recovery
 }
 
 /// The module as gates, in one style.
@@ -89,10 +96,8 @@ priv enum Lowering {
     Loop(synth.ir.Loop)
 }
 
-/// Everything that's the same for all candidates.
-priv struct Setting {
-    module: synth.ir.Module
-    logics: Vec<Logic>
+/// Everything that's the same for all modules, except that `model` gets a cell for each module that's done.
+priv struct Kit {
     model: synth.tech.Model
     gates: Gates
     driver: synth.tech.Match
@@ -100,29 +105,61 @@ priv struct Setting {
     options: Options
 }
 
-priv fn Setting.build(s: Setting, c: Candidate) -> Built needs { std.sys.Fs, std.sys.Process } fails { MapError, FormatError, std.sys.IoError } {
-    let low = s.logics[c.logic].low
+/// A module on its way to a netlist.
+priv struct Unit {
+    module: synth.ir.Module
+    /// The modules inlined into it, in order.
+    inlined: Vec<str>
+    /// The period it was mapped for.
+    period: f64
+    logics: Vec<Logic>
+    drafts: Vec<Draft>
+    /// Each draft, buffered and sized.
+    built: Vec<Built>
+    /// Which of `built` is in use.
+    best: u64
+    /// The edge of each port that's a clock.
+    edges: Vec<Option<synth.tech.Edge>>
+    /// Lines for the report, and for the user.
+    memories: Vec<str>
+    warnings: Vec<str>
+}
+
+priv fn Unit.netlist(u: Unit) -> view Netlist { u.built[u.best].netlist }
+
+priv fn Kit.draft(kit: Kit, u: Unit, c: Candidate) -> Draft needs { std.sys.Fs, std.sys.Process } fails { MapError, FormatError, std.sys.IoError } {
+    let low = u.logics[c.logic].low
     std.sys.Fs.make_dir_all(c.work)?
-    let abc = Abc { program: s.options.abc.clone(), work: c.work.clone(), recipe: c.recipe.clone() }
-    let mapped = abc.map(low, s.gates, low.input_names(s.module))?
+    let abc = Abc { program: kit.options.abc.clone(), work: c.work.clone(), recipe: c.recipe.clone() }
+    let mapped = abc.map(low, kit.gates, low.input_names(u.module))?
     let recovery = mapped.recover(low.graph, low.outputs, low.owners)
-    let n = assemble(s.module, low, s.gates, mapped, s.model)?
-    let around = Surroundings { driver: s.driver.clone(), load: s.load, period: s.options.period }
-    let t = n.optimize(s.model, move around, s.gates.buffer, s.gates.fo4.delay, s.options.leakage_weight)
-    n.tie_off(s.model)
-    Built { way: c.clone(), delay: s.options.period - t.worst, area: n.area(s.model), leakage: n.leakage(s.model), netlist: move n, recovery }
+    Draft { way: c.clone(), netlist: assemble(u.module, low, kit.gates, mapped, kit.model)?, recovery }
+}
+
+/// Buffers and sizes a draft, for a period and for what the ports see.
+priv fn Kit.finish(kit: Kit, draft: Draft, period: f64, bounds: Vec<Vec<Bound>>) -> Built {
+    let n = draft.netlist.clone()
+    let around = Surroundings { driver: kit.driver.clone(), load: kit.load, period, bounds: bounds.clone() }
+    let t = n.optimize(kit.model, move around, kit.gates.buffer, kit.gates.fo4.delay, kit.options.leakage_weight)
+    let tied = n.clone()
+    tied.tie_off(kit.model)
+    Built { delay: period - t.worst, area: tied.area(kit.model), leakage: tied.leakage(kit.model), netlist: move n }
 }
 
 /// Work on another thread can't fail across it, so failures travel as values.
 priv enum Outcome {
-    Built(Built)
+    Built(Draft, Built)
     Map(MapError)
     Format(FormatError)
     Io(std.sys.IoError)
 }
 
-priv fn Setting.attempt(s: Setting, c: Candidate) -> Outcome needs { std.sys.Fs, std.sys.Process } {
-    try { .Built(s.build(c)?) } catch {
+priv fn Kit.attempt(kit: Kit, u: Unit, c: Candidate) -> Outcome needs { std.sys.Fs, std.sys.Process } {
+    try {
+        let draft = kit.draft(u, c)?
+        let built = kit.finish(draft, u.period, [])
+        .Built(move draft, move built)
+    } catch {
         MapError { node, message } => .Map(MapError { node, message })
         FormatError { message } => .Format(FormatError { message })
         std.sys.IoError { path, kind } => .Io(std.sys.IoError { path, kind })
@@ -130,17 +167,19 @@ priv fn Setting.attempt(s: Setting, c: Candidate) -> Outcome needs { std.sys.Fs,
 }
 
 /// Builds candidates at the same time.
-priv fn Setting.build_all(s: Setting, candidates: Vec<Candidate>) -> Vec<Built> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { MapError, FormatError, std.sys.IoError } {
-    let built: Vec<Built> = []
-    for x in std.tasks.par_map(candidates, { c => s.attempt(c) }) {
+priv fn Kit.build_all(kit: Kit, mut u: Unit, candidates: Vec<Candidate>) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { MapError, FormatError, std.sys.IoError } {
+    for x in std.tasks.par_map(candidates, { c => kit.attempt(u, c) }) {
         match x {
-            .Built(b) => built.push(b.clone())
+            .Built(d, b) => {
+                u.drafts.push(d.clone())
+                u.built.push(b.clone())
+            }
             .Map(e) => fail e.clone()
             .Format(e) => fail e.clone()
             .Io(e) => fail e.clone()
         }
     }
-    built
+    u.best = best_of(u.built, u.period, kit.options.leakage_weight)
 }
 
 /// The logic for each style, without repeats. Few modules have something for all styles.
@@ -179,49 +218,16 @@ priv fn best_of(built: Vec<Built>, period: f64, weight: f64) -> u64 {
     best ?? 0
 }
 
-/// Maps a checked design, after inlining everything into its top module. `MapError` names a node of that one. Each description is a module that does what the RAM macro of its name does.
-pub fn map(mut d: synth.ir.Design, move model: synth.tech.Model, move options: Options, descriptions: Vec<synth.ir.Module>) -> Result needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { MapError, FormatError, synth.ir.Loop, std.sys.IoError } {
-    d.flatten_top() catch { synth.ir.NotOne { message } => fail MapError { node: .None, message } }
-    let rams: Vec<RamMacro> = []
-    for x in descriptions { rams.push(describe(x, model)?) }
-    let chosen = use_rams(d.modules[0], model, rams)
+/// Maps one module, as if nothing but the usual surroundings were around it. `d` only has this module.
+priv fn Kit.map_module(kit: Kit, d: synth.ir.Design, rams: Vec<RamMacro>, work: str, period: f64) -> Unit needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { MapError, FormatError, synth.ir.Loop, std.sys.IoError } {
+    let chosen = use_rams(d.modules[0], kit.model, rams)
     let module = build_memories(chosen.module, chosen.refused)?
-    let gates = Gates.new(model)?
-    // Inputs come from a small buffer, and each output drives four of them.
-    let driver = gates.families[gates.buffer].choices[0].clone()
-    let load = model.library.cells[driver.cell].pins[driver.pins[0]].capacitance * 4.0
-    let idle = find_idle(module, model)?
-    let logics = lower_all(module, model, idle)?
-    let s = Setting { module, logics: move logics, model: move model, gates: move gates, driver, load, options: move options }
-    let ways = if s.options.recipe is .Some(p) { [p.clone()].to_vec() } else { recipes() }
-    let trial = std.num.min(TRIAL, ways.len() - 1)
-    let built = s.build_all([Candidate { logic: k, recipe: ways[trial].clone(), work: "${s.options.work}/style-${s.logics[k].style.name()}" } for k in 0..s.logics.len()])?
-    let logic = built[best_of(built, s.options.period, s.options.leakage_weight)].way.logic
-    let others: Vec<Candidate> = []
-    for k in 0..ways.len() {
-        if k != trial { others.push(Candidate { logic, recipe: ways[k].clone(), work: "${s.options.work}/recipe-$k" }) }
+    let idle = find_idle(module, kit.model)?
+    let logics = lower_all(module, kit.model, idle)?
+    let warnings = idle.report(d, module)
+    for x in match_instances(module, kit.model)? {
+        for w in x.untimed(d, module, kit.model) { warnings.push(w.clone()) }
     }
-    for b in s.build_all(others)? { built.push(b.clone()) }
-    let best = best_of(built, s.options.period, s.options.leakage_weight)
-    let b = built[best]
-    let c = s.model.library.cells[s.driver.cell]
-    let report: Vec<str> = [
-        "delay ${b.delay}\narea ${b.area}\nleakage ${b.leakage}\ncells ${b.netlist.instances.len()}\n"
-        "input_driver ${c.name} ${c.pins[s.driver.pins[0]].name} ${c.pins[s.driver.output].name}\noutput_load $load\n"
-        "origins_matched ${b.recovery.matched}\norigins_inherited ${b.recovery.inherited}\n"
-    ]
-    for level in [false, true] {
-        let .Some(x) = s.model.tie_cell(level) else { continue }
-        let cell = s.model.library.cells[x.cell]
-        report.push("${if level { "tie_high" } else { "tie_low" }} ${cell.name} ${cell.pins[x.output].name}\n")
-    }
-    for k in 0..built.len() {
-        let x = built[k]
-        report.push("${if k == best { "chosen" } else { "candidate" }} ${s.logics[x.way.logic].style.name()} delay ${x.delay} area ${x.area} leakage ${x.leakage} files ${x.way.work} recipe '${x.way.recipe}'\n")
-    }
-    for line in chosen.report { report.push(line.clone()) }
-    let warnings = idle.report(d, s.module)
-    for x in match_instances(s.module, s.model)? { for w in x.untimed(d, s.module, s.model) { warnings.push(w.clone()) } }
     // The module as it was read, so that a memory gives one warning and not one for each word.
     let original = d.modules[0]
     for i in 0..original.nodes.len() {
@@ -235,5 +241,325 @@ pub fn map(mut d: synth.ir.Design, move model: synth.tech.Model, move options: O
             warnings.push("${d.place_of(original, i)}: warning: ${original.name_of(i)} has a power-up value, and a flop can't keep one")
         }
     }
-    Result { warnings, verilog: b.netlist.verilog(d, s.module, s.model), report: std.text.join(report, "") }
+    let u = Unit { module, inlined: [], period, logics, drafts: [], built: [], best: 0, edges: [], memories: chosen.report.clone(), warnings }
+    let ways = if kit.options.recipe is .Some(p) { [p.clone()].to_vec() } else { recipes() }
+    let trial = std.num.min(TRIAL, ways.len() - 1)
+    kit.build_all(mut u, [Candidate { logic: k, recipe: ways[trial].clone(), work: "$work/style-${u.logics[k].style.name()}" } for k in 0..u.logics.len()])?
+    let logic = u.drafts[u.best].way.logic
+    let others: Vec<Candidate> = []
+    for k in 0..ways.len() {
+        if k != trial { others.push(Candidate { logic, recipe: ways[k].clone(), work: "$work/recipe-$k" }) }
+    }
+    kit.build_all(mut u, others)?
+    let edges: Vec<Option<synth.tech.Edge>> = []
+    for p in u.netlist().ports {
+        let edge: Option<synth.tech.Edge> = .None
+        if u.module.nodes[p.node].ty is .Clock {
+            let (rises, falls) = u.logics[0].low.clock_edges.lookup(p.node) ?? (true, false)
+            edge = .Some(if falls && !rises { .Fall } else { .Rise })
+        }
+        edges.push(edge)
+    }
+    u.edges = move edges
+    u
+}
+
+/// The modules of a design that are mapped separately, children first. The last one is the top.
+priv struct Parts {
+    units: Vec<Unit>
+}
+
+/// All modules together, with their timing.
+priv struct Whole {
+    linked: Linked
+    timer: Timer
+    delay: f64
+    price: f64
+}
+
+priv fn Kit.surroundings(kit: Kit, period: f64) -> Surroundings { Surroundings { driver: kit.driver.clone(), load: kit.load, period, bounds: [] } }
+
+/// Links the modules and times them, or gives `.None` if they form a loop. The last one is the top.
+priv fn Kit.join(kit: Kit, units: Vec<Unit>, period: f64) -> Option<Whole> {
+    let netlists: Vec<view Netlist> = [units[k].netlist() for k in 0..units.len()]
+    let linked = link(netlists, kit.model)
+    let timer = Timer.new(linked.netlist, kit.model, kit.surroundings(period))
+    if timer.has_loop(linked.netlist) { return .None }
+    timer.update(linked.netlist, kit.model)
+    let price = price(linked.netlist.area(kit.model), linked.netlist.leakage(kit.model), kit.options.leakage_weight)
+    .Some(Whole { delay: period - timer.worst, linked, timer, price })
+}
+
+/// The modules that are in the way of a slow path.
+priv fn Parts.crossed(p: Parts, w: Whole, period: f64) -> Vec<bool> {
+    let netlists: Vec<view Netlist> = [p.units[k].netlist() for k in 0..p.units.len()]
+    w.linked.crossed(w.timer, netlists, period)
+}
+
+/// The number of places that a module is used in, where a place in a module that's used often counts once.
+priv fn Parts.copies(p: Parts, w: Whole, k: u64) -> u64 {
+    let places: Set<(u64, u64)> = Set.new()
+    for u in w.linked.uses {
+        if u.unit == k && u.parent is .Some((at, macro)) { places.insert((w.linked.uses[at].unit, macro)) }
+    }
+    places.len()
+}
+
+/// How much logic can be copied to get modules out of the way of slow paths, compared with the whole design when each
+/// module counts once.
+const GROWTH: f64 = 0.5
+
+/// How often to go through all modules again.
+const ROUNDS: u64 = 2
+/// How much faster than now the critical modules should try to get.
+const AMBITION: f64 = 0.97
+
+/// Sizes each module again for what's really around it, as long as that makes the whole design better.
+priv fn Kit.refine(mut kit: Kit, mut p: Parts, move first: Whole) -> Whole needs { std.tasks.Tasks } {
+    let now = move first
+    let top = p.units.len() - 1
+    // The cell for each macro that's a module, by unit and macro, because each one has its own timing.
+    let own_cells: Map<(u64, u64), u64> = Map.new()
+    // How many changes were kept, and how many when each module last failed to get better. Nothing new comes out of
+    // trying one again before something else changes.
+    let changes: u64 = 0
+    let failed: Vec<Option<u64>> = [.None for _ in p.units]
+    for _ in 0..ROUNDS {
+        for k in 0..p.units.len() {
+            if failed[k] == .Some(changes) { continue }
+            let period = std.num.max(kit.options.period, now.delay * AMBITION)
+            now.timer.set_period(now.linked.netlist, kit.model, period)
+            let bounds = if k == top { [] } else { now.linked.bounds(now.timer, kit.model, k, p.units[k].netlist()) }
+            // The uses of each module inside this one, over all uses of this one.
+            let inside: Map<u64, Vec<u64>> = Map.new()
+            for i in 0..now.linked.uses.len() {
+                if now.linked.uses[i].parent is .Some((at, macro)) && now.linked.uses[at].unit == k { inside.push_entry(macro, i) }
+            }
+            for macro in inside.keys() {
+                let uses = inside.get_cloned(macro) ?? []
+                let child = now.linked.uses[uses[0]].unit
+                let c = now.linked.describe(now.timer, kit.model, uses, p.units[child].netlist(), p.units[child].edges)
+                let cell = own_cells.lookup((k, macro)) ?? kit.model.library.cells.len()
+                if cell == kit.model.library.cells.len() {
+                    own_cells.insert((k, macro), cell)
+                    kit.model.library.cells.push(c)
+                } else { kit.model.library.cells[cell] = c }
+                for d in mut p.units[k].drafts { d.netlist.macros[macro].cell = cell }
+            }
+            let drafts = p.units[k].drafts
+            let built: Vec<Built> = []
+            for b in std.tasks.par_map(drafts, { x => kit.finish(x, period, bounds) }) { built.push(b.clone()) }
+            let old = (p.units[k].built.clone(), p.units[k].best)
+            p.units[k].best = best_of(built, period, kit.options.leakage_weight)
+            p.units[k].built = move built
+            if kit.join(p.units, kit.options.period) is .Some(then) {
+                let (was, is) = (std.num.max(now.delay, kit.options.period), std.num.max(then.delay, kit.options.period))
+                if is < was * 0.9999 || (is <= was && then.price < now.price) {
+                    now = move then
+                    changes += 1
+                    continue
+                }
+            }
+            p.units[k].built = old.0
+            p.units[k].best = old.1
+            failed[k] = .Some(changes)
+        }
+    }
+    now
+}
+
+/// Whether a module is worth mapping on its own.
+priv fn Kit.is_kept(kit: Kit, m: synth.ir.Module, controls: Set<str>) -> bool {
+    let .Some(least) = kit.options.keep_from else { return false }
+    if controls.contains(m.name) || kit.model.library.cells.any({ c => c.name == m.name && !c.is_module() }) { return false }
+    if !m.nodes.any({ n => n.op.is_input() }) || m.outputs.is_empty() { return false }
+    // One that can't be measured is inlined. If something is wrong with it, that shows later.
+    let low = try { lower(build_memories(m, Map.new())?, kit.model, Style.plain(), Idle.new())? } catch { MapError { .. } | synth.ir.Loop { .. } => return false }
+    // The parent has to know which edge to gate a clock for.
+    if low.clock_edges.values().any({ x => x.0 && x.1 }) { return false }
+    let logic = low.graph
+    let ands: u64 = 0
+    for v in 1..logic.len() { if logic.is_and(v) { ands += 1 } }
+    ands >= least
+}
+
+/// The modules with an output that's used directly as a clock, and those that it comes from inside them.
+priv fn clock_makers(d: synth.ir.Design, children_first: Vec<u64>) -> Set<str> {
+    let out: Set<str> = Set.new()
+    // By module and output.
+    let clocks: Set<(str, str)> = Set.new()
+    for at in 0..children_first.len() {
+        // The modules that use this one are all done.
+        let m = d.modules[children_first[children_first.len() - 1 - at]]
+        let used: Vec<u64> = [n.args[0] for n in m.nodes if n.op is .Plain(op) && op is .AsClock]
+        for o in m.outputs { if clocks.contains((m.name.clone(), o.name.clone())) { used.push(o.value) } }
+        for x in used {
+            let from = x
+            while m.nodes[from].op is .Slice(_) { from = m.nodes[from].args[0] }
+            let .Pin(name) = m.nodes[from].op else { continue }
+            if m.nodes[m.nodes[from].args[0]].op is .Inst(inst) {
+                out.insert(inst.of.clone())
+                clocks.insert((inst.of.clone(), name.clone()))
+            }
+        }
+    }
+    out
+}
+
+/// Maps the modules of a design that are worth it, with the others and those that are `dissolved` inlined into them. Units from
+/// `before` are used again if they'd be the same. While it runs, `d` has the module that it's working on, for messages.
+/// `.None` means that the modules only form a loop because they're apart.
+priv fn Kit.map_parts(mut kit: Kit, mut d: synth.ir.Design, original: synth.ir.Design, order: Vec<u64>, rams: Vec<RamMacro>, dissolved: Set<str>, before: Vec<Unit>) -> Option<Parts> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { MapError, FormatError, synth.ir.Loop, std.sys.IoError } {
+    let inlined: Map<str, synth.ir.Module> = Map.new()
+    // The modules inside each of those, itself included.
+    let inside: Map<str, Vec<str>> = Map.new()
+    let out = Parts { units: [] }
+    for at in 0..order.len() {
+        let source = original.modules[order[at]]
+        let m = source.inline(inlined)?
+        let within: Vec<str> = []
+        for n in source.nodes { if n.op is .Inst(inst) { for x in inside.get_cloned(inst.of) ?? [] { within.push(x.clone()) } } }
+        within.sort()
+        d.modules = [m.clone()]
+        let is_top = at + 1 == order.len()
+        if !is_top && !kit.is_kept(m, dissolved) {
+            within.push(m.name.clone())
+            inside.insert(m.name.clone(), within)
+            inlined.insert(m.name.clone(), m)
+            continue
+        }
+        // Paths can go through several modules, and nobody knows yet how much time each of them has. So all of them
+        // start out fast, and `refine` gives back what isn't needed.
+        let period = if is_top && out.units.is_empty() { kit.options.period } else { 0.0 }
+        if before.find_index({ u => u.module.name == m.name && u.inlined == within && u.period == period }) is .Some(k) {
+            out.units.push(before[k].clone())
+        } else {
+            let work = if is_top { kit.options.work.clone() } else { "${kit.options.work}/module-${out.units.len()}" }
+            let u = kit.map_module(d, rams, work, period)?
+            u.inlined = move within
+            out.units.push(move u)
+        }
+        if is_top { break }
+        let k = out.units.len() - 1
+        let whole = kit.join(out.units, kit.options.period) ?? (return .None)
+        let c = whole.linked.describe(whole.timer, kit.model, [0], out.units[k].netlist(), out.units[k].edges)
+        // Netlists refer to a module by the place of its cell, so that never changes.
+        if kit.model.library.cells.find_index({ x => x.is_module() && x.name == c.name }) is .Some(place) { kit.model.library.cells[place] = c } else { kit.model.library.cells.push(c) }
+    }
+    .Some(out)
+}
+
+/// Maps all modules, and inlines those that turn out to be in the way of a slow path until none are.
+priv fn Kit.map_all(mut kit: Kit, mut d: synth.ir.Design, original: synth.ir.Design, order: Vec<u64>, rams: Vec<RamMacro>, mut notes: Vec<str>) -> Option<(Parts, Whole)> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { MapError, FormatError, synth.ir.Loop, std.sys.IoError } {
+    let dissolved = clock_makers(original, order)
+    let before: Vec<Unit> = []
+    // In cells: what may still be copied by inlining modules that are used more than once.
+    let spare: Option<f64> = .None
+    loop {
+        let parts = kit.map_parts(mut d, original, order, rams, dissolved, before)? ?? (return .None)
+        let top = parts.units.len() - 1
+        let whole = kit.join(parts.units, kit.options.period) ?? (return .None)
+        let crossed = parts.crossed(whole, kit.options.period)
+        let left = spare ?? 0.0
+        if spare is .None {
+            for u in parts.units { left += u.netlist().instances.len().to_f64() * GROWTH }
+        }
+        let stuck: Vec<str> = []
+        let changed = false
+        for k in 0..top {
+            if !crossed[k] { continue }
+            let name = parts.units[k].module.name.clone()
+            let copies = parts.copies(whole, k)
+            let extra = (copies.to_f64() - 1.0) * parts.units[k].netlist().instances.len().to_f64()
+            if extra > left {
+                stuck.push("kept $name, although a slow path goes through its ports, because inlining makes $copies copies")
+                continue
+            }
+            left -= extra
+            changed = true
+            notes.push("inlined $name because a slow path goes through its ports")
+            dissolved.insert(name)
+        }
+        if !changed {
+            for x in stuck { notes.push(x.clone()) }
+            return .Some((move parts, move whole))
+        }
+        spare = .Some(left)
+        before = move parts.units
+    }
+}
+
+/// Maps a checked design. `MapError` names a node of the only module that `d` has left by then. Each description is a module that does what the RAM macro of its name does.
+pub fn map(mut d: synth.ir.Design, move model: synth.tech.Model, move options: Options, descriptions: Vec<synth.ir.Module>) -> Result needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { MapError, FormatError, synth.ir.Loop, std.sys.IoError } {
+    let original = d.clone()
+    d.flatten_top() catch { synth.ir.NotOne { message } => fail MapError { node: .None, message } }
+    let hierarchy = original.hierarchy() catch { synth.ir.Recursion { .. } => fail MapError { node: .None, message: "internal error: recursion" } }
+    let rams: Vec<RamMacro> = []
+    for x in descriptions { rams.push(describe(x, model)?) }
+    let gates = Gates.new(model)?
+    // Inputs come from a small buffer, and each output drives four of them.
+    let driver = gates.families[gates.buffer].choices[0].clone()
+    let load = model.library.cells[driver.cell].pins[driver.pins[0]].capacitance * 4.0
+    let kit = Kit { model: move model, gates: move gates, driver, load, options: move options }
+    let cells = kit.model.library.cells.len()
+    // Children come before their parents, so the top is last.
+    let order = hierarchy.children_first.clone()
+    if kit.options.keep_from is .Some(_) { original.push_constants(order) }
+    let warnings: Vec<str> = []
+    let notes: Vec<str> = []
+    let found = kit.map_all(mut d, original, order, rams, mut notes)?
+    if found is .None {
+        warnings.push("note: the modules form a combinational loop if they're mapped separately, so all of them are inlined")
+        kit.model.library.cells.truncate(cells)
+        kit.options.keep_from = .None
+        notes.clear()
+        found = kit.map_all(mut d, original, order, rams, mut notes)?
+    }
+    let .Some((parts, joined)) = move found else { fail MapError { node: .None, message: "internal error: a loop in the netlist" } }
+    if parts.units.len() > 1 { joined = kit.refine(mut parts, move joined) }
+    let top = parts.units.len() - 1
+    let tied: Vec<Netlist> = []
+    for u in parts.units {
+        let n = u.netlist().to_owned()
+        n.tie_off(kit.model)
+        tied.push(n)
+    }
+    let uses = Vec.filled(tied.len(), 0u64)
+    for x in joined.linked.uses { uses[x.unit] += 1 }
+    let (area, leakage, count) = (0.0f64, 0.0f64, 0u64)
+    for k in 0..tied.len() {
+        area += uses[k].to_f64() * tied[k].own_area(kit.model)
+        leakage += uses[k].to_f64() * tied[k].own_leakage(kit.model)
+        count += uses[k] * tied[k].instances.len()
+    }
+    let u = parts.units[top]
+    let recovery = u.drafts[u.best].recovery
+    let c = kit.model.library.cells[kit.driver.cell]
+    let report: Vec<str> = [
+        "delay ${joined.delay}\narea $area\nleakage $leakage\ncells $count\n"
+        "input_driver ${c.name} ${c.pins[kit.driver.pins[0]].name} ${c.pins[kit.driver.output].name}\noutput_load ${kit.load}\n"
+        "origins_matched ${recovery.matched}\norigins_inherited ${recovery.inherited}\n"
+    ]
+    for level in [false, true] {
+        let .Some(x) = kit.model.tie_cell(level) else { continue }
+        let cell = kit.model.library.cells[x.cell]
+        report.push("${if level { "tie_high" } else { "tie_low" }} ${cell.name} ${cell.pins[x.output].name}\n")
+    }
+    for x in notes { report.push("$x\n") }
+    let verilog: Vec<str> = []
+    for k in 0..parts.units.len() {
+        let u = parts.units[k]
+        if top > 0 {
+            report.push("module ${u.module.name} uses ${uses[k]} cells ${tied[k].instances.len()} area ${tied[k].own_area(kit.model)}\n")
+        }
+        for j in 0..u.built.len() {
+            let x = u.built[j]
+            let way = u.drafts[j].way
+            report.push("${if j == u.best { "chosen" } else { "candidate" }} ${u.logics[way.logic].style.name()} delay ${x.delay} area ${x.area} leakage ${x.leakage} files ${way.work} recipe '${way.recipe}'\n")
+        }
+        for line in u.memories { report.push(line.clone()) }
+        for w in u.warnings { warnings.push(w.clone()) }
+        verilog.push(tied[k].verilog(d, u.module, kit.model))
+    }
+    Result { warnings, verilog: std.text.join(verilog, "\n"), report: std.text.join(report, "") }
 }

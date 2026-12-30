@@ -519,3 +519,49 @@ test "a signal that leaves a module and comes back in through the same ports is 
     assert std.text.contains(text, "= not ")
     assert !has_errors(check(mut d))
 }
+
+test "a constant that every use agrees on gets into the module, and into the ones inside it" {
+    let inner = """
+        module "inner" {
+        %0 = input "k" u4 !0
+        %1 = input "x" u4 !0
+        %2 = xor %0, %1 !0
+        output "o" %2 !0
+        }
+
+        """
+    let outer = """
+        module "outer" {
+        %0 = input "k" u4 !0
+        %1 = input "x" u4 !0
+        %2 = inst "i" of "inner" ["k": %0, "x": %1] !0
+        %3 = pin u4 %2 "o" !0
+        output "o" %3 !0
+        }
+
+        """
+    // The second use differs in `x`, and doesn't care about `k`.
+    let top = """
+        module "a" {
+        %0 = input "x" u4 !0
+        %1 = const u4 5 !0
+        %2 = any u4 !0
+        %3 = inst "p" of "outer" ["k": %1, "x": %0] !0
+        %4 = inst "q" of "outer" ["k": %2, "x": %1] !0
+        %5 = pin u4 %3 "o" !0
+        %6 = pin u4 %4 "o" !0
+        output "p" %5 !0
+        output "q" %6 !0
+        }
+
+        """
+    let d = read("$HEADER$inner$outer$top")?
+    assert !has_errors(check(mut d))
+    d.push_constants(d.hierarchy()?.children_first)
+    assert !has_errors(check(mut d))
+    let text = write(d)?
+    let parts = text.split("module ")
+    for name in ["inner", "outer"] {
+        assert parts.any({ p => p.starts_with("\"$name\"") && std.text.contains(p, "const u4 5") && std.text.contains(p, "input \"k\"") })
+    }
+}

@@ -105,15 +105,17 @@ With a description of the ASAP7 RAM `fakeram7_256x32`, whose area is 344, two si
 
 ### WS3 — Hierarchy
 
-**Status:** In progress. Designed in [Decision 0006](../architecture/decisions/0006-keep-modules-in-the-ir-and-inline-them-in-the-mapper.md). Steps 1 and 2 are done, and so is the naming in step 3.
+**Status:** In progress. Designed in [Decision 0006](../architecture/decisions/0006-keep-modules-in-the-ir-and-inline-them-in-the-mapper.md). Steps 1, 2 and 5 are done, and so are the naming in step 3, the sizing in step 6 and a first policy for step 7.
 
 1. Check the connections between modules, and add an inliner that `synth map` uses for every instance. Loops, clock crossings and resets are checked on an inlined copy of the design, so they're found exactly as in a flat one.
 2. Let the importer keep instances, behind an option. sv-elab has an experimental mode for this. The kept design, inlined, has to be equivalent to the flat import.
 3. Give modules with the same content one name, and flatten the instances that can't be kept. Left to do: hierarchical references and ports used as reset values, which are errors today.
 4. Prove equivalence one module at a time.
-5. Let the `pin` of a module in the file be a clock or reset, so that one can leave a module without being turned into data and back. That changes the spec and replaces the cancelling in the inliner. Then work out the combinational paths through each module. Map kept modules separately, link them for timing, and write a hierarchical netlist.
-6. Give each module the arrival times, required times and loads of its instances, and map again.
-7. Decide what to inline. Start with small modules, and arithmetic that would merge across the boundary. Report what each boundary costs.
+5. Map kept modules separately, link them for timing, and write a hierarchical netlist. Modules that make a clock are inlined. We first wanted the `pin` of a module to be a clock or reset in the file. That was dropped, because a module that only passes a clock on never uses its input as one, so its type would still be unknown.
+6. Give each module the arrival times, required times and loads of its instances. Sizing does this. ABC doesn't yet, and it matters more: `ibex_core` with seven modules kept was 59% slower than flat. ABC can read arrival times from its files, but only together with a description of the hierarchy. Whether its restructuring keeps and uses them hasn't been tried.
+7. Decide what to inline. `--keep-from` sets how small is too small, and modules on slow paths are inlined unless that makes too many copies. Left to do: arithmetic that would merge across a boundary, a number for what each boundary costs, and finding modules on slow paths before they've been mapped.
+
+[Results with modules kept](../architecture/mapping.md#modules) are in the mapping reference.
 
 First result on 2026-12-29: `ibex_core` was imported with 33 instances, inlined and mapped on ASAP7. It was 4% faster and 0.6% larger than the flat import, before placement. That's one run of each, so it may only be the order of things in the file.
 

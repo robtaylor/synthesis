@@ -208,6 +208,9 @@ pub fn Cell.resistance(c: Cell, output: u64) -> f64 {
     worst
 }
 
+/// Whether it stands for a module of the design. The library has no such cells of its own.
+pub fn Cell.is_module(c: Cell) -> bool { c.role is .Module }
+
 pub fn Cell.pin(c: Cell, name: str) -> Option<u64> { c.pins.find_index { p => p.name == name } }
 
 /// A port as Verilog declares it: a bus, or a single pin.

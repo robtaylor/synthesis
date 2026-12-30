@@ -81,13 +81,24 @@ pub fn Netlist.chosen(n: Netlist, i: u64) -> view synth.tech.Match {
 pub fn Netlist.is_gate(n: Netlist, i: u64) -> bool { n.families[n.instances[i].family].part is .Gate }
 
 priv fn Netlist.total(n: Netlist, m: synth.tech.Model, of: synth.tech.Cell -> f64) -> f64 {
+    n.total_of(m, (0, n.instances.len()), (0, n.macros.len()), of)
+}
+
+/// The total for some of the instances and macros: from the first number to before the second.
+fn Netlist.total_of(n: Netlist, m: synth.tech.Model, instances: (u64, u64), macros: (u64, u64), of: synth.tech.Cell -> f64) -> f64 {
     let total: f64 = 0.0
-    for i in 0..n.instances.len() { total += of(m.library.cells[n.chosen(i).cell]) }
-    for x in n.macros { total += of(m.library.cells[x.cell]) }
+    for i in instances.0..instances.1 { total += of(m.library.cells[n.chosen(i).cell]) }
+    for k in macros.0..macros.1 { total += of(m.library.cells[n.macros[k].cell]) }
     total
 }
 
 pub fn Netlist.area(n: Netlist, m: synth.tech.Model) -> f64 { n.total(m) { c => c.area } }
+
+/// The area without the modules inside it that are mapped on their own.
+pub fn Netlist.own_area(n: Netlist, m: synth.tech.Model) -> f64 { n.total(m) { c => if c.is_module() { 0.0 } else { c.area } } }
+
+/// The leakage without those modules.
+pub fn Netlist.own_leakage(n: Netlist, m: synth.tech.Model) -> f64 { n.total(m) { c => if c.is_module() { 0.0 } else { c.leakage } } }
 
 /// The leakage in picowatts.
 pub fn Netlist.leakage(n: Netlist, m: synth.tech.Model) -> f64 { n.total(m) { c => c.leakage } }

@@ -6,6 +6,9 @@ our reading of a cell's function shows up here.
 
     python3 tests/gate/check_netlists.py IMPORTER SYNTH ABC LIBERTY... [--rtl FILES | --designs IBEX MOCK_ALU [modules]]
         [--map OPTIONS]
+
+If the options have `--keep-from`, the design is imported with its hierarchy. A long `--period` stops the mapper from
+inlining modules because of slow paths. The netlist is compared with the whole design, and not module by module.
 """
 
 import argparse
@@ -22,7 +25,18 @@ ROOT = Path(__file__).resolve().parents[2]
 TEST_RAM = Path(__file__).parent / "test_ram.lib"
 sys.path.insert(0, str(ROOT / "importer/tests"))
 
-from check import TIMED_OUT, TOO_SLOW, black_boxes, cut_instances, equivalence, instance_cells, report, run, simulate
+from check import (
+    KEEP,
+    TIMED_OUT,
+    TOO_SLOW,
+    black_boxes,
+    cut_instances,
+    equivalence,
+    instance_cells,
+    report,
+    run,
+    simulate,
+)
 from check_designs import designs
 from ir_to_verilog import convert
 
@@ -156,12 +170,12 @@ def power_up(ir: str, netlist: str, models: str) -> str:
     return out
 
 
-def prove(boxes: str, ir: str, netlist: str, notes: str, models: Path, top: str, directory: Path) -> str:
+def prove(boxes: str, ir: str, netlist: str, models: Path, top: str, directory: Path) -> str:
     gold, gate = directory / "gold.v", directory / "gate.v"
     # The proof pairs signals by name, and both sides number their nets. An instance can be called `n0` too.
     netlist = re.sub(r"\\n(\d+) (?!\()", r"\\net\1 ", netlist)
     gold.write_text(boxes + convert(ir))
-    gate.write_text(boxes + netlist.replace("endmodule", register_wires(ir, netlist, notes) + "endmodule"))
+    gate.write_text(boxes + netlist)
     # The mapper picks 0 for every undefined value.
     prepare = f"hierarchy -check -top {top}; proc; flatten; memory -nordff; opt_clean{cut_instances(ir)}; async2sync; setundef -zero"
     proof = equivalence(
@@ -179,27 +193,67 @@ def prove(boxes: str, ir: str, netlist: str, notes: str, models: Path, top: str,
     return (proof.stdout + proof.stderr)[-500:].strip() + "\n" + "\n".join(unproven[:8])
 
 
+def split_modules(text: str) -> dict[str, str]:
+    """The modules of an IR file or of a netlist, by name."""
+    found = re.finditer(r'^module (?:"([^"]*)"|\\(\S+) ).*?^(?:}|endmodule)\n', text, re.MULTILINE | re.DOTALL)
+    return {m[1] or m[2]: m[0] for m in found}
+
+
+def flattened(synth: str, ir: str, top: str, directory: Path) -> str:
+    """The module `top` with all that it uses inlined."""
+    modules = split_modules(ir)
+    wanted = [top]
+    for name in wanted:
+        wanted += [c for c in sorted(instance_cells(modules[name])) if c in modules and c not in wanted]
+    path = directory / "part.ir"
+    path.write_text(ir[: ir.index("\nmodule ") + 1] + "\n".join(modules[n] for n in wanted))
+    done = run(synth, "flatten", str(path))
+    assert done.returncode == 0, done.stderr
+    return done.stdout
+
+
 def check(options: argparse.Namespace, models: str, arguments: list[str], rtl: Path) -> str:
-    imported = run(options.importer, *arguments)
+    keeps = "--keep-from" in options.map
+    imported = run(options.importer, *arguments, *([KEEP] if keeps else []))
     if imported.returncode:
         return imported.stderr
-    ir = imported.stdout
-    top = re.search(r'^module "(.*)"', ir, re.MULTILINE).group(1)
     with tempfile.TemporaryDirectory() as name:
         directory = Path(name)
-        (directory / "in.ir").write_text(ir)
+        (directory / "in.ir").write_text(imported.stdout)
         out = directory / "out.v"
         mapped = map_design(options, directory / "in.ir", out)
         if mapped.returncode:
             return mapped.stderr
-        netlist = out.read_text()
+        netlist = split_modules(out.read_text())
+        # The top module comes last.
+        *children, top = netlist
+        # Each module of the netlist, with the IR of what it does.
+        parts = {
+            n: flattened(options.synth, imported.stdout, n, directory) if keeps else imported.stdout for n in netlist
+        }
+        ir = parts[top]
         # The RTL has a model of each instance. The one from Liberty is empty.
-        cells = used_models(models, netlist, instance_cells(ir))
-        renamed = netlist.replace(f"module \\{top} (", "module gate (", 1)
-        renamed = renamed.replace("endmodule", power_up(ir, netlist, cells) + "endmodule")
-        return simulate(rtl, top, ir, directory, netlist=cells + renamed) or prove(
-            black_boxes(rtl.read_text()), ir, netlist, mapped.stderr, options.cells, top, directory
+        cells = used_models(models, "".join(netlist.values()), instance_cells(ir))
+        shown = {
+            n: t.replace("endmodule", register_wires(parts[n], t, mapped.stderr) + "endmodule")
+            for n, t in netlist.items()
+        }
+        started = {n: t.replace("endmodule", power_up(parts[n], t, cells) + "endmodule") for n, t in netlist.items()}
+        started[top] = started[top].replace(f"module \\{top} (", "module gate (", 1)
+        renamed = "".join(started.values())
+        # The RTL has modules with these names too.
+        for child in children:
+            renamed = re.sub(
+                rf"^(module|  )(?= ?\\{re.escape(child)} )( ?)\\\S+ ",
+                rf"\1\2\\{child}__mapped ",
+                renamed,
+                flags=re.MULTILINE,
+            )
+        problem = simulate(rtl, top, ir, directory, netlist=cells + renamed) or prove(
+            black_boxes(rtl.read_text()), ir, "".join(shown.values()), options.cells, top, directory
         )
+        kept = f" with {len(children)} modules kept" if children else ""
+        return f"{problem}{kept}" if problem and problem != TOO_SLOW else problem
 
 
 def main() -> int:

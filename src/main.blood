@@ -16,6 +16,7 @@ const USAGE: str = """
            --dont-use NAMES  cells to avoid, separated by commas. A '*' stands for any text
            --leakage-weight N  how much a percent of leakage counts next to a percent of area (default: 0.25)
            --rams FILES     IR files that describe RAM macros of the library, separated by commas
+           --keep-from N    map modules with N or more ANDs of logic separately (default: inline all of them)
            --work DIR       keep the files exchanged with ABC in this directory
            --recipe TEXT    ABC commands to restructure and map the logic, such as '&dch; &nf' (default: try several)
     """
@@ -91,7 +92,7 @@ priv fn Arguments.read() -> Arguments needs { std.sys.Env } fails { Problem } {
             continue
         }
         let value = std.sys.Env.arg(at) ?? (fail Problem { text: "$a needs a value" })
-        if a != "--abc" && a != "--dont-use" && a != "--period" && a != "--work" && a != "--recipe" && a != "--rams" && a != "--leakage-weight" { fail Problem { text: "unknown option $a" } }
+        if a != "--abc" && a != "--dont-use" && a != "--period" && a != "--work" && a != "--recipe" && a != "--rams" && a != "--leakage-weight" && a != "--keep-from" { fail Problem { text: "unknown option $a" } }
         out.options.insert(a, value)
         at += 1
     }
@@ -109,9 +110,13 @@ priv fn run_map(a: Arguments) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio
     let period = std.num.parse_f64(a.options.lookup("--period") ?? "0") catch { _ => fail Problem { text: "--period needs a number" } }
     let leakage_weight = std.num.parse_f64(a.options.lookup("--leakage-weight") ?? "0.25") catch { _ => fail Problem { text: "--leakage-weight needs a number" } }
     if !(leakage_weight >= 0.0) { fail Problem { text: "--leakage-weight can't be negative" } }
+    let keep_from: Option<u64> = .None
+    if a.options.lookup("--keep-from") is .Some(text) {
+        keep_from = .Some(std.num.parse_u64(text) catch { _ => fail Problem { text: "--keep-from needs a whole number" } })
+    }
     let work = kept.clone() ?? "${std.sys.temp_dir()}/synth-${std.sys.Process.pid()}"
     std.sys.Fs.make_dir_all(work)?
-    let options = synth.gate.Options { abc: a.options.lookup("--abc") ?? "abc", work: work.clone(), period, recipe: a.options.lookup("--recipe"), leakage_weight }
+    let options = synth.gate.Options { abc: a.options.lookup("--abc") ?? "abc", work: work.clone(), period, recipe: a.options.lookup("--recipe"), leakage_weight, keep_from }
     let out = try { synth.gate.map(mut design, move model, move options, descriptions)? } catch {
         synth.gate.MapError { node, message } => {
             let place = if node is .Some(n) { design.place_of(design.modules[0], n) } else { a.words[1].clone() }

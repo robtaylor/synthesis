@@ -20,7 +20,8 @@ Mapping turns a checked module into a sized netlist of library cells in Verilog,
 | Origin recovery | `recover.blood` |
 | Netlist and Verilog | `netlist.blood`, `verilog.blood` |
 | Timing, buffering and sizing | `timer.blood`, `size.blood` |
-| Trying several candidates | `flow.blood` |
+| Trying several candidates, and mapping modules separately | `flow.blood` |
+| Linking modules for timing | `link.blood` |
 
 **Not done:**
 
@@ -37,7 +38,9 @@ Mapping turns a checked module into a sized netlist of library cells in Verilog,
 - Copying a macro to get more read ports, and building memories from latches.
 - Macros with a combinational path, such as a RAM with an asynchronous read. They stop with an error.
 - Telling ABC when the outputs of a macro arrive. It restructures the logic after a RAM as if the data were there from the start of the cycle. Sizing does know.
-- Mapping modules separately. Every module in the file is inlined into the top one first, and the top one has to be the only module that no other uses.
+- Telling ABC when the inputs of a module arrive. It has the same problem as with macros, so modules on slow paths are [inlined](#modules).
+- Dropping logic in a kept module that feeds only outputs that no parent reads.
+- Files with more than one top module. The top one has to be the only module that no other uses.
 
 ## Lowering
 
@@ -141,6 +144,33 @@ Restructuring in ABC blurs or drops origins, so `recover.blood` works them out a
 
 A buffer takes the origin of its driver. Every cell in the Verilog has a `src` attribute with up to 24 places. Flops also have a `register` attribute with the RTL name and bit, and `is_inverted` says whether the flop stores the inverse.
 
+## Modules
+
+By default, `synth map` inlines every module into the top one. With `--keep-from N`, modules with at least N ANDs of logic are mapped on their own, and the netlist has a module for each. Rationale: [Decision 0006](decisions/0006-keep-modules-in-the-ir-and-inline-them-in-the-mapper.md).
+
+First, `Design.push_constants` looks for inputs that get the same constant in every use of a module, and uses the constant inside. Then modules are mapped children first, all as fast as possible. A parent sees a mapped child as a cell of the library, described by `Linked.describe`. A path through a child looks like one that ends at its input and another that starts at its output, at the times that they really have.
+
+`link` puts the mapped modules together into one flat netlist, which the usual `Timer` times. This decides two things:
+
+- **What to inline after all.** `Linked.crossed` finds modules with a slow path that has at least 12% of the slowest path's delay on each side of a port. ABC restructures logic as if all inputs arrived at once, so such a path would stay slow. The module is inlined, and its parents are mapped again. A path that meets `--period` doesn't count. All the copies together may add up to half of the cells that the design has with each module counted once. Modules over that limit are kept, and the report names them.
+- **How to size what's left.** `Kit.refine` sizes each kept module again, for the latest arrival, earliest requirement and largest load over all its uses. It keeps a change only if the whole design gets better. ABC doesn't run again.
+
+These are always inlined: modules with an output that's used directly as a clock, also through other modules, modules that use a clock on both edges, modules without inputs or outputs, and modules with the name of a library cell. If mapping modules separately closes a combinational loop, all of them are inlined and a note says so.
+
+Results on ASAP7 before placement, on 2026-12-29:
+
+| Design | Options | Modules left | Delay, ps | Area | Time, s |
+|---|---|---|---|---|---|
+| `ibex_core` | `--period 1300` | 1 | 1291.5 | 1169 | 33 |
+| `ibex_core` | `--period 1300 --keep-from 500` | 4 | 1294.5 | 1239 | 41 to 46 |
+| `ibex_core` | `--period 1000` | 1 | 999.8 | 1259 | 32 |
+| `ibex_core` | `--period 1000 --keep-from 500` | 1 | 999.8 | 1259 | 71 |
+| `gemm_layer` | `--keep-from 300` | 11 | 837.8 | 134,543 | 78 to 83 |
+
+Keeping modules doesn't pay off for `ibex_core`. At 1300 ps it costs 6% more area. At 1000 ps every module turns out to be on a slow path, so all of them are inlined and the time spent on them is lost. Without the inlining, seven kept modules made the core 59% slower than a flat one.
+
+It's meant for designs with many copies. `gemm_layer` from LogikBench has 400 processing elements and 1.3 million cells. OpenSTA times its netlist at 835.6 ps. With a single recipe it took 47 s with modules kept, and a flat run hadn't finished after 10 minutes. So we don't know yet how much delay or area the boundaries cost there.
+
 ## Timing and sizing
 
 `Timer` computes arrival times, slews and slacks for rising and falling edges, using worst-case tables from `Cell.paths`. Inputs are driven by the library's smallest buffer, and each output drives four of them.
@@ -174,16 +204,17 @@ The mean delay changed by at most 0.3% when going as fast as possible. With a pe
 ## Command
 
 ```sh
-synth map [--abc PROGRAM] [--period PS] [--dont-use NAMES] [--work DIR] [--recipe TEXT] [--leakage-weight N] [--rams FILES] FILE OUTPUT LIBERTY...
+synth map [--abc PROGRAM] [--period PS] [--dont-use NAMES] [--work DIR] [--recipe TEXT] [--leakage-weight N] [--rams FILES] [--keep-from N] FILE OUTPUT LIBERTY...
 ```
 
 `--dont-use` takes a list with `*` wildcards. `--work` keeps the files exchanged with ABC.
 
 ## Tests
 
-`src/gate/gate_tests.blood` checks adders and sums of products against integer arithmetic, nested selects against choosing one at a time, graph files, clock-gate edges, and origin recovery on a small example. The scripts in `tests/gate/` need Liberty files, the importer, ABC and Yosys:
+`src/gate/gate_tests.blood` checks adders and sums of products against integer arithmetic, nested selects against choosing one at a time, graph files, clock-gate edges, origin recovery on a small example, and that modules time the same linked as described to a parent. The scripts in `tests/gate/` need Liberty files, the importer, ABC and Yosys:
 
 - `check_netlists.py` simulates each netlist next to its RTL, and has Yosys prove it equivalent to the IR. Its cell models come from Yosys's own reading of the library. A proof that takes over 40 seconds counts as simulated only.
+  With `--keep-from` among the `--map` options, it checks netlists that keep modules, as a whole and not module by module.
   It treats macros as the importer's check does. `test_ram.lib` has a made-up RAM that works with any standard cells.
 - `check_rams.py` makes up memories and RAM macros, maps one with the other, and simulates the netlist next to the RTL. An X in the netlist where the RTL has a value is an error, so it shows when a design relies on something that the macro leaves undefined.
 - `check_origins.py` takes the right answers from the graph that `synth map` gives to ABC, so it tests recovery but not the lowering before it. It measures how many gates name the right line, and fails if a gate names none, if fewer than 98% of the gates with a known function are right, or if fewer than 95% of the new ones are near.
@@ -195,6 +226,7 @@ synth map [--abc PROGRAM] [--period PS] [--dont-use NAMES] [--work DIR] [--recip
 Results on 2026-12-28:
 
 - **Equivalence.** Ten small designs passed on ASAP7, SKY130, Nangate45 and gf180. `mock-alu` and 20 Ibex modules passed on ASAP7. All were simulated. Eight designs have no finished proof: `mac`, `sums`, `widths`, `mock-alu`, `ibex_core`, `ibex_ex_block`, `ibex_multdiv_fast` and `ibex_cs_registers`. Most contain multipliers. Five of them were also tried for 15 minutes on ASAP7: `mac`, `sums`, `widths`, `mock-alu` and `ibex_cs_registers`.
+- **Kept modules.** On 2026-12-30, five designs whose netlists had two to four modules passed on ASAP7: `boundaries`, `macros`, `ibex_id_stage`, `ibex_if_stage` and `ibex_prefetch_buffer`. So did `kept_clocks`, which has a falling-edge clock and a reset between modules. `mock-alu` with three modules was only simulated. In `boundaries`, a gate input tied to 0 in a kept module was found. The netlists of `ibex_core` and `gemm_layer` with modules kept haven't been checked for equivalence.
 - **RAM macros.** On 2026-12-29, 1,200 made-up pairs of a memory and a macro passed on SKY130 and Nangate45. In over a third of them the macro was used. We planted 15 bugs, and 200 pairs showed each of them. Memories on gated clocks only have a unit test. These netlists are simulated, not proved.
 - **Origins.** On 12 modules on ASAP7 and 8 on SKY130, at least 98.5% of gates with a known function named the right line in every module. At least 97.9% of new gates named nearby logic.
 - **After routing.** OpenROAD keeps the `src` attribute of each cell as a property. In a routed `ibex_fetch_fifo` on ASAP7, all 796 cells that kept their name also kept their exact lines. The flow had replaced the other 71, all buffers or tie cells. Cells that the flow adds have no lines.

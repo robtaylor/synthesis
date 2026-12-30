@@ -1,0 +1,58 @@
+/// Carries constants into the modules that are given them.
+namespace synth.ir
+
+/// What all uses of a module agree on for one of its inputs.
+priv enum Agreed {
+    /// Nothing so far, or only values that don't matter.
+    Free
+    Value(std.bigint.BigInt)
+    Differs
+}
+
+/// Uses the value of each input that's the same constant in every use of its module. The ports stay as they are.
+/// All types have to be known, and `children_first` has every module after those that it uses.
+pub fn Design.push_constants(mut d: Design, children_first: Vec<u64>) {
+    let index = d.module_indices()
+    // By module and input.
+    let given: Map<(u64, str), Agreed> = Map.new()
+    for at in 0..children_first.len() {
+        // The modules that use this one are all done, so what they pass on from their own inputs is known.
+        let k = children_first[children_first.len() - 1 - at]
+        let instead: Map<u64, u64> = Map.new()
+        for i in 0..d.modules[k].nodes.len() {
+            let node = d.modules[k].nodes[i].clone()
+            let .Input(name) = node.op else { continue }
+            if !(node.ty is .Data { .. }) { continue }
+            let value = match given.get_cloned((k, name.clone())) {
+                .Some(.Value(v)) => v
+                .Some(.Free) => std.bigint.BigInt.zero()
+                _ => continue
+            }
+            instead.insert(i, d.modules[k].nodes.len())
+            d.modules[k].nodes.push(Node { op: .Const { value }, ty: node.ty, args: [], from: node.from.clone() })
+        }
+        if !instead.is_empty() {
+            for n in mut d.modules[k].nodes { n.args = [instead.lookup(a) ?? a for a in n.args] }
+            for f in mut d.modules[k].facts { f.args = [instead.lookup(a) ?? a for a in f.args] }
+            for o in mut d.modules[k].outputs { o.value = instead.lookup(o.value) ?? o.value }
+        }
+        for n in d.modules[k].nodes {
+            let .Inst(inst) = n.op else { continue }
+            let .Some(child) = index.lookup(inst.of) else { continue }
+            for j in 0..inst.inputs.len() {
+                let key = (child, inst.inputs[j].clone())
+                let before = given.get_cloned(key) ?? .Free
+                let now: Agreed = match d.modules[k].nodes[n.args[j]].op {
+                    .Const { value } => match before {
+                        .Free => .Value(value.clone())
+                        .Value(v) => if v == value { .Value(v) } else { .Differs }
+                        .Differs => .Differs
+                    }
+                    .Plain(.Any) => before
+                    _ => .Differs
+                }
+                given.insert(key, now)
+            }
+        }
+    }
+}

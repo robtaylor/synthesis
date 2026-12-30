@@ -80,6 +80,8 @@ pub struct Lowered {
     pub registers: Vec<RegisterBit>
     pub kinds: Vec<FlopKind>
     pub gates: Vec<Gated>
+    /// Whether each clock is used on the rising and on the falling edge, by its node. Uses behind clock gates count.
+    pub clock_edges: Map<u64, (bool, bool)>
     /// Data used as a clock: node, then index into `outputs`.
     pub made_clocks: Map<u64, u64>
     pub ports: Vec<PortOut>
@@ -718,6 +720,8 @@ priv fn Lowerer.find_gate_edges(mut l: Lowerer, model: synth.tech.Model, instanc
     while at < uses.len() {
         let (clock, is_negedge) = uses[at]
         at += 1
+        let (rises, falls) = l.out.clock_edges.lookup(clock) ?? (false, false)
+        l.out.clock_edges.insert(clock, (rises || !is_negedge, falls || is_negedge))
         let .Some(k) = l.out.gates.find_index { g => g.node == clock } else { continue }
         if edges.lookup(clock) is .Some(known) {
             if known != is_negedge { fail MapError { node: .Some(clock), message: "this gated clock is used on both edges, and a clock gate only suits one" } }
@@ -745,6 +749,7 @@ pub fn lower(m: synth.ir.Module, model: synth.tech.Model, style: Style, idle: Id
             registers: []
             kinds: []
             gates: []
+            clock_edges: Map.new()
             made_clocks: Map.new()
             ports: []
             instances: []
