@@ -155,6 +155,19 @@ def yosys(
         return list(pool.map(one, range(options.runs)))
 
 
+def best_yosys(
+    options: argparse.Namespace, rtl: Path, top: str, clocks: list[str], report: dict, directory: Path
+) -> tuple[str, list]:
+    """The adder with the best median delay, and the delay and area of each run with it."""
+    (directory / "abc.constr").write_text(
+        f"set_driving_cell {report['input_driver'][0]}\nset_load {report['output_load'][0]} [all_outputs]\n"
+    )
+    with ThreadPoolExecutor(len(ADDERS)) as pool:
+        runs = dict(zip(ADDERS, pool.map(lambda a: yosys(options, rtl, top, clocks, report, a, directory), ADDERS)))
+    adder = min(ADDERS, key=lambda a: statistics.median(r[0] for r in runs[a]))
+    return adder, runs[adder]
+
+
 def our_netlist(period: float, seed: int) -> str:
     return f"ours-{period:.0f}-{seed}.v"
 
@@ -186,15 +199,8 @@ def compare(options: argparse.Namespace, arguments: list[str], rtl: Path) -> str
         # Ours uses every core by itself, so its runs go one at a time.
         ours = [map_ours(options, directory, top, clocks, 0, k) for k in seeds]
         report = ours[0][2]
-        (directory / "abc.constr").write_text(
-            f"set_driving_cell {report['input_driver'][0]}\nset_load {report['output_load'][0]} [all_outputs]\n"
-        )
-        with ThreadPoolExecutor(len(ADDERS)) as pool:
-            theirs = dict(
-                zip(ADDERS, pool.map(lambda a: yosys(options, rtl, top, clocks, report, a, directory), ADDERS))
-            )
-        adder = min(ADDERS, key=lambda a: statistics.median(r[0] for r in theirs[a]))
-        columns = [[r[k] for r in runs] for runs in (ours, theirs[adder]) for k in (0, 1)]
+        adder, theirs = best_yosys(options, rtl, top, clocks, report, directory)
+        columns = [[r[k] for r in runs] for runs in (ours, theirs) for k in (0, 1)]
         middle = [statistics.median(c) for c in columns]
         our_delay, our_area, their_delay, their_area = middle
         if options.keep:
