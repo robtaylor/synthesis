@@ -79,6 +79,7 @@ It's the only module of `ibex_core` without a proof. This belongs to WS6, with t
 - **Input:** `gemmini.v` from HighTide's commit `0f386b8`, in `designs/src/gemmini/`. Its SHA-256 starts with `60f4edab`. Import it with `--top gemmini --best-effort-hierarchy`, and map it with a `--keep` file that says `keep Tile*`.
 - **One tile first:** cut the file before `module Tile_240`, so that `Tile` is the top. Run `tests/gate/compare_yosys.py` on it with five runs.
 - **Result for one tile, before routing, medians of five runs:** 578 ps and an area of 343, against 833 ps and 333 for Yosys. At the speed of Yosys, our area is 0.57 of its area. With the same cells, our array reaches 648 ps with an area of 118,419.
+- **The same tile after routing, medians of five runs:** 651 ps (634 to 657) and an area of 422, against 825 ps (785 to 912) and 426 for Yosys.
 - **Then the array,** and then routing with `tests/gate/route.py`. HighTide routes it at 1500 ps on ASAP7, with 660,386 cells and a shortest period of 1416 ps.
 - **Same cells for both tools:** use `--dont-use '*x1p*_ASAP7*,*xp*_ASAP7*,SDF*,ICG*'`, as OpenROAD-flow-scripts does. The 622 ps in the mapping reference were measured with all cells.
 - **Not run with the final version of #15:** the small RAM designs, `gemm_layer`, and Gemmini with `--keep-from 300`. A stricter version left the first two as they were, and got 811 ps for the third.
