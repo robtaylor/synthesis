@@ -93,7 +93,7 @@ test "a graph survives being written and read" {
         let g = random_graph(mut t, 6, 40)
         let outputs = [t.below(g.len() * 2) for _ in 0..5]
         outputs.push(TRUE)
-        let m = read_xaiger(write_xaiger(g, outputs, []).into_vec())?
+        let m = read_xaiger(write_xaiger(g, outputs, [], []).into_vec())?
         assert m.inputs == 6 && m.outputs.len() == 6 && m.outputs[5] == TRUE
         let before = simulate(g.inputs, g.left, g.right)
         let after = simulate([v for v in 1..7u64], m.left, m.right)
@@ -106,10 +106,22 @@ test "a graph survives being written and read" {
     }
 }
 
+test "arrival times change nothing else in the file" {
+    let t = std.rand.seeded(7)
+    let g = random_graph(mut t, 6, 40)
+    let outputs: Vec<u64> = [g.len() * 2 - 2, g.len() * 2 - 5]
+    let plain = read_xaiger(write_xaiger(g, outputs, [], []).into_vec())?
+    let late = read_xaiger(write_xaiger(g, outputs, [], [0, 1, 2, 3, 10, 1000]).into_vec())?
+    assert late.left == plain.left && late.right == plain.right && late.outputs == plain.outputs && late.origins == plain.origins
+    // 1.0, 2.0, 3.0, 10.0 and 1000.0.
+    assert float_bits(0) == 0 && float_bits(1) == 0x3f80_0000 && float_bits(2) == 0x4000_0000
+    assert float_bits(3) == 0x4040_0000 && float_bits(10) == 0x4120_0000 && float_bits(1000) == 0x447a_0000
+}
+
 test "a file that's cut short is refused" {
     let t = std.rand.seeded(6)
     let g = random_graph(mut t, 4, 20)
-    let whole = write_xaiger(g, [g.len() * 2 - 2], []).into_vec()
+    let whole = write_xaiger(g, [g.len() * 2 - 2], [], []).into_vec()
     for size in [0u64, 5, whole.len() / 2, whole.len() - 1] {
         let cut = whole.clone()
         cut.truncate(size)

@@ -41,8 +41,9 @@ priv fn renamed_literal(renamed: Vec<u64>, lit: u64) -> u64 { renamed[lit >> 1] 
 
 /// Writes the graph as binary AIGER. Every AND lists the word-level nodes it came from.
 ///
-/// Gates that no output depends on are left out. `names` has a name for each input, for other tools to go by.
-pub fn write_xaiger(g: Aig, outputs: Vec<u64>, names: Vec<str>) -> std.bytes.Bytes {
+/// Gates that no output depends on are left out. `names` has a name for each input, for other tools to go by. `levels`
+/// says how many levels late each input is, or is empty if none is.
+pub fn write_xaiger(g: Aig, outputs: Vec<u64>, names: Vec<str>, levels: Vec<u64>) -> std.bytes.Bytes {
     let is_used = g.reached(outputs)
     let renamed = Vec.filled(g.len(), 0u64)
     let next: u64 = 1
@@ -78,7 +79,25 @@ pub fn write_xaiger(g: Aig, outputs: Vec<u64>, names: Vec<str>) -> std.bytes.Byt
     // ABC copies this part from memory, so it has the byte order of the machine.
     out.push_u32_le(HAS_SEVERAL_ORIGINS)
     for w in words { out.push_u32_le(w.to_u32()) }
+    if levels.is_empty() { return out }
+    assert levels.len() == g.inputs.len()
+    // ABC only uses the levels if there's a description of boxes too, which are parts with their own timing. There
+    // are none: this has a version, the inputs, the outputs, both again without those of boxes, and the boxes.
+    out.push_str("h")
+    out.push_u32_be(24)
+    for x in [1u64, g.inputs.len(), outputs.len(), g.inputs.len(), outputs.len(), 0] { out.push_u32_be(x.to_u32()) }
+    out.push_str("i")
+    out.push_u32_be((levels.len() * 4).to_u32())
+    for x in levels { out.push_u32_le(float_bits(x)) }
     out
+}
+
+/// A whole number as an IEEE 754 float, in 32 bits.
+fn float_bits(x: u64) -> u32 {
+    assert x >> 24 == 0
+    if x == 0 { return 0 }
+    let exponent = std.bigint.BigInt.from_u64(x).bit_len() - 1
+    (((127 + exponent) << 23) | ((x << (23 - exponent)) & 0x7f_ffff)).to_u32()
 }
 
 priv struct Reader {
