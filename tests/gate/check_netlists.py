@@ -4,20 +4,27 @@ Each design is imported and mapped. The netlist is then simulated next to the RT
 equivalent to the IR. The cell models come from Yosys's reading of the Liberty files, so a mistake in
 our reading of a cell's function shows up here.
 
-    python3 tests/gate/check_netlists.py IMPORTER SYNTH ABC LIBERTY... [--rtl FILES | --designs IBEX MOCK_ALU [modules]]
-        [--map OPTIONS]
+    python3 tests/gate/check_netlists.py IMPORTER SYNTH ABC LIBERTY... [--rtl FILES | --designs IBEX MOCK_ALU [modules] | --ir FILES]
+        [--map OPTIONS] [--seconds N] [--break N]
 
 If the options have `--keep`, `--keep-levels` or `--keep-from`, the design is imported with its hierarchy. With
-`--keep-from`, a long `--period` stops the mapper from inlining modules because of slow paths. The netlist is compared
-with the whole design, and not module by module.
+`--keep-from`, a long `--period` stops the mapper from inlining modules because of slow paths. The simulation runs
+the whole netlist. The proof takes each module by itself, with the modules it uses as black boxes.
+
+With `--ir`, designs come as IR, and are only proved. That suits designs that take too long to simulate. `--seconds`
+is how long each proof can take.
+
+`--break` tests the proof itself. It inverts one input of a gate, N times for each module, and the proof has to fail.
 """
 
 import argparse
+import random
 import re
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterable, Iterator
+from collections.abc import Collection, Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from functools import cache, partial
 from pathlib import Path
 
@@ -28,6 +35,7 @@ sys.path.insert(0, str(ROOT / "importer/tests"))
 
 from check import (
     KEEP,
+    PROOF_SECONDS,
     TIMED_OUT,
     TOO_SLOW,
     black_boxes,
@@ -40,6 +48,12 @@ from check import (
 )
 from check_designs import designs
 from ir_to_verilog import convert
+
+# A flop in a netlist, with the register bit that it holds. The output comes last.
+FLOP = re.compile(
+    r"""register = "(?P<register>[^"]*)", is_inverted = (?P<inverted>[01]) \*\)\n"""
+    r"  (?P<cell>\w+) (?P<instance>\\\S+) .*\.\\(?P<pin>\w+) \((?P<output>\\\S+ (?:\[\d+\])?)\)\);"
+)
 
 
 @cache
@@ -118,50 +132,64 @@ def states(ir: str, flops: Iterable[str]) -> Iterator[tuple[str, int | None, int
             yield whole, None, value, [b for n in names for b in bits(n, int(width) // count)]
 
 
-def register_wires(ir: str, netlist: str, notes: str) -> str:
-    """Wires that show each register bit under its own name, for the proof to match up.
+def show_registers(ir: str, netlist: str, notes: str) -> str:
+    """The netlist with a wire for each register bit, under the bit's own name, for the proof to match up.
+
+    Many flops only have an inverted output. The cells that read it now read the inverted wire instead. Otherwise
+    they'd go around the signal that the proof matches, and little could be proved without a slow induction over
+    the whole module.
 
     Bits that the mapper says are stuck at their reset value show that value. Those that are never read
     are left out.
     """
-    held = {}
-    for name, inverted, output in re.findall(
-        r'register = "([^"]*)", is_inverted = ([01]) \*\)\n.*\.\\\w+ \((\\\S+ (?:\[\d+\])?)\)\);', netlist
-    ):
-        held[name] = ("~" if inverted == "1" else "") + output
+    held = {f["register"]: f for f in FLOP.finditer(netlist)}
     stuck = set()
     for name, high, low in re.findall(r"note: (\S+?)(?:\[(\d+)(?::(\d+))?\])? never leaves its reset value", notes):
         stuck |= {f"{name}[{k}]" for k in range(int(low or high), int(high) + 1)} if high else {name}
     nets = set(re.findall(r"^  (?:input|output|wire) (?:\[.*?\] )?\\(\S+) ;", netlist, re.MULTILINE))
     ports = set(re.findall(r"^  (?:input|output) (?:\[.*?\] )?\\(\S+) ;", netlist, re.MULTILINE))
-    out = ""
+    wires = ""
+    # The new net of each inverted output.
+    moved = {}
     for name, reset, _, bits in states(ir, held):
         for k, bit in enumerate(bits):
-            value = held.get(bit)
-            if value is None and reset is not None and (bit in stuck or name in stuck):
-                value = f"1'b{reset >> k & 1}"
             # Yosys splits a register of one bit into `x[0]` too.
-            if value is not None and name not in ports and f"{name}[{k}]" not in nets:
-                out += f"  (* keep *) wire \\{name}[{k}] = {value};\n"
-    return out
+            shown = f"{name}$state[{k}]" if name in ports else f"{name}[{k}]"
+            if shown in nets:
+                continue
+            if bit in held:
+                value = held[bit]["output"]
+                if held[bit]["inverted"] == "1":
+                    moved[bit] = f"\\{shown}$flop "
+                    wires += f"  assign {value} = ~\\{shown} ;\n"
+                    value = f"~{moved[bit]}"
+            elif reset is not None and (bit in stuck or name in stuck):
+                value = f"1'b{reset >> k & 1}"
+            else:
+                continue
+            wires += f"  (* keep *) wire \\{shown} = {value};\n"
+
+    def move(flop: re.Match) -> str:
+        output = moved.get(flop["register"])
+        return f"{flop[0].removesuffix(flop['output'] + '));')}{output}));" if output else flop[0]
+
+    netlist = FLOP.sub(move, netlist)
+    # Verilog wants a net declared before it's used.
+    header, body = netlist.split(");\n", 1)
+    declared = "".join(f"  wire {net};\n" for net in moved.values())
+    return f"{header});\n{declared}{body}".replace("endmodule", wires + "endmodule")
 
 
 def power_up(ir: str, netlist: str, models: str) -> str:
     """Statements that load the power-up values in the IR, which a real flop can't have."""
     out = ""
-    flops = {
-        name: rest
-        for name, *rest in re.findall(
-            r'register = "([^"]*)", is_inverted = ([01]) \*\)\n  (\w+) (\\\S+) .*\.\\(\w+) \(\\\S+ (?:\[\d+\])?\)\);',
-            netlist,
-        )
-    }
+    flops = {f["register"]: f for f in FLOP.finditer(netlist)}
     outputs: dict[tuple[str, str], tuple[str, str]] = {}
     for _, _, value, bits in states(ir, flops):
         for k, bit in enumerate(bits):
             if value is None or bit not in flops:
                 continue
-            inverted, cell, instance, pin = flops[bit]
+            inverted, cell, instance, pin = flops[bit].group("inverted", "cell", "instance", "pin")
             if (cell, pin) not in outputs:
                 model = re.search(rf"^module \\?{cell}\b.*?^endmodule", models, re.MULTILINE | re.DOTALL)[0]
                 outputs[cell, pin] = re.search(rf"assign {pin} = (~?)(\w+);", model).groups()
@@ -171,19 +199,49 @@ def power_up(ir: str, netlist: str, models: str) -> str:
     return out
 
 
-def prove(boxes: str, ir: str, netlist: str, models: Path, top: str, directory: Path) -> str:
+def prove(
+    boxes: str,
+    ir: str,
+    netlist: str,
+    models: Path,
+    top: str,
+    directory: Path,
+    seconds: int,
+    unread: Iterable[str],
+    given: dict[str, str],
+) -> str:
+    """Prove that a module of the netlist does what `ir` does.
+
+    Its outputs in `unread` don't count, and its inputs in `given` always have that value, in Verilog.
+    """
     gold, gate = directory / "gold.v", directory / "gate.v"
     # The proof pairs signals by name, and both sides number their nets. An instance can be called `n0` too.
     netlist = re.sub(r"\\n(\d+) (?!\()", r"\\net\1 ", netlist)
-    gold.write_text(boxes + convert(ir))
+    wanted = convert(ir)
+    # The name of a register that's also an output is taken in the netlist, so both sides get another one for it.
+    aliases = "".join(
+        f"wire {bits} {name}$state = {name} ;\n"
+        for bits, name in re.findall(r"output reg (\[\d+:0\]) (\\\S+)", wanted.splitlines()[0])
+    )
+    gold.write_text(boxes + wanted.replace("endmodule", aliases + "endmodule"))
     gate.write_text(boxes + netlist)
+    drop = "".join(f"; delete -output {top}/w:{port}" for port in unread)
+    drop += "".join(
+        f"; delete -input {top}/w:{port}; cd {top}; connect -nounset -set {port} {v}; cd .."
+        for port, v in given.items()
+    )
+    # Yosys also matches wires that aren't ports, but only if they have the same name.
+    hide = "".join(f"; cd {top}; rename {port} {port}$unread; cd .." for port in unread)
     # The mapper picks 0 for every undefined value.
-    prepare = f"hierarchy -check -top {top}; proc; flatten; memory -nordff; opt_clean{cut_instances(ir)}; async2sync; setundef -zero"
+    prepare = f"flatten; memory -nordff; opt_clean{cut_instances(ir)}; async2sync; setundef -zero"
+    read = f"hierarchy -check -top {top}; proc"
     proof = equivalence(
         top,
-        f"read_verilog -sv {gold}; {prepare}; splitnets",
-        f"read_rtlil {models}; read_verilog -sv {gate}; {prepare}",
+        f"read_verilog -sv {gold}; {read}{drop}; {prepare}; splitnets",
+        # Without `-noopt`, Yosys joins the two inverters that `show_registers` puts around a register's name.
+        f"read_rtlil {models}; read_verilog -sv {gate}; {read} -noopt{drop}{hide}; {prepare}",
         f"tee -q -o {directory}/status equiv_status; equiv_status -assert",
+        seconds,
     )
     if proof.returncode == TIMED_OUT:
         return TOO_SLOW
@@ -200,63 +258,179 @@ def split_modules(text: str) -> dict[str, str]:
     return {m[1] or m[2]: m[0] for m in found}
 
 
-def flattened(synth: str, ir: str, top: str, directory: Path) -> str:
-    """The module `top` with all that it uses inlined."""
+def flattened(synth: str, ir: str, kept: Collection[str], directory: Path) -> dict[str, str]:
+    """Each module in `kept`, with all that it uses inlined except for the others in `kept`."""
     modules = split_modules(ir)
-    wanted = [top]
-    for name in wanted:
-        wanted += [c for c in sorted(instance_cells(modules[name])) if c in modules and c not in wanted]
+    header = ir[: ir.index("\nmodule ") + 1]
     path = directory / "part.ir"
-    path.write_text(ir[: ir.index("\nmodule ") + 1] + "\n".join(modules[n] for n in wanted))
-    done = run(synth, "flatten", str(path))
-    assert done.returncode == 0, done.stderr
-    return done.stdout
+    out = {}
+    for top in kept:
+        wanted = [top]
+        for name in wanted:
+            used = instance_cells(modules[name]) & modules.keys() - set(kept) - set(wanted)
+            wanted += sorted(used)
+        path.write_text(header + "\n".join(modules[n] for n in wanted))
+        done = run(synth, "flatten", str(path))
+        assert done.returncode == 0, done.stderr
+        out[top] = done.stdout
+    return out
 
 
-def check(options: argparse.Namespace, models: str, arguments: list[str], rtl: Path) -> str:
-    keeps = "--keep" in options.map
-    imported = run(options.importer, *arguments, *([KEEP] if keeps else []))
-    if imported.returncode:
-        return imported.stderr
+def black_box(ir: str) -> str:
+    """A module with the ports of the one in `ir`, and nothing in it."""
+    header = convert(ir).splitlines()[0].replace("output reg ", "output ")
+    return f"(* blackbox *)\n{header}\nendmodule\n"
+
+
+def unread_outputs(parts: dict[str, str], netlist: dict[str, str]) -> dict[str, list[str]]:
+    """The outputs of each module that nothing in the netlist connects. The mapper doesn't care what they do."""
+    connected: dict[str, set[str]] = {}
+    for text in netlist.values():
+        for module, pins in re.findall(r"^  \\(\S+)  \\\S+ \((.*)\);$", text, re.MULTILINE):
+            connected.setdefault(module, set()).update(re.findall(r"\.\\(\S+) \((?!\))", pins))
+    # The top module isn't used, and all its outputs count.
+    return {
+        name: [o for o in re.findall(r'^\s*output "([^"]*)"', parts[name], re.MULTILINE) if o not in connected[name]]
+        if name in connected
+        else []
+        for name in netlist
+    }
+
+
+def given_constants(parts: dict[str, str]) -> dict[str, dict[str, str]]:
+    """The inputs of each module that have the same constant in every use, with its value in Verilog.
+
+    The mapper builds these into the module, so it only has to work with them. The proof of the parent shows
+    that it does give them. Parents come after what they use.
+    """
+    # None where uses differ.
+    given: dict[str, dict[str, str | None]] = {name: {} for name in parts}
+    for name, ir in reversed(parts.items()):
+        values = {}
+        for node, port in re.findall(r'^\s*(%\d+) = input "([^"]*)" [us]\d+', ir, re.MULTILINE):
+            if value := given[name].get(port):
+                values[node] = value
+        for node, width, value in re.findall(r"^\s*(%\d+) = const [us](\d+) (-?\d+)", ir, re.MULTILINE):
+            values[node] = f"{width}'d{int(value) % 2 ** int(width)}"
+        for child, pins in re.findall(r'= inst "[^"]*" of "([^"]*)" \[(.*?)\]', ir):
+            for port, node in re.findall(r'"([^"]*)": (%\d+)', pins):
+                if child in given:
+                    value = values.get(node)
+                    given[child][port] = value if given[child].get(port, value) == value else None
+    return {name: {port: v for port, v in ports.items() if v} for name, ports in given.items()}
+
+
+def break_one(netlist: str, choose: random.Random) -> str:
+    """The netlist with one input of one gate inverted."""
+    flops = {f["instance"] for f in FLOP.finditer(netlist)}
+    pins = [
+        gate.start(2) + pin.start(1)
+        for gate in re.finditer(r"^  \w+ (\\\S+) (\(.*\);)$", netlist, re.MULTILINE)
+        if gate[1] not in flops
+        # The output comes last.
+        for pin in re.finditer(r"\((\\\S+ (?:\[\d+\])?)\), ", gate[2])
+    ]
+    if not pins:
+        return netlist
+    at = choose.choice(pins)
+    return f"{netlist[:at]}~{netlist[at:]}"
+
+
+def prove_modules(
+    boxes: str,
+    parts: dict[str, str],
+    netlist: dict[str, str],
+    notes: str,
+    models: Path,
+    directory: Path,
+    seconds: int,
+    breaks: int,
+) -> tuple[str, list[str]]:
+    """Prove each module of the netlist by itself, with the other modules that it uses as black boxes.
+
+    `parts` has the IR of what each one does. If every module does that for all inputs that it can get here, whatever
+    the modules in it do, then so does the design.
+
+    With `breaks`, that many wrong versions of each proved module have to fail too, apart from a few whose error
+    makes no difference.
+
+    Returns what's wrong, and the modules whose proof ran out of time.
+    """
+    unread = unread_outputs(parts, netlist)
+    given = given_constants(parts)
+    *children, _ = netlist
+    stubs = {name: black_box(parts[name]) for name in children}
+
+    def one(name: str, text: str) -> str:
+        own = Path(tempfile.mkdtemp(dir=directory))
+        used = "".join(stubs[c] for c in sorted(instance_cells(parts[name]) & stubs.keys()))
+        shown = show_registers(parts[name], text, notes)
+        return prove(boxes + used, parts[name], shown, models, name, own, seconds, unread[name], given[name])
+
+    with ThreadPoolExecutor(4) as pool:
+        problems = dict(zip(netlist, pool.map(one, netlist, netlist.values()), strict=True))
+        choose = random.Random(1)
+        broken = [(n, break_one(netlist[n], choose)) for n, p in problems.items() if not p for _ in range(breaks)]
+        broken = [(n, text) for n, text in broken if text != netlist[n]]
+        missed = [n for (n, _), p in zip(broken, pool.map(lambda b: one(*b), broken), strict=True) if not p]
+    wrong = "\n".join(f"{name}: {p}" for name, p in problems.items() if p not in ("", TOO_SLOW))
+    if broken:
+        print(f"{list(netlist)[-1]}: {len(broken) - len(missed)} of {len(broken)} wrong netlists found", flush=True)
+        if len(missed) * 4 > len(broken):
+            wrong += f"\nthe proof accepts wrong versions of {', '.join(sorted(set(missed)))}"
+    return wrong, [name for name, p in problems.items() if p == TOO_SLOW]
+
+
+def simulate_netlist(
+    rtl: Path, ir: str, parts: dict[str, str], netlist: dict[str, str], models: str, directory: Path
+) -> str:
+    *children, top = netlist
+    # The RTL has a model of each instance. The one from Liberty is empty.
+    cells = used_models(models, "".join(netlist.values()), instance_cells(ir))
+    started = {n: t.replace("endmodule", power_up(parts[n], t, cells) + "endmodule") for n, t in netlist.items()}
+    started[top] = started[top].replace(f"module \\{top} (", "module gate (", 1)
+    renamed = "".join(started.values())
+    # The RTL has modules with these names too.
+    for child in children:
+        renamed = re.sub(
+            rf"^(module|  )(?= ?\\{re.escape(child)} )( ?)\\\S+ ",
+            rf"\1\2\\{child}__mapped ",
+            renamed,
+            flags=re.MULTILINE,
+        )
+    return simulate(rtl, top, parts[top], directory, netlist=cells + renamed)
+
+
+def check(options: argparse.Namespace, models: str, ir: str, rtl: Path | None) -> str:
+    """Map a design and check the netlist. Without RTL, it's only proved, and the proof has to finish."""
     with tempfile.TemporaryDirectory() as name:
         directory = Path(name)
-        (directory / "in.ir").write_text(imported.stdout)
+        (directory / "in.ir").write_text(ir)
         out = directory / "out.v"
         mapped = map_design(options, directory / "in.ir", out)
         if mapped.returncode:
             return mapped.stderr
-        netlist = split_modules(out.read_text())
         # The top module comes last.
-        *children, top = netlist
-        # Each module of the netlist, with the IR of what it does.
-        parts = {
-            n: flattened(options.synth, imported.stdout, n, directory) if keeps else imported.stdout for n in netlist
-        }
-        ir = parts[top]
-        # The RTL has a model of each instance. The one from Liberty is empty.
-        cells = used_models(models, "".join(netlist.values()), instance_cells(ir))
-        shown = {
-            n: t.replace("endmodule", register_wires(parts[n], t, mapped.stderr) + "endmodule")
-            for n, t in netlist.items()
-        }
-        started = {n: t.replace("endmodule", power_up(parts[n], t, cells) + "endmodule") for n, t in netlist.items()}
-        started[top] = started[top].replace(f"module \\{top} (", "module gate (", 1)
-        renamed = "".join(started.values())
-        # The RTL has modules with these names too.
-        for child in children:
-            renamed = re.sub(
-                rf"^(module|  )(?= ?\\{re.escape(child)} )( ?)\\\S+ ",
-                rf"\1\2\\{child}__mapped ",
-                renamed,
-                flags=re.MULTILINE,
-            )
-        problem = simulate(rtl, top, ir, directory, netlist=cells + renamed) or prove(
-            black_boxes(rtl.read_text()), ir, "".join(shown.values()), options.cells, top, directory
+        netlist = split_modules(out.read_text())
+        if "--keep" in options.map and len(netlist) == 1:
+            print(f"{', '.join(netlist)}: no modules kept", flush=True)
+        parts = flattened(options.synth, ir, netlist.keys(), directory)
+        boxes = ""
+        if rtl:
+            boxes = black_boxes(rtl.read_text())
+            if problem := simulate_netlist(rtl, ir, parts, netlist, models, directory):
+                return problem
+        wrong, slow = prove_modules(
+            boxes, parts, netlist, mapped.stderr, options.cells, directory, options.seconds, options.breaks
         )
-        if keeps and not children:
-            print(f"{rtl.name}: no modules kept", flush=True)
-        kept = f" with {len(children)} modules kept" if children else ""
-        return f"{problem}{kept}" if problem and problem != TOO_SLOW else problem
+        if wrong or not slow:
+            return wrong
+        return f"{TOO_SLOW if rtl else 'the proof ran out of time'}: {', '.join(slow)}"
+
+
+def check_import(options: argparse.Namespace, models: str, arguments: list[str], rtl: Path) -> str:
+    imported = run(options.importer, *arguments, *([KEEP] if "--keep" in options.map else []))
+    return imported.stderr if imported.returncode else check(options, models, imported.stdout, rtl)
 
 
 def main() -> int:
@@ -266,12 +440,18 @@ def main() -> int:
     parser.add_argument("liberty", nargs="+")
     parser.add_argument("--rtl", nargs="*", default=[])
     parser.add_argument("--designs", nargs="+")
+    parser.add_argument("--ir", nargs="+", type=Path)
     parser.add_argument("--map", default="")
+    parser.add_argument("--seconds", type=int, default=PROOF_SECONDS)
+    parser.add_argument("--break", type=int, default=0, dest="breaks")
     options = parser.parse_args()
     options.liberty.append(str(TEST_RAM))
     with tempfile.TemporaryDirectory() as directory:
         options.cells = Path(directory, "cells.il")
-        examine = partial(check, options, cell_models(options.liberty, Path(directory)))
+        models = cell_models(options.liberty, Path(directory))
+        if options.ir:
+            return report({p.name: partial(check, options, models, p.read_text(), None) for p in options.ir})
+        examine = partial(check_import, options, models)
         if options.designs:
             ibex, mock_alu, *only = options.designs
             return designs(ibex, mock_alu, only, examine)

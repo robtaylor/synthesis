@@ -19,6 +19,7 @@ from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
+from threading import BoundedSemaphore
 
 from ir_to_verilog import convert
 
@@ -27,7 +28,9 @@ PREPARE = "hierarchy -check -top {top}; proc; flatten; memory -nordff; opt_clean
 
 # A SAT solver can't prove much about multipliers, however long it runs.
 PROOF_SECONDS = 40
-TOO_SLOW = f"only simulated, because the proof took over {PROOF_SECONDS} seconds"
+# A proof that has to share the machine with too many others runs out of time.
+PROOFS = BoundedSemaphore(4)
+TOO_SLOW = "only simulated, because the proof ran out of time"
 TWO_CLOCKS = "only simulated, because Yosys can't prove a memory that's written on two clocks"
 ONLY_SIMULATED = (TOO_SLOW, TWO_CLOCKS)
 
@@ -88,13 +91,18 @@ def check(importer: list[str], synth: str, rtl: Path) -> str:
         return simulate(rtl, top, text, directory) or prove(rtl, top, text, directory)
 
 
-def equivalence(top: str, gold: str, gate: str, status: str = "equiv_status -assert") -> subprocess.CompletedProcess:
+def equivalence(top: str, gold: str, gate: str, status: str = "equiv_status -assert",
+                seconds: int = PROOF_SECONDS) -> subprocess.CompletedProcess:
     """Have Yosys prove two designs equivalent. `gold` and `gate` are the commands that read each one."""
-    return run("yosys", "-q", "-p", (
+    commands = (
         f"{gold}; rename {top} gold; design -stash gold; {gate}; rename {top} gate; design -stash gate; "
         "design -copy-from gold -as gold gold; design -copy-from gate -as gate gate; "
-        "equiv_make gold gate equiv; hierarchy -top equiv; opt -share_all; equiv_simple -seq 2; "
-        f"equiv_induct -seq 4; {status}"), seconds=PROOF_SECONDS)
+        # Nothing may clean up from here on. That can remove matched signals that haven't been proved, because what
+        # depended on them has been, and then a wrong design passes.
+        "equiv_make gold gate equiv; hierarchy -top equiv; equiv_simple -seq 2; "
+        f"equiv_induct -seq 4; {status}")
+    with PROOFS:
+        return run("yosys", "-q", "-p", commands, seconds=seconds)
 
 
 def black_boxes(rtl: str) -> str:
@@ -249,11 +257,11 @@ def report(jobs: dict[str, Callable[[], str]]) -> int:
     with ThreadPoolExecutor(4) as pool:
         problems = list(pool.map(lambda job: job(), jobs.values()))
     for name, problem in zip(jobs, problems):
-        status = "ok" if not problem else "part" if problem in ONLY_SIMULATED else "FAIL"
+        status = "ok" if not problem else "part" if problem.startswith(ONLY_SIMULATED) else "FAIL"
         print(f"{status}  {name}")
         if problem:
             print("    " + problem.strip().replace("\n", "\n    "))
-    return int(any(p not in ("", *ONLY_SIMULATED) for p in problems))
+    return int(any(p and not p.startswith(ONLY_SIMULATED) for p in problems))
 
 
 def main() -> int:
