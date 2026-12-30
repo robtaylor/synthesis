@@ -47,9 +47,16 @@ def ibex_import(ibex: str, top: str) -> list[str]:
     return [*files, *options, *(x for d in libraries for x in ("-y", d)), "--top", top]
 
 
+def ibex_verilog(ibex: str, top: str) -> str:
+    """A module of Ibex and all it uses as plain Verilog."""
+    files, options, libraries = ibex_sources(ibex)
+    plain = run("sv2v", *options, *(f"--libdir={d}" for d in libraries), f"--top={top}", *files)
+    assert plain.returncode == 0, plain.stderr
+    return fix_sv2v(plain.stdout)
+
+
 def designs(ibex: str, mock_alu: str, only: list[str], examine: Callable[[list[str], Path], str]) -> int:
     """Run `examine` on each design, with the arguments that import it and the design as plain Verilog."""
-    ibex_files, options, libraries = ibex_sources(ibex)
     alu_files = [Path(mock_alu, "MockAlu.v"), Path(mock_alu, "BarrelShifter.v"), MULTIPLIER]
 
     def check_plain(top: str, arguments: list[str], plain: str) -> str:
@@ -59,10 +66,7 @@ def designs(ibex: str, mock_alu: str, only: list[str], examine: Callable[[list[s
             return examine(arguments, path)
 
     def check_ibex(top: str) -> str:
-        plain = run("sv2v", *options, *(f"--libdir={d}" for d in libraries), f"--top={top}", *ibex_files)
-        if plain.returncode:
-            return plain.stderr
-        return check_plain(top, ibex_import(ibex, top), fix_sv2v(plain.stdout))
+        return check_plain(top, ibex_import(ibex, top), ibex_verilog(ibex, top))
 
     jobs = {"MockAlu": lambda: check_plain("MockAlu", [*map(str, alu_files), "--top", "MockAlu"],
                                            "\n".join(f.read_text() for f in alu_files))}
