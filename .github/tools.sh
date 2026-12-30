@@ -71,6 +71,14 @@ FILES
   echo "$FLOW_SCRIPTS" > asap7/version
 fi
 
+# How ABC maps for Yosys.
+if missing scripts "$FLOW_SCRIPTS"; then
+  mkdir -p scripts
+  fetch "https://raw.githubusercontent.com/The-OpenROAD-Project/OpenROAD-flow-scripts/$FLOW_SCRIPTS/flow/scripts/abc_speed.script" \
+    b9fdf10e71bed1207573261c5496df103d73aaee09d86d327cdfe6afbfa07114 scripts/abc_speed.script
+  echo "$FLOW_SCRIPTS" > scripts/version
+fi
+
 if missing ibex "$IBEX"; then
   checkout https://github.com/lowRISC/ibex.git "$IBEX" ibex
   echo "$IBEX" > ibex/version
