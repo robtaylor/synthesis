@@ -18,7 +18,8 @@ defaults:
     shell: bash
 
 env:
-  TOOLS: ${{ github.workspace }}/../tools
+  # The cache doesn't accept a path with "..", and only warns about it.
+  TOOLS: /home/runner/tools
 
 jobs:
   check:
@@ -43,6 +44,14 @@ jobs:
         with:
           path: ${{ env.TOOLS }}
           key: ${{ steps.tools.outputs.cache-primary-key }}
+      - name: Check that the tools were saved
+        if: steps.tools.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.TOOLS }}
+          key: ${{ steps.tools.outputs.cache-primary-key }}
+          lookup-only: true
+          fail-on-cache-miss: true
       - name: Importer from the cache
         id: importer
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
