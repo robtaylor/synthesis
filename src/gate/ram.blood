@@ -189,7 +189,7 @@ priv fn RamMacro.try_ports(x: RamMacro, m: synth.ir.Module, ram: Ram, writes: Ve
         let only_wanted = false
         for a in 0..writes.len() { if x.try_pair(m, ram.writes[a], writes[a], r, reads[b])? { only_wanted = true } }
         for a in 0..reads.len() {
-            if a == b || r.loads.excludes(ram.reads[a].loads) { continue }
+            if a == b || m.excludes(r.loads, ram.reads[a].loads) { continue }
             let is_shared = x.ram.reads[reads[a]].address == x.ram.reads[reads[b]].address
             if (is_shared && ram.reads[a].address != r.address) || x.rivals(u).contains(x.read_use(reads[a])) { fail Unfit { why: "it can't do two reads at once" } }
         }
@@ -199,7 +199,7 @@ priv fn RamMacro.try_ports(x: RamMacro, m: synth.ir.Module, ram: Ram, writes: Ve
         for b in 0..writes.len() {
             let p = ram.writes[a]
             let q = ram.writes[b]
-            if a == b || p.when.excludes(q.when) || !m.can_coincide(p.edge(), q.edge()) { continue }
+            if a == b || m.excludes(p.when, q.when) || !m.can_coincide(p.edge(), q.edge()) { continue }
             fail Unfit { why: "two writes can happen at once, and one has to win if they go to the same word" }
         }
     }
@@ -211,19 +211,19 @@ priv fn RamMacro.try_pair(x: RamMacro, m: synth.ir.Module, w: WriteUse, to: u64,
     let put = x.ram.writes[to]
     let get = x.ram.reads[from]
     let is_shared = put.port.address == get.address
-    let is_apart = r.wanted.excludes(w.when)
+    let is_apart = m.excludes(r.wanted, w.when)
     if is_shared && w.port.address != r.address && !is_apart { fail Unfit { why: "it can't write one word and read another at once" } }
     let read = x.read_use(from)
     let parts = [x.write_use(to, p) for p in 0..put.parts.len()]
     let stops_read = x.rivals(read).any({ a => parts.contains(a) })
     let stops_write = parts.any({ p => x.rivals(p).contains(read) })
     if (stops_read || stops_write) && !is_apart { fail Unfit { why: "it can't write and read at once" } }
-    let only_wanted = stops_write && !r.loads.excludes(w.when)
+    let only_wanted = stops_write && !m.excludes(r.loads, w.when)
     if is_apart || !m.can_coincide(w.edge(), r.edge()) { return only_wanted }
     // With two clocks, the description can't say what happens if they're the same.
     let is_open = put.port.clock != get.clock
     for c in get.unless {
-        if c.excludes(put.when) { continue }
+        if x.module.excludes(c, put.when) { continue }
         if !is_shared && !c.all.any({ l => x.module.is_same(l, put.port.address, get.address) }) { fail Unfit { why: "it doesn't give the word while writing any other" } }
         is_open = true
     }
