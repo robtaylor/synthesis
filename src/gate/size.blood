@@ -22,7 +22,9 @@ priv fn Family.size_for(f: Family, m: synth.tech.Model, load: f64, budget: f64) 
 /// A sink of a net while buffers are being added.
 @derive(Copy)
 priv struct Sink {
-    instance: u64
+    /// Which instance it is, or which macro.
+    index: u64
+    is_macro: bool
     pin: u64
     load: f64
     /// Gates from here to the end of the longest path.
@@ -35,7 +37,7 @@ priv struct Preparation {
     buffer: u64
     budget: f64
     sinks: Vec<Vec<Sink>>
-    /// The load of ports and macros, by net.
+    /// The load of ports and of clock pins on macros, by net.
     fixed: Vec<f64>
 }
 
@@ -63,12 +65,12 @@ priv fn Preparation.finish(mut p: Preparation, mut n: Netlist, m: synth.tech.Mod
             group += s.load
             total -= s.load
             height = std.num.max(height, s.height)
-            n.instances[s.instance].inputs[s.pin] = output
+            if s.is_macro { n.macros[s.index].nets[s.pin] = .Some(output) } else { n.instances[s.index].inputs[s.pin] = output }
             taken += 1
         }
         n.instances.push(Instance.unnamed(p.buffer, size, [net], output, from.clone()))
         total += buffer_load
-        let added = Sink { instance, pin: 0, load: buffer_load, height: height + 1 }
+        let added = Sink { index: instance, is_macro: false, pin: 0, load: buffer_load, height: height + 1 }
         let place = sinks.find_index { s => s.height < added.height } ?? sinks.len()
         sinks.insert_copy(place, added) catch { std.NotFound => sinks.push(added) }
         // Buffers that save nothing would go on for ever.
@@ -81,6 +83,16 @@ priv fn Preparation.finish(mut p: Preparation, mut n: Netlist, m: synth.tech.Mod
 pub fn Netlist.prepare(mut n: Netlist, m: synth.tech.Model, t: Timer, buffer: u64, budget: f64) {
     let count = n.instances.len()
     let p = Preparation { buffer, budget, sinks: [[] for _ in 0..n.nets], fixed: t.fixed_loads.clone() }
+    for net in 0..n.nets {
+        for x in t.captures[net] {
+            let pin = m.library.cells[x.1].pins[x.2]
+            p.fixed[net] -= pin.capacitance
+            // A kept module can have a lot of logic behind a pin. Its setup time says how much.
+            let (rise, fall) = worst_setup(pin, IDEAL)
+            let setup = std.num.max(std.num.max(rise, fall), 0.0)
+            p.sinks[net].push(Sink { index: x.0, is_macro: true, pin: x.2, load: pin.capacitance, height: (setup / budget).to_u64() })
+        }
+    }
     // Gates from the outputs back, then the flops that drive them. The load is known at each step.
     let order: Vec<u64> = []
     for i in 0..count { if !n.is_gate(i) { p.note(n, m, i, 0) } }
@@ -126,7 +138,7 @@ priv fn Preparation.note(mut p: Preparation, n: Netlist, m: synth.tech.Model, i:
     let chosen = n.chosen(i)
     let first: u64 = if n.is_gate(i) { 0 } else { 1 }
     for pin in first..x.inputs.len() {
-        p.sinks[x.inputs[pin]].push(Sink { instance: i, pin, load: m.library.cells[chosen.cell].pins[chosen.pins[pin]].capacitance, height })
+        p.sinks[x.inputs[pin]].push(Sink { index: i, is_macro: false, pin, load: m.library.cells[chosen.cell].pins[chosen.pins[pin]].capacitance, height })
     }
 }
 

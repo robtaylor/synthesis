@@ -556,6 +556,34 @@ test "a parent sees the same delay through described modules as through linked o
     assert bounds[1][0].rise_limit == 90.0
 }
 
+test "a signal that feeds many modules gets buffers" {
+    let m = two_kinds()?
+    let (choices, quick) = inverters(m)
+    let own = child(m)
+    let alone = link([own.seen()], m)
+    let around = Surroundings { driver: choices[quick].clone(), load: 1.0, period: 100.0, bounds: [] }
+    let t = Timer.new(alone.netlist, m, around.clone())
+    t.rebuild(alone.netlist, m)
+    let cell = m.library.cells.len()
+    m.library.cells.push(alone.describe(t, m, [0], own, [.None, .None, .None, .None]))
+
+    // A hundred uses share an input that gets 1 ps later with each fF, so 10 ps are enough for ten of them.
+    let top = parent(cell, 303, [[2, 3 + 3 * k, 4 + 3 * k, 5 + 3 * k] for k in 0..100], 3)
+    // Real buffers don't invert, but nothing here looks at that.
+    top.families.push(Family { part: .Gate, choices, ties: [[], []] })
+    let edge = Bound { wave: IDEAL, at_load: 0.0, resistance: 1.0, load: 1.0, rise_limit: 100.0, fall_limit: 100.0 }
+    around.bounds = [[edge.clone()], [edge.clone()]]
+    let above = Timer.new(top, m, move around)
+    top.prepare(m, above, 0, 10.0)
+    above.rebuild(top, m)
+    assert above.loads[2] <= 10.0 && !top.instances.is_empty()
+    for x in top.macros {
+        let .Some(net) = x.nets[0] else { continue }
+        while above.driver[net] != NOBODY { net = top.instances[above.driver[net]].inputs[0] }
+        assert net == 2
+    }
+}
+
 test "constants and wires through a module don't leave nets behind, and a loop through two modules is found" {
     let m = two_kinds()?
     let (choices, quick) = inverters(m)
