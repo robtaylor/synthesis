@@ -173,31 +173,30 @@ ABC gets the arrivals twice, because its commands read them from different place
 
 These are always inlined, with a line in the report if you asked to keep them: modules with an output that's used directly as a clock, also through other modules, modules that use a clock on both edges, modules without inputs or outputs, and modules with the name of a library cell. If mapping modules separately closes a combinational loop, all of them are inlined and a note says so.
 
-Results on ASAP7 before placement, on 2026-12-30. The last two columns are from before ABC knew about arrivals:
+Results on ASAP7 before placement, on 2026-12-30. The last column is from before ABC knew about arrivals, and before pins of modules could go behind buffers:
 
-| Design | Options | Modules left | Delay, ps | Area | Time, s | Delay without arrivals | Area without arrivals |
-|---|---|---|---|---|---|---|---|
-| `ibex_core` | `--period 1300` | 1 | 1291.5 | 1169 | 33 | | |
-| `ibex_core` | `--period 1300 --keep-from 500` | 4 | 1295.2 | 1192 | 57 to 59 | 1294.5 | 1239 |
-| `ibex_core` | `--period 1300 --keep-levels 1` | 7 | 1296.1 | 1344 | 41 to 48 | 1298.4 | 1538 |
-| `ibex_core` | `--keep-levels 1` | 7 | 1119.6 | 1387 | 47 | 1166.9 | 1446 |
-| `ibex_core` | `--period 1300`, keeping `ibex_ex_block*` and `ibex_if_stage*` | 3 | 1290.3 | 1362 | 32 to 37 | 1289.1 | 1313 |
-| `ibex_core` | `--period 1000` | 1 | 999.8 | 1259 | 32 | | |
-| `ibex_core` | `--period 1000 --keep-from 500` | 1 | 999.8 | 1259 | 71 | 999.8 | 1259 |
-| `gemm_layer` | `--keep-from 300` | 11 | 799.5 | 133,804 | 130 to 143 | 837.8 | 134,543 |
+| Design | Options | Modules left | Delay, ps | Area | Time, s | Delay and area before |
+|---|---|---|---|---|---|---|
+| `ibex_core` | `--period 1300` | 1 | 1291.5 | 1169 | 31 | the same |
+| `ibex_core` | `--period 1300 --keep-from 500` | 4 | 1297.3 | 1216 | 57 | 1294.5, 1239 |
+| `ibex_core` | `--period 1300 --keep-levels 1` | 7 | 1299.2 | 1322 | 42 | 1298.4, 1538 |
+| `ibex_core` | `--period 1300`, keeping `ibex_ex_block*` and `ibex_if_stage*` | 3 | 1295.4 | 1239 | 34 | 1289.1, 1313 |
+| `ibex_core` | none | 1 | 796.7 | 1512 | 34 | the same |
+| `ibex_core` | `--keep-levels 1` | 7 | 1162.4 | 1448 | 43 | 1166.9, 1446 |
+| `gemm_layer` | `--keep-from 300` | 2 | 423.3 | 158,487 | 149 | 837.8, 134,543 |
 
-Arrivals mostly help, and cost more time. One row got worse: with two modules chosen by hand, area went up by 4%. `Kit.refine` changes one module at a time and never goes back, so where it ends depends on the order.
+Keeping modules hardly pays off for `ibex_core`. At 1300 ps it costs 4 to 13% more area. As fast as possible, seven kept modules make it 46% slower. At 1000 ps, `--keep-from 500` finds every module on a slow path and inlines all of them, so the time spent on them is lost.
 
-Keeping modules hardly pays off for `ibex_core`. At 1300 ps it costs 2 to 17% more area. At 1000 ps every module turns out to be on a slow path, so all of them are inlined and the time spent on them is lost. Without the inlining, seven kept modules made the core 59% slower than a flat one.
+`Kit.refine` changes one module at a time and never goes back, so where it ends depends on the order. Small changes to it moved single results by several percent in either direction. An earlier version reached 1119.6 ps with `--keep-levels 1`.
 
-It's meant for designs with many copies. `gemm_layer` from LogikBench has 400 processing elements and 1.3 million cells. OpenSTA times its netlist at 797.0 ps. With the single recipe `&syn4; &dch; &nf`, we also mapped it flat:
+Keeping modules is meant for designs with many copies. `gemm_layer` from LogikBench has 400 processing elements and 1.4 million cells. The mapper keeps one module, `seq_mac`, which is nearly all of a processing element. OpenSTA times the netlist at 422.9 ps. With the single recipe `&syn4; &dch; &nf`, we also mapped it flat:
 
 | `gemm_layer`, one recipe | Delay, ps | Area | Time, s | Memory, GB |
 |---|---|---|---|---|
 | Flat | 687.9 | 126,754 | 658 | 9.5 |
-| `--keep-from 300` | 870.9 | 148,427 | 50 | 4.5 |
+| `--keep-from 300` | 812.0 | 135,895 | 24 | 3.0 |
 
-So the boundaries cost 27% in delay and 17% in area there, for a run that's 13 times faster. Arrivals made little difference with this recipe, which ends in `&dch`. That suits a quick look, and not a final result. The slow path goes through `qadd` and `qmult`, which are kept because inlining them makes 400 copies.
+So with the same recipe, boundaries cost 18% in delay and 7% in area, for a run that's 27 times faster. All recipes together take less time on the kept modules than one does on the flat design, and give a much faster result. The flat design hasn't been mapped with all of them.
 
 ## Timing and sizing
 
@@ -205,7 +204,7 @@ So the boundaries cost 27% in delay and 17% in area there, for a run that's 13 t
 
 `Netlist.optimize` works in this order:
 
-1. Choose first sizes and add buffer trees, aiming to keep the delay from each load within one fanout-of-4 delay.
+1. Choose first sizes and add buffer trees, aiming to keep the delay from each load within one fanout-of-4 delay. Pins of macros and kept modules can go behind buffers too. For the order, a pin with a long setup time counts as one with a lot of logic behind it.
 2. Resize cells near the worst path until it stops helping.
 3. Put the relaxed sinks of critical nets behind a buffer, and resize again.
 4. Where there's time to spare, change to cells that are smaller or leak less.

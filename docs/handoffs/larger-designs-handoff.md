@@ -8,7 +8,7 @@
 
 **Goal of this session:** map designs with many copies of a module without flattening them, at little cost in speed and area. This is WS3 of the [plan](../plans/larger-designs.md).
 
-**Next session should pick up:** merge the modules inside one processing element of `gemm_layer`, without copying it 400 times. `Kit.map_all` in `src/gate/flow.blood` keeps `qadd` and `qmult` because inlining each one makes 400 copies. Inlining them into a parent that's itself kept would make far fewer. First find out why `Parts.copies` counts 400 there, and which module could be that parent.
+**Next session should pick up:** check that the netlist of `gemm_layer` with modules kept does what the RTL does. It went from 838 to 423 ps, and only its timing has been checked, with OpenSTA. Start with `seq_mac`, the one module that's kept: `check_netlists.py` can take its RTL with `--rtl`. Multipliers are hard to prove, so expect a simulation there.
 
 **Verification command:**
 
@@ -17,7 +17,7 @@
 ~/.blood/bin/blood build synth.main -o build/synth
 python3 tests/gate/check_netlists.py SYNTH_IMPORT build/synth ABC LIBERTY... \
   --rtl importer/tests/rtl/{boundaries,hierarchy,macros,kept_clocks}.sv "--map=--keep-levels 9"
-# Expect: 47 tests pass, "ok: built", and "ok" for each of the four files.
+# Expect: 48 tests pass, "ok: built", and "ok" for each of the four files.
 ```
 
 A build that's refused leaves the old binary in place, so check for `ok: built`.
@@ -29,12 +29,13 @@ A build that's refused leaves the old binary in place, so check for `ok: built`.
 | #2 | Keep modules, map them separately and link them for timing |
 | #3 | Choose what to keep, by a file, by levels or by size |
 | #4 | Tell ABC when the inputs of kept modules arrive |
+| #5 | Buffer the pins of macros and kept modules, and don't miss a period that can be met |
 
 ## Open follow-ups (priority-ordered)
 
-### 1. Merge modules inside one processing element (medium)
+### 1. Equivalence of large netlists that keep modules (medium)
 
-See above. With one recipe, `gemm_layer` with modules kept is still 27% slower and 17% larger than flat.
+See above for `gemm_layer`. `ibex_core` with modules kept hasn't been proved either. Proofs per module are step 4 of WS3. These netlists haven't been proved again since the change to selects: `ibex_core`, `ibex_cs_registers`, `ibex_ex_block`, `ibex_multdiv_fast` and `mock-alu`.
 
 ### 2. Remap before deciding what to inline (small)
 
@@ -42,15 +43,15 @@ See above. With one recipe, `gemm_layer` with modules kept is still 27% slower a
 
 ### 3. A better search in `Kit.refine` (small to medium)
 
-It changes one module at a time and never goes back. Keeping `ibex_ex_block*` and `ibex_if_stage*` in `ibex_core` got 4% larger with arrivals.
+It changes one module at a time and never goes back. `ibex_core` with `--keep-levels 1` gives 1162 ps, and an earlier version found 1120 ps. Sizing for 99.8% of the period, to avoid near misses, made things worse.
 
 ### 4. Arrivals for flat designs with RAMs (small)
 
 Three flat designs without macros gained about 2% in delay for twice the time. RAM outputs arrive much later than registers, so designs with RAMs may gain more. To try it, let `map` call `Kit.refine` when there's only one unit.
 
-### 5. Equivalence of large netlists that keep modules (medium)
+### 5. Buffers for critical pins of macros (small)
 
-`ibex_core` and `gemm_layer` with modules kept were only timed with OpenSTA, not proved equivalent. Proofs per module are step 4 of WS3. These netlists haven't been proved again since the change to selects either: `ibex_core`, `ibex_cs_registers`, `ibex_ex_block`, `ibex_multdiv_fast` and `mock-alu`.
+`Netlist.isolate` moves relaxed sinks of a critical net behind a buffer, but only sinks that are gates or registers. Pins of macros and kept modules stay where `prepare` put them.
 
 ### 6. Map modules in parallel (small)
 
@@ -59,7 +60,8 @@ Three flat designs without macros gained about 2% in delay for twice the time. R
 ## Critical context
 
 - **To test the arrivals, force them.** The small designs in the netlist check rarely end up with a draft made with arrivals: 1 of 13 modules did. For the pull request, a changed copy of `refine` that always took such a draft was built and proved too. With it, 12 of the 13 used one.
-- **Arrivals have to be fresh, or `refine` needs a way out.** Drafting with arrivals from the first link made `gemm_layer` 18% slower than no arrivals at all, until `refine` also tried the best draft without them.
+- **`refine` needs a way out.** Drafting with arrivals from the first link made `gemm_layer` 18% slower than no arrivals at all, until `refine` also tried the best draft without them.
+- **Keeping small wrappers was tried and dropped.** When inlining a module would make 400 copies, its small parent can be kept instead, so that it's merged there. That worked, but once the buffers were fixed, the mapper found as good a split without it.
 - **Small changes move the results.** Other orders of the same steps moved the delay or area of `ibex_core` by several percent in either direction. Measure `ibex_core` with `--period 1300 --keep-levels 1`, with `--keep-levels 1`, with `--period 1300 --keep-from 500`, and `gemm_layer` with `--keep-from 300`.
 - **The ABC in use** is upstream commit `f53b016`, unmodified. Its `&dch` loses some origins. The user has said that fixing this can follow the prototype.
 
