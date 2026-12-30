@@ -61,6 +61,19 @@ pub fn Design.hierarchy(d: Design) -> Hierarchy fails { Recursion } {
     Hierarchy { children_first: out, tops: [k for k in 0..n if !used[k]], uses }
 }
 
+/// The modules in steps, where each one comes in a later step than those it uses that stay apart, also through others.
+/// The others can be in the same step as what uses them, but come before it.
+pub fn Hierarchy.steps(h: Hierarchy, stays: Vec<bool>) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    let step = Vec.filled(h.uses.len(), 0u64)
+    for k in h.children_first {
+        for c in h.uses[k] { step[k] = std.num.max(step[k], if stays[c] { step[c] + 1 } else { step[c] }) }
+        while out.len() <= step[k] { out.push([]) }
+        out[step[k]].push(k)
+    }
+    out
+}
+
 /// The same operation with `prefix` in front of its name, if it holds state.
 priv fn Op.inside(move op: Op, prefix: str) -> Op {
     match move op {

@@ -8,7 +8,7 @@
 
 **Goal of this session:** map designs with many copies of a module without flattening them, at little cost in speed and area. This is WS3 of the [plan](../plans/larger-designs.md).
 
-**Next session should pick up:** map independent modules at the same time (follow-up 3). The mapper only keeps 3 to 4 of 14 cores busy on `ibex_core` and `gemm_layer`. Remapping before deciding what to inline was tried, and it made designs larger.
+**Next session should pick up:** a better search in `Kit.refine` (follow-up 1). It decides the delay of designs with modules kept, and it's now also the largest part that goes one module at a time. Remapping before deciding what to inline was tried, and it made designs larger.
 
 **Verification command:**
 
@@ -17,7 +17,7 @@
 ~/.blood/bin/blood build synth.main -o build/synth
 python3 tests/gate/check_netlists.py SYNTH_IMPORT build/synth ABC LIBERTY... \
   --rtl importer/tests/rtl/{boundaries,hierarchy,macros,kept_clocks}.sv "--map=--keep-levels 9" --break 8
-# Expect: 48 tests pass, "ok: built", "ok" for each of the four files, and all 104 wrong netlists found.
+# Expect: 49 tests pass, "ok: built", "ok" for each of the four files, and all 104 wrong netlists found.
 ```
 
 A build that's refused leaves the old binary in place, so check for `ok: built`.
@@ -34,6 +34,7 @@ A build that's refused leaves the old binary in place, so check for `ok: built`.
 | #8 | Try all recipes only on modules that stay, and size again after a near miss |
 | #9 | Find RAMs with banked write enables, and tell ABC when RAM outputs arrive |
 | #12 | Size drafts only once for the same surroundings |
+| #13 | Map modules that don't use each other at the same time |
 
 ## Open follow-ups (priority-ordered)
 
@@ -45,15 +46,11 @@ It changes one module at a time and never goes back. `ibex_core` with `--keep-le
 
 `Netlist.isolate` moves relaxed sinks of a critical net behind a buffer, but only sinks that are gates or registers. Pins of macros and kept modules stay where `prepare` put them.
 
-### 3. Map modules in parallel (small)
-
-`Kit.map_parts` maps one module after another. Each needs the cells of its children, but the others could run at the same time.
-
-### 4. Proof of `ibex_ex_block` (medium)
+### 3. Proof of `ibex_ex_block` (medium)
 
 It's the only module of `ibex_core` without a proof. This belongs to WS6, with the other designs that have multipliers.
 
-### 5. Let `Condition.implies` look inside `!(x & y)` (small)
+### 4. Let `Condition.implies` look inside `!(x & y)` (small)
 
 `excludes` does since #9, but `implies` and `ReadUse.ignores` still take it as one item. That can cost a register or a macro. One function that says whether a condition forces a literal could serve all three.
 
@@ -65,6 +62,7 @@ It's the only module of `ibex_core` without a proof. This belongs to WS6, with t
 - **Keeping small wrappers was tried and dropped.** When inlining a module would make 400 copies, its small parent can be kept instead, so that it's merged there. That worked, but once the buffers were fixed, the mapper found as good a split without it.
 - **Small changes move the results.** Other orders of the same steps moved the delay or area of `ibex_core` by several percent in either direction. Measure `ibex_core` with `--period 1300 --keep-levels 1`, with `--keep-levels 1`, with `--period 1300 --keep-from 500`, with `--period 1300 --keep-from 1`, and `gemm_layer` with `--keep-from 300`.
 - **Time old and new in turn, with nothing else running.** The CPU time of the same run varies by up to 30% with what runs next to it. This made a change look 13% faster on `ibex_core` that gains nothing there.
+- **Keep the order of `Parts.units`.** `refine` goes through them in order, and another order gives other results.
 - **The ABC in use** is upstream commit `f53b016`, unmodified. Its `&dch` loses some origins. The user has said that fixing this can follow the prototype.
 
 ## References
@@ -75,6 +73,6 @@ It's the only module of `ibex_core` without a proof. This belongs to WS6, with t
 
 ## Migration note
 
-- Follow-ups 1 to 3 go to WS3 in `docs/plans/larger-designs.md`, unless they're done. Follow-up 5 goes to WS2.
+- Follow-ups 1 and 2 go to WS3 in `docs/plans/larger-designs.md`, unless they're done. Follow-up 4 goes to WS2.
 - The first four points of critical context go to the sections "Tests" and "Modules" of `docs/architecture/mapping.md`.
 - Then `git rm docs/handoffs/larger-designs-handoff.md` in the same commit.

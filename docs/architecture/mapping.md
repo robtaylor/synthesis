@@ -162,7 +162,7 @@ keep ibex_ex_block*
 
 `--write-keep FILE` writes a file that keeps the same modules as the current run. That's a way to start from what the tool chose and edit it. The names are those in the IR, which include the parameters. The code is in `keep.blood`.
 
-First, `Design.push_constants` looks for inputs that get the same constant in every use of a module, and uses the constant inside. Then modules are mapped children first, all as fast as possible. A parent sees a mapped child as a cell of the library, described by `Linked.describe`. A path through a child looks like one that ends at its input and another that starts at its output, at the times that they really have.
+First, `Design.push_constants` looks for inputs that get the same constant in every use of a module, and uses the constant inside. Then modules are mapped children first, all as fast as possible. `Hierarchy.steps` puts those that don't use each other in one step, and a step's modules are mapped at the same time. A parent sees a mapped child as a cell of the library, described by `Linked.describe`. A path through a child looks like one that ends at its input and another that starts at its output, at the times that they really have.
 
 `link` puts the mapped modules together into one flat netlist, which the usual `Timer` times. This serves two purposes:
 
@@ -179,12 +179,14 @@ Results on ASAP7 before placement, on 2026-12-30. The last column is from before
 |---|---|---|---|---|---|---|
 | `ibex_core` | `--period 1300` | 1 | 1291.5 | 1169 | 31 | the same |
 | `ibex_core` | `--period 1300 --keep-from 500` | 2 | 1298.4 | 1197 | 48 | 1294.5, 1239 |
-| `ibex_core` | `--period 1300 --keep-from 1` | 9 | 1298.9 | 1237 | 133 | not run |
+| `ibex_core` | `--period 1300 --keep-from 1` | 9 | 1298.9 | 1237 | 84 | not run |
 | `ibex_core` | `--period 1300 --keep-levels 1` | 7 | 1299.2 | 1322 | 42 | 1298.4, 1538 |
 | `ibex_core` | `--period 1300`, keeping `ibex_ex_block*` and `ibex_if_stage*` | 3 | 1295.4 | 1239 | 34 | 1289.1, 1313 |
 | `ibex_core` | none | 1 | 796.7 | 1512 | 34 | the same |
-| `ibex_core` | `--keep-levels 1` | 7 | 1162.4 | 1448 | 43 | 1166.9, 1446 |
+| `ibex_core` | `--keep-levels 1` | 7 | 1162.4 | 1448 | 30 | 1166.9, 1446 |
 | `gemm_layer` | `--keep-from 300` | 2 | 423.3 | 158,508 | 145 | 837.8, 134,543 |
+
+The two times of 84 and 30 seconds are with modules mapped at the same time. The others are from before that. In turns on the same machine, `--keep-levels 1` took 50 seconds without it and 30 with it, for the same netlist. `--period 1300 --keep-from 500` hardly gains, because nearly everything ends up in one module. We couldn't tell for `gemm_layer`, because the machine was too busy.
 
 Keeping modules hardly pays off for `ibex_core`. At 1300 ps it costs 2 to 13% more area. As fast as possible, seven kept modules make it 46% slower. At 1000 ps, `--keep-from 500` finds every module on a slow path and inlines all of them, so the time spent on them is lost. That's the right choice. We tried `Kit.refine` on the modules before deciding, and inlined only those that were still in the way. It kept three more modules at 1150 and 1200 ps, for 8 to 9% more area and no less time. At 1000 ps it still inlined all of them.
 
