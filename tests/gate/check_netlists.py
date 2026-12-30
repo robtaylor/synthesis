@@ -336,6 +336,41 @@ def break_one(netlist: str, choose: random.Random) -> str:
     return f"{netlist[:at]}~{netlist[at:]}"
 
 
+def see_through(parts: dict[str, str]) -> dict[str, str]:
+    """The same modules, but an output that's an input of its module is read from what's connected to that input.
+
+    The mapper does this too, so netlists leave such outputs open. `parts` has children first.
+    """
+    same: dict[tuple[str, str], str] = {}
+    out = {}
+    for name, text in parts.items():
+        uses = {
+            v: (of, dict(re.findall(r'"(\w+)": (%\d+)', pins)))
+            for v, of, pins in re.findall(r'^\s*(%\d+) = inst "[^"]*" of "([^"]*)" \[(.*?)\]', text, re.MULTILINE)
+        }
+        instead = {
+            v: uses[use][1][same[uses[use][0], pin]]
+            for v, use, pin in re.findall(r'^\s*(%\d+) = pin \S+ (%\d+) "(\w+)"', text, re.MULTILINE)
+            if use in uses and (uses[use][0], pin) in same
+        }
+
+        def last(match: re.Match, instead: dict[str, str] = instead) -> str:
+            value = match[0]
+            while value in instead:
+                value = instead[value]
+            return value
+
+        # What a line defines comes before its `=`.
+        lines = [re.match(r"(\s*%\d+ = )?(.*)", line, re.DOTALL).groups("") for line in text.splitlines(keepends=True)]
+        text = "".join(head + re.sub(r"%\d+", last, rest) for head, rest in lines)
+        inputs = dict(re.findall(r'^\s*(%\d+) = input "(\w+)" [us]\d+ ', text, re.MULTILINE))
+        same |= {
+            (name, o): inputs[v] for o, v in re.findall(r'^\s*output "(\w+)" (%\d+)', text, re.MULTILINE) if v in inputs
+        }
+        out[name] = text
+    return out
+
+
 def prove_modules(
     boxes: str,
     parts: dict[str, str],
@@ -356,6 +391,7 @@ def prove_modules(
 
     Returns what's wrong, and the modules whose proof ran out of time.
     """
+    parts = see_through(parts)
     unread = unread_outputs(parts, netlist)
     given = given_constants(parts)
     *children, _ = netlist

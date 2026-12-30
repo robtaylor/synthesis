@@ -723,7 +723,11 @@ pub fn map(mut d: synth.ir.Design, move model: synth.tech.Model, move options: O
     let load = model.library.cells[driver.cell].pins[driver.pins[0]].capacitance * 4.0
     let kit = Kit { model: move model, gates: move gates, driver, load, options: move options }
     let cells = kit.model.library.cells.len()
-    if kit.options.plan.wanted.any({ x => x }) { original.push_constants(hierarchy.children_first) }
+    if kit.options.plan.wanted.any({ x => x }) {
+        // First, because an output that's a constant doesn't come from an input any more.
+        original.see_through(hierarchy.children_first)
+        original.push_constants(hierarchy.children_first)
+    }
     let warnings: Vec<str> = []
     let notes: Vec<str> = []
     let found = kit.map_all(mut d, original, hierarchy, rams, mut notes)?

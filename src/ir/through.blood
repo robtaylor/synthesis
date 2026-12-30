@@ -1,0 +1,44 @@
+namespace synth.ir
+
+/// Where an output comes straight from an input of its module, uses what's connected to that input instead. It's one
+/// wire, and this way the parent knows that. The ports stay as they are, but nothing reads such an output any more.
+/// All types have to be known, and `children_first` has every module after those that it uses.
+pub fn Design.see_through(mut d: Design, children_first: Vec<u64>) {
+    // The input that each such output comes from, by module and output.
+    let same: Map<(str, str), str> = Map.new()
+    for k in children_first {
+        let instead: Map<u64, u64> = Map.new()
+        for i in 0..d.modules[k].nodes.len() {
+            let node = d.modules[k].nodes[i]
+            let .Pin(name) = node.op else { continue }
+            let from = d.modules[k].nodes[node.args[0]]
+            let .Inst(inst) = from.op else { continue }
+            let .Some(input) = same.get_cloned((inst.of.clone(), name.clone())) else { continue }
+            let .Some(j) = inst.inputs.find_index({ x => x == input }) else { continue }
+            instead.insert(i, from.args[j])
+        }
+        if !instead.is_empty() {
+            for n in mut d.modules[k].nodes { n.args = [last_of(instead, a) for a in n.args] }
+            for f in mut d.modules[k].facts { f.args = [last_of(instead, a) for a in f.args] }
+            for o in mut d.modules[k].outputs { o.value = last_of(instead, o.value) }
+        }
+        let m = d.modules[k]
+        for o in m.outputs {
+            // Clocks and resets keep their pins, because their types say more than what's on the wire.
+            if m.nodes[o.value].op is .Input(input) && m.nodes[o.value].ty is .Data { .. } { same.insert((m.name.clone(), o.name.clone()), input.clone()) }
+        }
+    }
+}
+
+/// Where a value comes from after going through any number of modules.
+priv fn last_of(instead: Map<u64, u64>, value: u64) -> u64 {
+    let at = value
+    let steps: u64 = 0
+    while instead.lookup(at) is .Some(next) {
+        // Only a loop of wires could go on for ever, and the checker refuses those.
+        assert steps <= instead.len()
+        at = next
+        steps += 1
+    }
+    at
+}
