@@ -8,7 +8,7 @@
 
 **Goal of this session:** map designs with many copies of a module without flattening them, at little cost in speed and area. This is WS3 of the [plan](../plans/larger-designs.md).
 
-**Next session should pick up:** the results of routing the Gemmini array, see follow-up 7. Then follow-up 1, which is the most important one, starting with a limit on what a picosecond may cost. Remapping before deciding what to inline was tried, and it made designs larger.
+**Next session should pick up:** finish follow-up 8 on the branch `yosys-results`, which contains `route-arrays`. Then read the routed array from Yosys (follow-up 7) and route both arrays again with `--latency 400`. After that comes follow-up 1, starting with a limit on what a picosecond may cost.
 
 **Verification command:**
 
@@ -40,6 +40,7 @@ A build that's refused leaves the old binary in place, so check for `ok: built`.
 | #16 | Compare a Gemmini tile with Yosys, before and after routing |
 | #17 | Count the load outside a module once for outputs that share a net |
 | #18 | Make modules smaller again when the design is as fast as it gets |
+| #20 | Run the tests, proofs and a comparison of results in CI |
 
 ## Open follow-ups (priority-ordered)
 
@@ -95,14 +96,19 @@ It's the only module of `ibex_core` without a proof. This belongs to WS6, with t
 - **After that:** our netlist for full speed. HighTide routes the array at 1500 ps on ASAP7, with 660,386 cells and a shortest period of 1416 ps.
 - **Same cells for both tools:** use `--dont-use '*x1p*_ASAP7*,*xp*_ASAP7*,SDF*,ICG*'`, as OpenROAD-flow-scripts does. The 622 ps in the mapping reference were measured with all cells.
 
-### 8. Results of Yosys in CI (medium)
+### 8. Results of Yosys in CI (in progress)
 
-Since #20, CI runs the tests, the proofs of four small designs, and `tests/gate/check_results.py`, which compares our delay and area with `results.json`. The user wants a comparison with Yosys too, and suggested to store its results by version of Yosys, and to make them again only when that changes.
+Since #20, CI runs the tests, the proofs of four small designs, and `tests/gate/check_results.py`, which compares our delay and area with `results.json`. The user wants a comparison with Yosys too. They suggested to store its results by version, and to make them again only when that changes.
 
-- **The key** also needs everything else that changes the results: the ABC script, designs, libraries, adders, seeds, number of runs, and the versions of OpenSTA and sv2v. `compare_yosys.py` takes the driver, load and tie cells from our report, so they belong in it too. Hash the contents instead of reading versions from `tools.sh`.
-- **Time limits make results depend on the machine.** Store a run that timed out as such.
-- **Share the list of designs** between `check_results.py` and `compare_yosys.py`, so that they can't differ.
-- **Run time** is only worth showing as a trend. Compare with `main` or Yosys in the same job.
+**State of the branch `yosys-results`:** `check_results.py` compares `mac`, `sums` and `ibex_core` with `yosys.json`, at full speed and at the speed of Yosys. Each entry has a key made from the version of Yosys, the RTL (the commit for Ibex), the ABC script, the libraries, the driver, load and tie cells from our report, the adders, the number of runs and the time limit. A wrong key fails the check, and `--yosys STA --update` makes the results again. CI only checks keys, so it doesn't need OpenSTA or sv2v. Their versions aren't in the key. It was tried on `mac` only.
+
+**Left to do:**
+
+- Run it for all designs with `--yosys STA --update`, and commit `results.json` and the new `yosys.json`. Put the Yosys of the same version as in `.github/tools.sh` first on the path. The release of OSS CAD Suite for macOS from the same day has it.
+- Let `.github/tools.sh` fetch `flow/scripts/abc_speed.script` from the pinned commit of OpenROAD-flow-scripts. Its SHA-256 starts with `b9fdf10e`. In `ci.yml`, load the environment of OSS CAD Suite in the results step, and pass the script after Ibex.
+- See the check fail with a wrong key, as was done for a wrong number.
+- Run /simplify on this branch, including the changes to `route.py`, before merging.
+- Run time is only worth showing as a trend. Compare with `main` or Yosys in the same job.
 
 ### 9. `mac` is slower without a period (small)
 
