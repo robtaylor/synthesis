@@ -32,6 +32,7 @@ A build that's refused leaves the old binary in place, so check for `ok: built`.
 | #5 | Buffer the pins of macros and kept modules, and don't miss a period that can be met |
 | #7 | Prove netlists one module at a time |
 | #8 | Try all recipes only on modules that stay, and size again after a near miss |
+| #9 | Find RAMs with banked write enables, and tell ABC when RAM outputs arrive |
 
 ## Open follow-ups (priority-ordered)
 
@@ -39,9 +40,9 @@ A build that's refused leaves the old binary in place, so check for `ok: built`.
 
 It changes one module at a time and never goes back. `ibex_core` with `--keep-levels 1` gives 1162 ps, and an earlier version found 1120 ps. Sizing for 99.8% of the period from the start made things worse. After a near miss, the module is now sized again for less time, which helps.
 
-### 2. Arrivals for flat designs with RAMs (small)
+### 2. Don't size the same draft twice in `Kit.refine` (small)
 
-Three flat designs without macros gained about 2% in delay for twice the time. RAM outputs arrive much later than registers, so designs with RAMs may gain more. To try it, let `map` call `Kit.refine` when there's only one unit.
+Each round sizes all drafts of a module, even if its period and surroundings haven't changed. In a flat design with a macro that easily meets its period, that's all of them. Remember what each was sized for, including the cells of the modules inside.
 
 ### 3. Buffers for critical pins of macros (small)
 
@@ -54,6 +55,10 @@ Three flat designs without macros gained about 2% in delay for twice the time. R
 ### 5. Proof of `ibex_ex_block` (medium)
 
 It's the only module of `ibex_core` without a proof. This belongs to WS6, with the other designs that have multipliers.
+
+### 6. Let `Condition.implies` look inside `!(x & y)` (small)
+
+`excludes` does since #9, but `implies` and `ReadUse.ignores` still take it as one item. That can cost a register or a macro. One function that says whether a condition forces a literal could serve all three.
 
 ## Critical context
 
