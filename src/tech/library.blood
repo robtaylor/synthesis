@@ -37,6 +37,7 @@ pub enum GateUse { None, Clock, Enable, Test, Output }
 pub enum ScanUse { None, Data, Select }
 
 /// Pins that the library's functions can refer to by one name.
+@derive(Eq)
 pub struct Bundle {
     pub name: str
     /// In the order of the declaration, so the most significant bit usually comes first.
@@ -47,6 +48,7 @@ pub struct Bundle {
 
 /// A lookup table. For a delay, `rows` is the input slew and `columns` is the load.
 /// For a setup or hold time, `rows` is the clock's slew and `columns` is the data's.
+@derive(Eq)
 pub struct Grid {
     pub rows: Vec<f64>
     pub columns: Vec<f64>
@@ -54,6 +56,7 @@ pub struct Grid {
     pub values: Vec<f64>
 }
 
+@derive(Eq)
 pub struct Arc {
     /// Index of the related pin in the cell.
     pub from: u64
@@ -66,6 +69,7 @@ pub struct Arc {
     pub fall_slew: Option<Grid>
 }
 
+@derive(Eq)
 pub struct Pin {
     pub name: str
     pub direction: Direction
@@ -81,6 +85,7 @@ pub struct Pin {
 }
 
 /// The storage in a flop or latch, with the library's own expressions.
+@derive(Eq)
 pub struct State {
     pub is_latch: bool
     /// The names of the stored value and its inverse.
@@ -93,6 +98,7 @@ pub struct State {
     pub line: u64
 }
 
+@derive(Eq)
 pub struct Cell {
     pub name: str
     pub area: f64

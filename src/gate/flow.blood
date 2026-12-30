@@ -94,6 +94,21 @@ priv struct Logic {
     low: Lowered
 }
 
+/// What drafts are sized for. The same draft always gives the same result for the same aim, as long as the modules inside
+/// it stay the same.
+@derive(Eq)
+priv struct Aim {
+    period: f64
+    /// What the ports see. If it's empty, that's the usual surroundings.
+    bounds: Vec<Vec<Bound>>
+}
+
+/// How the drafts of a module were last sized all at once.
+priv struct Sized {
+    aim: Aim
+    built: Vec<Built>
+}
+
 priv enum Lowering {
     Done(Lowered)
     Map(MapError)
@@ -145,19 +160,19 @@ priv fn Kit.draft(kit: Kit, u: Unit, c: Candidate) -> Draft needs { std.sys.Fs, 
     Draft { way: c.clone(), netlist: move netlist, starts: move starts, recovery }
 }
 
-/// Buffers and sizes a draft, for a period and for what the ports see.
-priv fn Kit.finish(kit: Kit, draft: Draft, period: f64, bounds: Vec<Vec<Bound>>) -> Built {
+/// Buffers and sizes a draft.
+priv fn Kit.finish(kit: Kit, draft: Draft, aim: Aim) -> Built {
     let n = draft.netlist.clone()
-    let around = Surroundings { driver: kit.driver.clone(), load: kit.load, period, bounds: bounds.clone() }
+    let around = Surroundings { driver: kit.driver.clone(), load: kit.load, period: aim.period, bounds: aim.bounds.clone() }
     let t = n.optimize(kit.model, move around, kit.gates.buffer, kit.gates.fo4.delay, kit.options.leakage_weight)
     let tied = n.clone()
     tied.tie_off(kit.model)
-    Built { delay: period - t.worst, area: tied.area(kit.model), leakage: tied.leakage(kit.model), netlist: move n }
+    Built { delay: aim.period - t.worst, area: tied.area(kit.model), leakage: tied.leakage(kit.model), netlist: move n }
 }
 
 /// Buffers and sizes drafts at the same time.
-priv fn Kit.finish_all(kit: Kit, drafts: Vec<Draft>, period: f64, bounds: Vec<Vec<Bound>>) -> Vec<Built> needs { std.tasks.Tasks } {
-    std.tasks.par_map(drafts, { x => kit.finish(x, period, bounds) })
+priv fn Kit.finish_all(kit: Kit, drafts: Vec<Draft>, aim: Aim) -> Vec<Built> needs { std.tasks.Tasks } {
+    std.tasks.par_map(drafts, { x => kit.finish(x, aim) })
 }
 
 /// Work on another thread can't fail across it, so failures travel as values.
@@ -187,9 +202,10 @@ priv fn Outcome.draft(o: Outcome) -> Draft fails { MapError, FormatError, std.sy
 
 /// Builds candidates at the same time.
 priv fn Kit.build_all(kit: Kit, mut u: Unit, candidates: Vec<Candidate>) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { MapError, FormatError, std.sys.IoError } {
+    let aim = Aim { period: u.period, bounds: [] }
     let done = std.tasks.par_map(candidates, { c =>
         let o = kit.attempt(u, c)
-        let built: Option<Built> = if o is .Done(d) { .Some(kit.finish(d, u.period, [])) } else { .None }
+        let built: Option<Built> = if o is .Done(d) { .Some(kit.finish(d, aim)) } else { .None }
         (o, built)
     })
     for x in done {
@@ -373,12 +389,16 @@ priv fn Kit.refine(mut kit: Kit, mut p: Parts, move first: Whole) -> Whole needs
     // trying one again before something else changes.
     let changes: u64 = 0
     let failed: Vec<Option<u64>> = [.None for _ in p.units]
+    // Drafts are only sized if they're new or something changed. With several modules, the first sizing was for other periods.
+    let sized: Vec<Option<Sized>> = [.None for _ in p.units]
+    if p.units.len() == 1 { sized[0] = .Some(Sized { aim: Aim { period: p.units[0].period, bounds: [] }, built: p.units[0].built.clone() }) }
     kit.draft_late(mut p, now)?
     for _ in 0..ROUNDS {
         for k in 0..p.units.len() {
             if failed[k] == .Some(changes) { continue }
             let period = std.num.max(kit.options.period, now.delay * AMBITION)
-            let bounds = kit.bounds_at(mut now, p, k, period)
+            let aim = Aim { period, bounds: kit.bounds_at(mut now, p, k, period) }
+            let is_same = true
             // The uses of each module inside this one, over all uses of this one.
             let inside: Map<u64, Vec<u64>> = Map.new()
             for i in 0..now.linked.uses.len() {
@@ -390,13 +410,20 @@ priv fn Kit.refine(mut kit: Kit, mut p: Parts, move first: Whole) -> Whole needs
                 let c = now.linked.describe(now.timer, kit.model, uses, p.units[child].netlist(), p.units[child].edges)
                 let cell = own_cells.lookup((k, macro)) ?? kit.model.library.cells.len()
                 if cell == kit.model.library.cells.len() {
+                    is_same = false
                     own_cells.insert((k, macro), cell)
                     kit.model.library.cells.push(c)
-                } else { kit.model.library.cells[cell] = c }
+                } else if kit.model.library.cells[cell] != c {
+                    is_same = false
+                    kit.model.library.cells[cell] = c
+                }
                 for d in mut p.units[k].drafts { d.netlist.macros[macro].cell = cell }
             }
             let drafts = p.units[k].drafts
-            let built = kit.finish_all(drafts, period, bounds)
+            let built: Vec<Built> = if sized[k] is .Some(last) && is_same && last.aim == aim { last.built.clone() } else { [] }
+            assert built.len() <= drafts.len()
+            for b in kit.finish_all(drafts.slice(built.len(), drafts.len()), aim) { built.push(b.clone()) }
+            sized[k] = .Some(Sized { aim: move aim, built: built.clone() })
             let old = (p.units[k].built.clone(), p.units[k].best)
             // What's best for the module can be wrong for the design. Then a draft that knows nothing of arrivals may do.
             let choices = [best_of(built, period, kit.options.leakage_weight)].to_vec()
@@ -408,7 +435,7 @@ priv fn Kit.refine(mut kit: Kit, mut p: Parts, move first: Whole) -> Whole needs
             let kept = old.1
             for choice in choices {
                 p.units[k].best = choice
-                let aim = period
+                let target = period
                 for n in 1..TRIES + 1 {
                     let .Some(then) = kit.join(p.units, kit.options.period) else { break }
                     let (was, is) = (std.num.max(now.delay, kit.options.period), std.num.max(then.delay, kit.options.period))
@@ -421,8 +448,8 @@ priv fn Kit.refine(mut kit: Kit, mut p: Parts, move first: Whole) -> Whole needs
                     // One that's a little too slow is worth sizing again for a little less time.
                     let miss = is - was
                     if n == TRIES || miss <= 0.0 || miss > was * NEAR_MISS || then.price >= now.price { break }
-                    aim -= miss * 1.5
-                    p.units[k].built[choice] = kit.finish(p.units[k].drafts[choice], aim, kit.bounds_at(mut now, p, k, aim))
+                    target -= miss * 1.5
+                    p.units[k].built[choice] = kit.finish(p.units[k].drafts[choice], Aim { period: target, bounds: kit.bounds_at(mut now, p, k, target) })
                 }
             }
             p.units[k].best = kept
@@ -521,7 +548,7 @@ priv fn Kit.map_parts(mut kit: Kit, mut d: synth.ir.Design, original: synth.ir.D
             let u = before[k].clone()
             // The modules inside may have changed.
             if u.netlist().macros.any({ x => kit.model.library.cells[x.cell].is_module() }) {
-                u.built = kit.finish_all(u.drafts, period, [])
+                u.built = kit.finish_all(u.drafts, Aim { period, bounds: [] })
                 u.best = best_of(u.built, period, kit.options.leakage_weight)
             }
             out.units.push(move u)
