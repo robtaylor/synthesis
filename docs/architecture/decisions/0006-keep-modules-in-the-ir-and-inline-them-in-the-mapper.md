@@ -2,7 +2,7 @@
 
 **Status:** Accepted (2026-12-29).
 
-**Current architecture:** [IR](../ir.md), [importer](../importer.md) and [mapping](../mapping.md). Not implemented yet.
+**Current architecture:** [IR](../ir.md), [importer](../importer.md) and [mapping](../mapping.md). Implemented as described under [Modules](../mapping.md#modules).
 
 **TL;DR.** In the context of designs with many instances of the same module, facing engineers who want feedback soon after an edit, we chose to keep modules in the IR and let `synth map` decide which to inline, accepting that instances of a module share one implementation and that logic isn't optimized across the boundaries that stay.
 

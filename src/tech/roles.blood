@@ -68,6 +68,8 @@ pub enum Role {
     Physical
     /// Something with a function that isn't understood, and why.
     Unknown(str)
+    /// A module of the design that's mapped already. It isn't from the library.
+    Module
 }
 
 /// A half or full adder: which entries of `Role.Logic` are its outputs, and which of them are inverted.

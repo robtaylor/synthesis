@@ -2,16 +2,14 @@
 namespace synth.gate
 
 /// The load that slows an output down by `budget` ps, in fF.
-priv fn load_limit(m: synth.tech.Model, x: synth.tech.Match, budget: f64) -> f64 {
-    budget / std.num.max(m.library.cells[x.cell].resistance(x.output), 1.0e-6)
-}
+priv fn load_limit(resistance: f64, budget: f64) -> f64 { budget / std.num.max(resistance, 1.0e-6) }
 
 /// The smallest size that can drive the load within the budget, or else the strongest, and its limit.
 priv fn Family.size_for(f: Family, m: synth.tech.Model, load: f64, budget: f64) -> (u64, f64) {
     let best: u64 = 0
     let most: f64 = 0.0
     for k in 0..f.choices.len() {
-        let limit = load_limit(m, f.choices[k], budget)
+        let limit = load_limit(m.library.cells[f.choices[k].cell].resistance(f.choices[k].output), budget)
         if limit >= load { return (k, limit) }
         if limit > most {
             most = limit
@@ -102,10 +100,12 @@ pub fn Netlist.prepare(mut n: Netlist, m: synth.tech.Model, t: Timer, buffer: u6
     // Some models of macros give the same delay for any load, so a buffer's limit applies to those as well.
     let (_, most) = n.families[buffer].size_for(m, ALWAYS, budget)
     for (net, node) in n.macro_outputs(m) { p.finish(mut n, m, net, [node], most) }
-    let limit = load_limit(m, t.around.driver, budget)
     for port in 0..n.ports.len() {
         if !n.ports[port].is_input { continue }
-        for x in n.ports[port].nets.clone() { if !t.is_clock[x] { p.finish(mut n, m, x, [n.ports[port].node], limit) } }
+        for x in n.ports[port].nets.clone() {
+            if t.is_clock[x] { continue }
+            p.finish(mut n, m, x, [n.ports[port].node], load_limit(t.resistance(n, m, x), budget))
+        }
     }
 }
 

@@ -49,6 +49,7 @@ priv fn describe_role(c: Cell) -> str {
         .Memory => "memory"
         .Physical => "physical"
         .Unknown(why) => "unknown: $why"
+        .Module => "a module of the design"
     }
 }
 
