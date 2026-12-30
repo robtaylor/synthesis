@@ -339,9 +339,9 @@ pub fn Linked.describe(l: Linked, t: Timer, m: synth.tech.Model, uses: Vec<u64>,
                     if f < ALWAYS { fall = std.num.max(fall, t.around.period - f) }
                     continue
                 }
-                let is_made = t.is_made_in(u, net)
                 for j in 0..loads.len() {
-                    let w = if is_made { t.wave_at(n, m, net, inside + loads[j]) } else { t.waves[net] }
+                    // An output can come straight from an input. Then its driver is outside, and sees the load too.
+                    let w = t.wave_at(n, m, net, inside + loads[j])
                     waves[j] = waves[j].worst(t.agreed_wave(returning, net, w))
                 }
             }

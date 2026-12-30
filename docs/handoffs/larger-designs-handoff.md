@@ -8,7 +8,7 @@
 
 **Goal of this session:** map designs with many copies of a module without flattening them, at little cost in speed and area. This is WS3 of the [plan](../plans/larger-designs.md).
 
-**Next session should pick up:** WS4 or WS5 of the [plan](../plans/larger-designs.md), because the follow-ups below are small gains. Remapping before deciding what to inline was tried, and it made designs larger.
+**Next session should pick up:** WS5 of the [plan](../plans/larger-designs.md), which has started with the compute array of Gemmini. Compare it with Yosys, before and after routing. Follow-ups 1 and 2 come from there. Remapping before deciding what to inline was tried, and it made designs larger.
 
 **Verification command:**
 
@@ -39,19 +39,27 @@ A build that's refused leaves the old binary in place, so check for `ok: built`.
 
 ## Open follow-ups (priority-ordered)
 
-### 1. Limits for each use of a module (medium)
+### 1. See through modules that pass a signal on (medium)
+
+An output that comes straight from an input is one wire, but the parent treats it as two, so it sizes the driver and the buffers for the wrong load. While mapping the parent, connect whatever the output feeds to the net at the input, and leave the output pin open. The special cases for such outputs in `Linked.describe` and `Linked.bounds` can go then. The netlist proof has to accept open outputs. Measure with the Gemmini array, where the tiles pass on their control signals.
+
+### 2. Keep whole tiles on Gemmini (medium)
+
+`--keep-from 300` keeps processing elements and gets 811 ps, and keeping the tiles by name gets 622. The report says that the processing elements stay because inlining them would make 512 copies. But they'd go into two kinds of tile, so only two of each have to be mapped. Check how `Parts.copies` counts that, and why the tiles didn't stay.
+
+### 3. Limits for each use of a module (medium)
 
 `Linked.bounds` gives a module the worst arrival, limit and load over all its uses. With three or more uses in a row without registers, that asks for more than any one use needs, and the module gets larger than necessary. No design we measure has such a chain. Timing a module against each use, or each group of similar uses, would fix it. Try it on a design with a combinational chain of modules first.
 
-### 2. Buffers for critical pins of macros (small)
+### 4. Buffers for critical pins of macros (small)
 
 `Netlist.isolate` moves relaxed sinks of a critical net behind a buffer, but only sinks that are gates or registers. Pins of macros and kept modules stay where `prepare` put them.
 
-### 3. Proof of `ibex_ex_block` (medium)
+### 5. Proof of `ibex_ex_block` (medium)
 
 It's the only module of `ibex_core` without a proof. This belongs to WS6, with the other designs that have multipliers.
 
-### 4. Let `Condition.implies` look inside `!(x & y)` (small)
+### 6. Let `Condition.implies` look inside `!(x & y)` (small)
 
 `excludes` does since #9, but `implies` and `ReadUse.ignores` still take it as one item. That can cost a register or a macro. One function that says whether a condition forces a literal could serve all three.
 
@@ -75,6 +83,6 @@ It's the only module of `ibex_core` without a proof. This belongs to WS6, with t
 
 ## Migration note
 
-- Follow-ups 1 and 2 go to WS3 in `docs/plans/larger-designs.md`, unless they're done. Follow-up 4 goes to WS2.
+- Follow-ups 1 to 4 go to WS3 in `docs/plans/larger-designs.md`, unless they're done. Follow-up 6 goes to WS2.
 - The first four points of critical context go to the sections "Tests" and "Modules" of `docs/architecture/mapping.md`.
 - Then `git rm docs/handoffs/larger-designs-handoff.md` in the same commit.
