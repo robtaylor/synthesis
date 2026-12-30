@@ -9,7 +9,8 @@ netlists. Both tools get the same clock period, which
 is well below the delay of either netlist before placement. The flow stops working on timing once the clock is
 met, so a run that meets it says nothing about how fast the netlist can be, and counts as an error.
 With --equal-speed, our netlists are the ones that only aimed for the speed of Yosys, to compare area.
-The delay is the period minus the worst setup slack. Times are in ps.
+The delay is the period minus the worst setup slack. Paths from and to ports are right only if the clock tree takes about
+as long as `--latency` says. The delay between registers doesn't depend on that. Times are in ps.
 """
 
 import argparse
@@ -80,17 +81,17 @@ def summarize(
     }
 
 
-def constraints(platform: Platform, summary: dict, period: float) -> str:
+def constraints(platform: Platform, summary: dict, period: float, latency: float) -> str:
     clocks = summary["clocks"]
     load = summary["load"]
     if platform.capacitance != 1:
         load = f"{float(load) / platform.capacitance:.6g}"
-    lines = [f"create_clock -name io -period {period}", f"set_clock_latency {platform.latency} [get_clocks io]"]
+    lines = [f"create_clock -name io -period {period}", f"set_clock_latency {latency} [get_clocks io]"]
     inputs = "[all_inputs]"
     if clocks:
         lines += [
             f"create_clock -name c -period {period} [get_ports {{{' '.join(clocks)}}}]",
-            f"set_clock_latency {platform.latency} [get_clocks c]",
+            f"set_clock_latency {latency} [get_clocks c]",
         ]
         inputs = "[all_inputs -no_clocks]"
     return "\n".join(
@@ -137,7 +138,7 @@ export GPL_RANDOM_SEED = {seed}
 export GRT_SEED = {seed}
 export OR_SEED = {seed}
 {platform.settings}{views if macros else ""}""",
-        "constraint.sdc": constraints(platform, summary, period),
+        "constraint.sdc": constraints(platform, summary, period, options.latency or platform.latency),
         "netlist.v": (design / netlists[seed % len(netlists)]).read_text(),
     }
     same = work.exists() and all((work / n).exists() and (work / n).read_text() == t for n, t in inputs.items())
@@ -171,7 +172,9 @@ export OR_SEED = {seed}
     area = metrics["finish__design__instance__area__stdcell"]
     if platform.counts_fill:
         area -= metrics["finish__design__instance__area__class:other"]
-    return {"delay": period - slack, "area": area}
+    # Between registers, the real clock tree counts at both ends, so the assumed latency makes no difference.
+    fastest = metrics.get("finish__timing__fmax__clock:c")
+    return {"delay": period - slack, "area": area, "inside": 1e12 / fastest if fastest else 0.0}
 
 
 def spread(values: list[float]) -> str:
@@ -194,6 +197,11 @@ def add_options(parser: argparse.ArgumentParser) -> None:
     )
     parser.add_argument("--cores", type=int, default=2, help="how many each run may use")
     parser.add_argument("--seconds", type=int, default=3000, help="how long each run may take")
+    parser.add_argument(
+        "--latency",
+        type=float,
+        help="how long the clock takes to the registers. Large designs need more than the default",
+    )
     parser.add_argument("--image", default="openroad/orfs:latest")
     parser.add_argument("--only", nargs="*", default=[], help="modules to route, instead of all of them")
 
@@ -234,12 +242,15 @@ def main() -> int:
                     print(f"{top} {tool}: {error}")
             if not all(results.values()):
                 continue
-            delays, areas = ({t: [r[k] for r in rs] for t, rs in results.items()} for k in ("delay", "area"))
+            delays, areas, inside = (
+                {t: [r[k] for r in rs] for t, rs in results.items()} for k in ("delay", "area", "inside")
+            )
             ratios = [statistics.median(x["ours"]) / statistics.median(x["yosys"]) for x in (delays, areas)]
             is_clear = any(clearly_faster(delays[x], delays[y]) for x, y in (TOOLS, TOOLS[::-1]))
             print(
                 f"{top:24} delay {spread(delays['ours'])} | {spread(delays['yosys'])} | {ratios[0]:.3f}"
-                f"{' ' if is_clear else '~'} area {spread(areas['ours'])} | {spread(areas['yosys'])} | {ratios[1]:.3f}",
+                f"{' ' if is_clear else '~'} area {spread(areas['ours'])} | {spread(areas['yosys'])} | {ratios[1]:.3f}"
+                f" between registers {spread(inside['ours'])} | {spread(inside['yosys'])}",
                 flush=True,
             )
     return int(failed)
