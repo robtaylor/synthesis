@@ -10,7 +10,7 @@
 
 **Next session should pick up:** follow-up 12, which should bring the area of the small NVDLA below that of Yosys, and then routing it (WS5). It's compared with Yosys and mostly proved, with results in the [plan](../plans/larger-designs.md). Follow-ups 11 and 13 are about its run time and the rest of the proof. The rest of Gemmini was dropped on 2026-12-31, because LogikBench has better designs with memories and controllers.
 
-**State on 2026-12-31:** #33 to #39 are merged. #40 is on the branch `same-registers`. Before it's merged, it needs a new `results.json` (`check_results.py --update`), and the small NVDLA mapped again for the plan. The first run, with a bug in the search that's fixed now, got 182,766 of area with 154,271 register bits.
+**State on 2026-12-31:** #33 to #39 are merged. #40 is on the branch `same-registers`.
 
 **Verification command:**
 
