@@ -191,27 +191,48 @@ priv fn Timer.is_made_in(t: Timer, u: Use, net: u64) -> bool {
     if t.launches[net] is .Some(from) { is_within(from.0, u.macros) } else { false }
 }
 
-/// Where a net on a path that comes back is taken to switch, between its arrival and its limit. The agreed time has to
-/// be a fixed mix of the two: then the netlist as it is fits, and if each part of a path keeps to the agreed times, the
-/// whole path meets its limit. That's per use. With three or more uses in a row, the worst over all of them asks for more
-/// than any one needs.
-const SPLIT: f64 = 0.5
+/// Where a net on a path that comes back is taken to switch, between its arrival at 0 and its limit at 1. If each part of a
+/// path keeps to the agreed times, the whole path meets its limit. And the netlist as it is has to fit.
+@derive(Copy)
+priv enum Split {
+    /// In the middle. With three or more uses of a module in a row, those in between get no time to spare.
+    Half
+    /// As far as the net is along its slowest path. That spreads the spare time evenly over the path.
+    Even
+}
 
 /// How much later an edge could come, or 0 if it never comes or nothing waits for it.
 priv fn room(arrival: f64, limit: f64) -> f64 { if arrival <= NEVER || limit >= ALWAYS { 0.0 } else { limit - arrival } }
 
+/// Where an edge is taken to come, between its arrival at 0 and its limit at 1.
+priv fn Split.share(s: Split, arrival: f64, limit: f64, period: f64) -> f64 {
+    if s is .Half { return 0.5 }
+    let path = period - room(arrival, limit)
+    // It has no length to go by.
+    if path <= 0.0 { return 0.5 }
+    std.num.min(std.num.max(arrival / path, 0.0), 1.0)
+}
+
+/// Those places for both edges of a net.
+priv fn Timer.shares(t: Timer, split: Split, net: u64) -> (f64, f64) {
+    let w = t.waves[net]
+    (split.share(w.rise, t.rise_limit[net], t.around.period), split.share(w.fall, t.fall_limit[net], t.around.period))
+}
+
 /// A wave on a net, moved to the agreed time if the net is one of `returning`.
-priv fn Timer.agreed_wave(t: Timer, returning: Vec<bool>, net: u64, w: Wave) -> Wave {
+priv fn Timer.agreed_wave(t: Timer, returning: Vec<bool>, split: Split, net: u64, w: Wave) -> Wave {
     if returning.is_empty() || !returning[net] { return w }
     let own = t.waves[net]
-    Wave { rise: w.rise + SPLIT * room(own.rise, t.rise_limit[net]), fall: w.fall + SPLIT * room(own.fall, t.fall_limit[net]), ..w }
+    let (rise, fall) = t.shares(split, net)
+    Wave { rise: w.rise + rise * room(own.rise, t.rise_limit[net]), fall: w.fall + fall * room(own.fall, t.fall_limit[net]), ..w }
 }
 
 /// Limits for the edges of a net, moved to the agreed time if the net is one of `returning`.
-priv fn Timer.agreed_limits(t: Timer, returning: Vec<bool>, net: u64, limits: (f64, f64)) -> (f64, f64) {
+priv fn Timer.agreed_limits(t: Timer, returning: Vec<bool>, split: Split, net: u64, limits: (f64, f64)) -> (f64, f64) {
     if returning.is_empty() || !returning[net] { return limits }
     let w = t.waves[net]
-    (limits.0 - (1.0 - SPLIT) * room(w.rise, limits.0), limits.1 - (1.0 - SPLIT) * room(w.fall, limits.1))
+    let (rise, fall) = t.shares(split, net)
+    (limits.0 - (1.0 - rise) * room(w.rise, limits.0), limits.1 - (1.0 - fall) * room(w.fall, limits.1))
 }
 
 /// The nets that a use of a module drives and that go straight back to its own inputs, with the load of those inputs.
@@ -263,14 +284,41 @@ pub fn Linked.returning(l: Linked, t: Timer, unit: u64) -> Vec<bool> {
     out
 }
 
-/// What the ports of a module see, at worst over all its uses.
-pub fn Linked.bounds(l: Linked, t: Timer, m: synth.tech.Model, unit: u64) -> Vec<Vec<Bound>> {
+/// The use of a module whose inputs have the least slack, if it has several uses and a path comes back to it. If the path
+/// goes from use to use, the worst over all of them combines late arrivals of one with early limits of another, which no
+/// use really has.
+pub fn Linked.critical_use(l: Linked, t: Timer, unit: u64) -> Option<u64> {
+    let uses: Vec<u64> = [k for k in 0..l.uses.len() if l.uses[k].unit == unit]
+    if uses.len() < 2 || !l.returning(t, unit).any({ x => x }) { return .None }
+    let (least, out) = (ALWAYS, uses[0])
+    for k in uses {
+        for p in l.ports[unit] {
+            if !p.is_input { continue }
+            for x in p.nets {
+                let net = l.uses[k].nets[x]
+                if t.is_clock[net] { continue }
+                let slack = t.slack(net)
+                if slack < least {
+                    least = slack
+                    out = k
+                }
+            }
+        }
+    }
+    .Some(out)
+}
+
+/// What the ports of a module see, at worst over all its uses, or only at the one that `only` gives. Then the spare
+/// time is spread evenly over the path, because no other use has to fit the same times.
+pub fn Linked.bounds(l: Linked, t: Timer, m: synth.tech.Model, unit: u64, only: Option<u64>) -> Vec<Vec<Bound>> {
     let returning = l.returning(t, unit)
+    let split: Split = if only is .None { .Half } else { .Even }
     let ports = l.ports[unit]
     let nothing = Bound { wave: STILL, at_load: 0.0, resistance: 0.0, load: 0.0, rise_limit: ALWAYS, fall_limit: ALWAYS, outside: 0 }
     let out: Vec<Vec<Bound>> = [[nothing.clone() for _ in p.nets] for p in ports]
-    for u in l.uses {
-        if u.unit != unit { continue }
+    for at in 0..l.uses.len() {
+        let u = l.uses[at]
+        if u.unit != unit || (only is .Some(x) && x != at) { continue }
         // The first output on each net. Its place stays the same when the design is linked again, unlike the net.
         let first: Map<u64, u64> = Map.new()
         let back = l.straight_back(t, u)
@@ -280,7 +328,7 @@ pub fn Linked.bounds(l: Linked, t: Timer, m: synth.tech.Model, unit: u64) -> Vec
                 let net = u.nets[ports[k].nets[b]]
                 let x = out[k][b].clone()
                 if ports[k].is_input {
-                    x.wave = x.wave.worst(t.agreed_wave(returning, net, t.waves[net]))
+                    x.wave = x.wave.worst(t.agreed_wave(returning, split, net, t.waves[net]))
                     x.at_load = l.port_loads[unit][place]
                     x.resistance = std.num.max(x.resistance, t.resistance(l.netlist, m, net))
                 } else if t.is_made_in(u, net) {
@@ -288,7 +336,7 @@ pub fn Linked.bounds(l: Linked, t: Timer, m: synth.tech.Model, unit: u64) -> Vec
                     // The timer's limits also count what the module itself has on the net, not only what's behind its inputs.
                     // The module meets those anyway, unless it's too slow.
                     let limits = if own is .Some(_) && !t.is_clock[net] { (t.rise_limit[net], t.fall_limit[net]) } else { t.limits_from(l.netlist, m, u, net, t.waves[net], false) }
-                    let (rise, fall) = t.agreed_limits(returning, net, limits)
+                    let (rise, fall) = t.agreed_limits(returning, split, net, limits)
                     x.load = std.num.max(x.load, t.load_outside(l.netlist, m, u, net) + (own ?? 0.0))
                     x.outside = first.lookup(net) ?? place
                     first.insert(net, x.outside)
@@ -406,7 +454,7 @@ pub fn Linked.describe(l: Linked, t: Timer, m: synth.tech.Model, uses: Vec<u64>,
                     for j in 0..slews.len() {
                         // The parent can only save gates in front of a pin if it knows what a slow edge costs behind it.
                         let w = Wave { rise_slew: slews[j], fall_slew: slews[j], ..t.waves[net] }
-                        let (r, f) = t.agreed_limits(returning, net, t.limits_from(n, m, u, net, w, true))
+                        let (r, f) = t.agreed_limits(returning, .Half, net, t.limits_from(n, m, u, net, w, true))
                         if r < ALWAYS { rise[j] = std.num.max(rise[j], t.around.period - r) }
                         if f < ALWAYS { fall[j] = std.num.max(fall[j], t.around.period - f) }
                     }
@@ -415,7 +463,7 @@ pub fn Linked.describe(l: Linked, t: Timer, m: synth.tech.Model, uses: Vec<u64>,
                 for j in 0..loads.len() {
                     // An output can come straight from an input. Then its driver is outside, and sees the load too.
                     let w = t.wave_at(n, m, net, own_load + loads[j])
-                    waves[j] = waves[j].worst(t.agreed_wave(returning, net, w))
+                    waves[j] = waves[j].worst(t.agreed_wave(returning, .Half, net, w))
                 }
             }
             if edges[k] is .None {

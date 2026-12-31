@@ -436,8 +436,10 @@ const EXCHANGE: u64 = 4
 
 /// What a module sees when the design has to meet `period`. The ports of the top only see the usual surroundings.
 /// The modules inside it get cells with their times in the design, and the second result says whether those are as before.
+/// With `only`, the module sees what's around that use of it, instead of the worst over all of them. The
+/// modules inside it are still described for all uses.
 /// `own_cells` has the cell for each macro that's a module, by unit and macro, because each one has its own timing.
-priv fn Kit.look_around(mut kit: Kit, mut w: Whole, mut p: Parts, k: u64, period: f64, mut own_cells: Map<(u64, u64), u64>) -> (Aim, bool) {
+priv fn Kit.look_around(mut kit: Kit, mut w: Whole, mut p: Parts, k: u64, period: f64, mut own_cells: Map<(u64, u64), u64>, only: Option<u64>) -> (Aim, bool) {
     w.timer.set_period(w.linked.netlist, kit.model, period)
     // The uses of each module inside this one, over all uses of this one.
     let inside: Map<u64, Vec<u64>> = Map.new()
@@ -461,7 +463,7 @@ priv fn Kit.look_around(mut kit: Kit, mut w: Whole, mut p: Parts, k: u64, period
         }
         for d in mut p.units[k].drafts { d.netlist.macros[macro].cell = cell }
     }
-    (Aim { period, bounds: if k + 1 == p.units.len() { [] } else { w.linked.bounds(w.timer, kit.model, k) } }, is_same)
+    (Aim { period, bounds: if k + 1 == p.units.len() { [] } else { w.linked.bounds(w.timer, kit.model, k, only) } }, is_same)
 }
 
 /// Drafts each module again for when its inputs really arrive.
@@ -511,56 +513,62 @@ priv fn Kit.refine(mut kit: Kit, mut p: Parts, move first: Whole) -> Whole needs
             for k in 0..p.units.len() {
                 if failed[k] == .Some(changes) { continue }
                 let period = std.num.max(kit.options.period, now.delay * ambition)
-                let (aim, is_same) = kit.look_around(mut now, mut p, k, period, mut own_cells)
-                let drafts = p.units[k].drafts
-                let built: Vec<Built> = if sized[k] is .Some(last) && is_same && last.aim == aim { last.built.clone() } else { [] }
-                assert built.len() <= drafts.len()
-                for b in kit.finish_all(drafts.slice(built.len(), drafts.len()), aim) { built.push(b.clone()) }
-                sized[k] = .Some(Sized { aim: move aim, built: built.clone() })
-                let old = (p.units[k].built.clone(), p.units[k].best)
-                // What's best for the module can be wrong for the design. Then a draft that knows nothing of arrivals may do.
-                let choices = [best_of(built, period, kit.options.leakage_weight)].to_vec()
-                let plain: Vec<u64> = [j for j in 0..drafts.len() if drafts[j].way.arrivals.is_empty()]
-                let second = plain[best_of([built[j].clone() for j in plain], period, kit.options.leakage_weight)]
-                if second != choices[0] { choices.push(second) }
-                p.units[k].built = move built
-                let is_better = false
-                let kept = old.1
-                for choice in choices {
-                    p.units[k].best = choice
-                    let target = period
-                    for n in 1..TRIES + 1 {
-                        let .Some(then) = kit.join(p.units, kit.options.period) else { break }
-                        let (was, is) = (std.num.max(now.delay, kit.options.period), std.num.max(then.delay, kit.options.period))
-                        // This includes designs that aren't kept because they're slower.
-                        if explores && then.score() < best_score {
-                            best_score = then.score()
-                            best_units = [(u.built.clone(), u.best) for u in p.units]
+                let tried = changes
+                // The whole design decides whether what suits the critical use will do for the others too.
+                for is_narrow in [false, true] {
+                    let only: Option<u64> = if is_narrow { now.linked.critical_use(now.timer, k) } else { .None }
+                    if is_narrow && only is .None { break }
+                    let (aim, is_same) = kit.look_around(mut now, mut p, k, period, mut own_cells, only)
+                    let drafts = p.units[k].drafts
+                    let built: Vec<Built> = if sized[k] is .Some(last) && is_same && last.aim == aim { last.built.clone() } else { [] }
+                    assert built.len() <= drafts.len()
+                    for b in kit.finish_all(drafts.slice(built.len(), drafts.len()), aim) { built.push(b.clone()) }
+                    sized[k] = .Some(Sized { aim: move aim, built: built.clone() })
+                    let old = (p.units[k].built.clone(), p.units[k].best)
+                    // What's best for the module can be wrong for the design. Then a draft that knows nothing of arrivals may do.
+                    let choices = [best_of(built, period, kit.options.leakage_weight)].to_vec()
+                    let plain: Vec<u64> = [j for j in 0..drafts.len() if drafts[j].way.arrivals.is_empty()]
+                    let second = plain[best_of([built[j].clone() for j in plain], period, kit.options.leakage_weight)]
+                    if second != choices[0] { choices.push(second) }
+                    p.units[k].built = move built
+                    let is_better = false
+                    let kept = old.1
+                    for choice in choices {
+                        p.units[k].best = choice
+                        let target = period
+                        for n in 1..TRIES + 1 {
+                            let .Some(then) = kit.join(p.units, kit.options.period) else { break }
+                            let (was, is) = (std.num.max(now.delay, kit.options.period), std.num.max(then.delay, kit.options.period))
+                            // This includes designs that aren't kept because they're slower.
+                            if explores && then.score() < best_score {
+                                best_score = then.score()
+                                best_units = [(u.built.clone(), u.best) for u in p.units]
+                            }
+                            // The second time around, speed has to be worth its price.
+                            let is_faster = is < was * 0.9999 && (kit.options.period > 0.0 || explores || then.score() < now.score())
+                            if is_faster || (is <= was && then.price < now.price) {
+                                now = move then
+                                is_better = true
+                                kept = choice
+                                break
+                            }
+                            // One that's a little too slow is worth sizing again for a little less time.
+                            let miss = is - was
+                            if n == TRIES || miss <= 0.0 || miss > was * NEAR_MISS || then.price >= now.price { break }
+                            target -= miss * 1.5
+                            let (closer, is_still) = kit.look_around(mut now, mut p, k, target, mut own_cells, only)
+                            // The others were sized for other times of the modules inside.
+                            if !is_still { sized[k] = .None }
+                            p.units[k].built[choice] = kit.finish(p.units[k].drafts[choice], closer)
                         }
-                        // The second time around, speed has to be worth its price.
-                        let is_faster = is < was * 0.9999 && (kit.options.period > 0.0 || explores || then.score() < now.score())
-                        if is_faster || (is <= was && then.price < now.price) {
-                            now = move then
-                            is_better = true
-                            kept = choice
-                            break
-                        }
-                        // One that's a little too slow is worth sizing again for a little less time.
-                        let miss = is - was
-                        if n == TRIES || miss <= 0.0 || miss > was * NEAR_MISS || then.price >= now.price { break }
-                        target -= miss * 1.5
-                        let (closer, is_still) = kit.look_around(mut now, mut p, k, target, mut own_cells)
-                        // The others were sized for other times of the modules inside.
-                        if !is_still { sized[k] = .None }
-                        p.units[k].built[choice] = kit.finish(p.units[k].drafts[choice], closer)
+                    }
+                    p.units[k].best = kept
+                    if is_better { changes += 1 } else {
+                        p.units[k].built = old.0
+                        p.units[k].best = old.1
                     }
                 }
-                p.units[k].best = kept
-                if is_better { changes += 1 } else {
-                    p.units[k].built = old.0
-                    p.units[k].best = old.1
-                    failed[k] = .Some(changes)
-                }
+                if changes == tried { failed[k] = .Some(changes) }
             }
             if changes == before { break }
         }
