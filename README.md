@@ -2,7 +2,13 @@
 
 An experimental RTL synthesis tool for ASICs, meant for open-source flows that give RTL engineers feedback.
 
-**This is an early prototype.** It takes one SystemVerilog module to a sized netlist of standard cells, using ABC for part of the work. Hierarchy is flattened unless you ask to [keep it](docs/architecture/mapping.md#modules), memories are built from flops unless a RAM macro is instantiated or [described](docs/architecture/mapping.md#choosing-ram-macros), and timing ignores wires. Small modules have been [compared with Yosys after place and route](docs/plans/archive/first-prototype.md).
+**This is an early prototype.** It takes a SystemVerilog design to a sized netlist of standard cells, using ABC for part of the work:
+
+- **Hierarchy** is flattened unless you ask to [keep it](docs/architecture/mapping.md#modules). Kept modules are mapped separately, but timed and sized together.
+- **Memories** are built from flops, unless a RAM macro is instantiated or [described](docs/architecture/mapping.md#choosing-ram-macros).
+- **Timing** ignores wires.
+
+The largest design so far is the compute array of Gemmini, with about half a million cells. We routed it on ASAP7 next to the fastest netlist from Yosys, and [ours was 23% faster with 35% less area](docs/plans/larger-designs.md). That's one run of each. Small modules were [compared the same way](docs/plans/archive/first-prototype.md), with several runs of each.
 
 The plan rests on three ideas:
 
@@ -28,6 +34,7 @@ The prototype is written in [Blood](https://blood-lang.org), a pre-alpha languag
 ```sh
 mkdir -p build
 blood test
+blood lint
 blood build synth.main -o build/synth
 build/synth check tests/ir/mac.ir
 ```
@@ -68,6 +75,15 @@ Mapping needs [ABC](https://github.com/berkeley-abc/abc). It writes a Verilog ne
 build/synth map --abc abc my_module.ir my_module.v my_library.lib
 ```
 
+By default, the result is as fast as possible. `--period` sets a clock period in ps to aim for, and saves area. To keep modules, import the design with its hierarchy, and say what to keep:
+
+```sh
+build/importer/synth-import design.sv --top my_module --best-effort-hierarchy --ir-output my_module.ir
+build/synth map --abc abc --period 800 --keep-levels 1 my_module.ir my_module.v my_library.lib
+```
+
+`build/synth` without arguments lists all commands and options.
+
 Its checks need the importer, ABC, Yosys and Icarus Verilog:
 
 ```sh
@@ -75,6 +91,8 @@ python3 tests/gate/check_netlists.py build/importer/synth-import build/synth abc
 python3 tests/gate/check_rams.py build/importer/synth-import build/synth abc my_library.lib
 python3 tests/gate/check_origins.py build/synth abc my_library.lib --ir my_module.ir
 ```
+
+On each pull request, CI proves netlists, and compares delay and area with [stored results](tests/gate/results.json) of ours and [of Yosys](tests/gate/yosys.json). It also times the mapper next to the version before. `check_results.py` in `tests/gate` makes the same comparison of delay and area locally. `compare_yosys.py` and `route.py` compare with Yosys in more depth, before and after place and route.
 
 ## Licence
 
