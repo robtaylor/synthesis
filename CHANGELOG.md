@@ -15,3 +15,6 @@ for how a release is cut.
 - `synth-import`, which turns SystemVerilog into IR.
 - A technology model that reads Liberty files, with `synth cells` and `synth delays` to query it.
 - `synth map`, which turns IR into a buffered and sized Verilog netlist whose cells name their RTL lines.
+- Memories, built from flops or from RAM macros that the RTL instantiates or that are described with `--rams`.
+- `synth map --keep`, `--keep-levels` and `--keep-from`, which map modules separately and time them together.
+- CI, which proves netlists and compares delay, area and run time with earlier versions and Yosys.
