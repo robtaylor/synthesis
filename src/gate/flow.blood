@@ -443,23 +443,53 @@ priv struct Whole {
 }
 
 /// Weighs speed against price. Less is better.
-priv fn Whole.score(w: Whole) -> f64 {
-    let score = w.price
-    for _ in 0..EXCHANGE { score *= w.delay / 100.0 }
+priv fn Whole.score(w: Whole) -> f64 { score_of(w.price, w.delay) }
+
+priv fn score_of(price: f64, delay: f64) -> f64 {
+    let score = price
+    for _ in 0..EXCHANGE { score *= delay / 100.0 }
     score
 }
 
 priv fn Kit.surroundings(kit: Kit, period: f64) -> Surroundings { Surroundings { driver: kit.driver.clone(), load: kit.load, period, bounds: [] } }
 
 /// Links the modules and times them, or gives `.None` if they form a loop. The last one is the top.
-priv fn Kit.join(kit: Kit, units: Vec<Unit>, period: f64) -> Option<Whole> {
+priv fn Kit.join(kit: Kit, units: Vec<Unit>, period: f64, goal: Option<Goal>) -> Option<Whole> {
     let netlists: Vec<view Netlist> = [units[k].netlist() for k in 0..units.len()]
     let linked = link(netlists, kit.model)
     let timer = Timer.new(linked.netlist, kit.model, kit.surroundings(period))
     if timer.has_loop(linked.netlist) { return .None }
-    timer.update(linked.netlist, kit.model)
+    timer.update_waves(linked.netlist, kit.model)
     let price = price(linked.netlist.area(kit.model), linked.netlist.leakage(kit.model), kit.options.leakage_weight)
-    .Some(Whole { delay: period - timer.worst, linked, timer, price })
+    let about = period - timer.worst_end(linked.netlist, kit.model)
+    let least = about - ROUNDING * std.num.max(about.abs(), 1.0)
+    if goal is .Some(g) && !g.may_do(price, least, period) { return .None }
+    timer.update_limits(linked.netlist, kit.model)
+    let delay = period - timer.worst
+    assert delay >= least && delay <= 2.0 * about - least
+    .Some(Whole { delay, linked, timer, price })
+}
+
+/// Far more than what rounding can do to a delay.
+const ROUNDING: f64 = 1.0e-6
+
+/// What a changed design has to do to be of any use. Finding out is much faster than timing it completely.
+@derive(Copy)
+priv struct Goal {
+    delay: f64
+    price: f64
+    /// Whether one that's only a little too slow can still be made faster.
+    can_retry: bool
+    /// The score to beat, if that's enough.
+    score: Option<f64>
+}
+
+/// `least` is no more than the real delay.
+priv fn Goal.may_do(g: Goal, price: f64, least: f64, period: f64) -> bool {
+    let (was, is) = (std.num.max(g.delay, period), std.num.max(least, period))
+    if is < was * 0.9999 || (is <= was && price < g.price) { return true }
+    if g.can_retry && price < g.price && is - was <= was * NEAR_MISS { return true }
+    if g.score is .Some(best) { score_of(price, least) < best } else { false }
 }
 
 /// How much logic can be copied to get modules out of the way of slow paths, compared with the whole design when each
@@ -588,7 +618,8 @@ priv fn Kit.refine(mut kit: Kit, mut p: Parts, move first: Whole) -> Whole needs
                         p.units[k].best = choice
                         let target = period
                         for n in 1..TRIES + 1 {
-                            let .Some(then) = kit.join(p.units, kit.options.period) else { break }
+                            let goal = Goal { delay: now.delay, price: now.price, can_retry: n < TRIES, score: if explores { .Some(best_score) } else { .None } }
+                            let .Some(then) = kit.join(p.units, kit.options.period, .Some(goal)) else { break }
                             let (was, is) = (std.num.max(now.delay, kit.options.period), std.num.max(then.delay, kit.options.period))
                             // This includes designs that aren't kept because they're slower.
                             if explores && then.score() < best_score {
@@ -635,7 +666,7 @@ priv fn Kit.refine(mut kit: Kit, mut p: Parts, move first: Whole) -> Whole needs
                 sized[k] = .None
             }
             // They were joined before, so they form no loop.
-            let .Some(then) = kit.join(p.units, kit.options.period) else { assert false }
+            let .Some(then) = kit.join(p.units, kit.options.period, .None) else { assert false }
             now = move then
         }
     }
@@ -821,7 +852,7 @@ priv fn Kit.map_parts(mut kit: Kit, mut d: synth.ir.Design, job: Job, hierarchy:
                 .Ok(.Kept(u)) => {
                     out.units.push(move u)
                     if x.is_top { break }
-                    let whole = kit.join(out.units, kit.options.period) ?? (return .None)
+                    let whole = kit.join(out.units, kit.options.period, .None) ?? (return .None)
                     let last = out.units[out.units.len() - 1]
                     let c = whole.linked.describe(whole.timer, kit.model, [0], last.netlist(), last.edges, [])
                     // Netlists refer to a module by the place of its cell, so that never changes.
@@ -853,7 +884,7 @@ priv fn Kit.map_all(mut kit: Kit, mut d: synth.ir.Design, original: synth.ir.Des
     loop {
         let parts = kit.map_parts(mut d, job, hierarchy, mut notes)? ?? (return .None)
         let top = parts.units.len() - 1
-        let whole = kit.join(parts.units, kit.options.period) ?? (return .None)
+        let whole = kit.join(parts.units, kit.options.period, .None) ?? (return .None)
         let crossed = whole.linked.crossed(whole.timer, kit.options.period)
         let left = spare ?? 0.0
         if spare is .None {

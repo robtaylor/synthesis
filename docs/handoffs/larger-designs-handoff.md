@@ -10,7 +10,7 @@
 
 **Next session should pick up:** the run time of `Kit.refine` on the small NVDLA (follow-up 11), and then its proof, a comparison with Yosys and routing (WS5). The rest of Gemmini was dropped on 2026-12-31, because LogikBench has better designs with memories and controllers.
 
-**State on 2026-12-31:** #33 to #36 are merged. The branch `memory` becomes #37. Its last changes came from a review, and still need to show the same NVDLA netlist as before them.
+**State on 2026-12-31:** #33 to #37 are merged. The branch `refine-speed` is for follow-up 11.
 
 **Verification command:**
 
@@ -143,9 +143,12 @@ These are single runs, partly with other jobs next to them.
 
 ### 11. Large designs: run time and memory (in progress)
 
-The small NVDLA has 849,745 cells. It took 45 GB at first, because `recover.blood` kept a bit for each input of each signal, and `refine` had three copies of all candidates of all modules. Now it's 11 GB, with the same netlist. The highest point is in `refine`, while it sizes the candidates of the top module.
+The small NVDLA has 849,745 cells. It took 45 GB at first, because `recover.blood` kept a bit for each input of each signal, and `refine` had three copies of all candidates of all modules. Now it's 9.6 GB, with the same netlist. The highest point is in `refine`, while it sizes the candidates of the top module.
 
-- **Time:** 20 minutes in quick mode. `refine` takes about half of it, mostly on one core, because each try links and times the whole design again.
+- **Time:** 17 to 20 minutes in quick mode, from a filled cache. `refine` takes about half of it, mostly on one core, because each try links and times the whole design again. In a profile of `refine`, `join` takes 80%: 29% is `Timer.update_limits`, 26% `Timer.wave_at`, 14% `Timer.connect` and 8% `link`. Three ways to make it faster with the same netlists, in this order:
+  1. Skip `update_limits` for tries that are clearly too slow, because the ends of paths already tell the delay. The full timing is still needed if a try is kept, is a near miss, or may have the best score. Near misses use the exact delay for the next target. A minimum over ends can differ from `worst` in the last digits, so leave a margin.
+  2. Work through the cells in both passes level by level, on all cores. Loads are added up in a fixed order, and minimum and maximum don't depend on the order, so the results stay exact.
+  3. Take the waves of cells from the design before the try, if their inputs and load are the same.
 - **Memory:** each cell has its own list of up to 24 origins, in every candidate. Sharing those lists should help.
 - **CI** reports the peak memory of the mapper in the speed job, next to that of the version before.
 - **Tried and dropped: inlining only one module of a combinational loop,** instead of flattening the whole design. It works, but no design that we have forms such a loop. NVDLA was only thought to.
