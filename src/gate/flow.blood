@@ -457,14 +457,16 @@ priv fn Kit.surroundings(kit: Kit, period: f64) -> Surroundings { Surroundings {
 priv fn Kit.join(kit: Kit, units: Vec<Unit>, period: f64, goal: Option<Goal>) -> Option<Whole> needs { std.tasks.Tasks } {
     let netlists: Vec<view Netlist> = [units[k].netlist() for k in 0..units.len()]
     let linked = link(netlists, kit.model)
+    let price = price(linked.netlist.area(kit.model), linked.netlist.leakage(kit.model), kit.options.leakage_weight)
+    // The price alone can be enough to tell.
+    if goal is .Some(g) && !g.may_do(price, 0.0, period) { return .None }
     let timer = Timer.new(linked.netlist, kit.model, kit.surroundings(period))
     if timer.has_loop(linked.netlist) { return .None }
     timer.update_waves_together(linked.netlist, kit.model)
-    let price = price(linked.netlist.area(kit.model), linked.netlist.leakage(kit.model), kit.options.leakage_weight)
     let about = period - timer.worst_end(linked.netlist, kit.model)
     let least = about - ROUNDING * std.num.max(about.abs(), 1.0)
     if goal is .Some(g) && !g.may_do(price, least, period) { return .None }
-    timer.update_limits(linked.netlist, kit.model)
+    timer.update_limits_together(linked.netlist, kit.model)
     let delay = period - timer.worst
     assert delay >= least && delay <= 2.0 * about - least
     .Some(Whole { delay, linked, timer, price })
@@ -484,11 +486,18 @@ priv struct Goal {
     score: Option<f64>
 }
 
-/// `least` is no more than the real delay.
+/// Whether a design should be kept. Speed has to be worth its price, except with a period or while finding out what it costs.
+priv fn Goal.is_met(g: Goal, price: f64, delay: f64, period: f64) -> bool {
+    let (was, is) = (std.num.max(g.delay, period), std.num.max(delay, period))
+    let is_faster = is < was * 0.9999 && (period > 0.0 || g.score is .Some(_) || score_of(price, delay) < score_of(g.price, g.delay))
+    is_faster || (is <= was && price < g.price)
+}
+
+/// Whether a design can be of any use, if its delay is at least `least`.
 priv fn Goal.may_do(g: Goal, price: f64, least: f64, period: f64) -> bool {
-    let (was, is) = (std.num.max(g.delay, period), std.num.max(least, period))
-    if is < was * 0.9999 || (is <= was && price < g.price) { return true }
-    if g.can_retry && price < g.price && is - was <= was * NEAR_MISS { return true }
+    if g.is_met(price, least, period) { return true }
+    let was = std.num.max(g.delay, period)
+    if g.can_retry && price < g.price && std.num.max(least, period) - was <= was * NEAR_MISS { return true }
     if g.score is .Some(best) { score_of(price, least) < best } else { false }
 }
 
@@ -626,9 +635,7 @@ priv fn Kit.refine(mut kit: Kit, mut p: Parts, move first: Whole) -> Whole needs
                                 best_score = then.score()
                                 best_units = [(u.built.clone(), u.best) for u in p.units]
                             }
-                            // The second time around, speed has to be worth its price.
-                            let is_faster = is < was * 0.9999 && (kit.options.period > 0.0 || explores || then.score() < now.score())
-                            if is_faster || (is <= was && then.price < now.price) {
+                            if goal.is_met(then.price, then.delay, kit.options.period) {
                                 now = move then
                                 is_better = true
                                 kept = choice

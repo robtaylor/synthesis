@@ -8,9 +8,9 @@
 
 **Goal of this session:** map designs with many copies of a module without flattening them, at little cost in speed and area. This is WS3 of the [plan](../plans/larger-designs.md).
 
-**Next session should pick up:** the run time of `Kit.refine` on the small NVDLA (follow-up 11), and then its proof, a comparison with Yosys and routing (WS5). The rest of Gemmini was dropped on 2026-12-31, because LogikBench has better designs with memories and controllers.
+**Next session should pick up:** the proof of the small NVDLA, a comparison with Yosys and routing (WS5). Follow-up 11 has ideas for its run time and memory. The rest of Gemmini was dropped on 2026-12-31, because LogikBench has better designs with memories and controllers.
 
-**State on 2026-12-31:** #33 to #37 are merged. The branch `refine-speed` is for follow-up 11.
+**State on 2026-12-31:** #33 to #38 are merged.
 
 **Verification command:**
 
@@ -19,7 +19,7 @@
 ~/.blood/bin/blood build synth.main -o build/synth
 python3 tests/gate/check_netlists.py SYNTH_IMPORT build/synth ABC LIBERTY... \
   --rtl importer/tests/rtl/{boundaries,hierarchy,macros,kept_clocks}.sv "--map=--keep-levels 9" --break 8
-# Expect: 60 tests pass, "ok: built", "ok" for each of the four files, and all 120 wrong netlists found.
+# Expect: 61 tests pass, "ok: built", "ok" for each of the four files, and all 120 wrong netlists found.
 ```
 
 A build that's refused leaves the old binary in place, so check for `ok: built`.
@@ -59,6 +59,7 @@ A build that's refused leaves the old binary in place, so check for `ok: built`.
 | #35 | Add `--effort quick` for runs after an edit |
 | #36 | Import divisions by a power of two |
 | #37 | Use much less memory for large designs |
+| #38 | Time changes to large designs faster |
 
 ## Open follow-ups (priority-ordered)
 
@@ -145,10 +146,7 @@ These are single runs, partly with other jobs next to them.
 
 The small NVDLA has 849,745 cells. It took 45 GB at first, because `recover.blood` kept a bit for each input of each signal, and `refine` had three copies of all candidates of all modules. Now it's 9.6 GB, with the same netlist. The highest point is in `refine`, while it sizes the candidates of the top module.
 
-- **Time:** 17 to 20 minutes in quick mode, from a filled cache. `refine` takes about half of it, mostly on one core, because each try links and times the whole design again. In a profile of `refine`, `join` takes 80%: 29% is `Timer.update_limits`, 26% `Timer.wave_at`, 14% `Timer.connect` and 8% `link`. Three ways to make it faster with the same netlists, in this order:
-  1. Skip `update_limits` for tries that are clearly too slow, because the ends of paths already tell the delay. The full timing is still needed if a try is kept, is a near miss, or may have the best score. Near misses use the exact delay for the next target. A minimum over ends can differ from `worst` in the last digits, so leave a margin.
-  2. Work through the cells in both passes level by level, on all cores. Loads are added up in a fixed order, and minimum and maximum don't depend on the order, so the results stay exact.
-  3. Take the waves of cells from the design before the try, if their inputs and load are the same.
+- **Time:** 625 s in quick mode, from a filled cache. It was 990 s before #38, in single runs. `refine` takes 414 s of that, and took 725. Each try still links and times the whole design again. #38 drops a change as soon as its price, or when signals arrive, shows that it can't be kept, and works out the timing on all cores. What's left to try, with the same netlists: summing the loads, `Timer.worst_end` and `Timer.connect` on all cores, and keeping the waves of cells whose inputs and load didn't change. Take a new profile first.
 - **Memory:** each cell has its own list of up to 24 origins, in every candidate. Sharing those lists should help.
 - **CI** reports the peak memory of the mapper in the speed job, next to that of the version before.
 - **Tried and dropped: inlining only one module of a combinational loop,** instead of flattening the whole design. It works, but no design that we have forms such a loop. NVDLA was only thought to.

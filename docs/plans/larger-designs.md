@@ -181,11 +181,11 @@ First result for the small NVDLA on 2026-12-31, with `--keep-from 300 --period 1
 
 | Delay | Area | Of that, RAMs | Cells | Time | Peak memory |
 |---|---|---|---|---|---|
-| 999 ps | 185,200 | 85,133 | 849,745 | 17 minutes | 9.6 GB |
+| 999 ps | 185,200 | 85,133 | 849,745 | 10 minutes | 9.6 GB |
 
 - It uses commit `771f20cc` of the design, as LogikBench packages it, without its FPGA models for the three largest kinds of RAM. Those are replaced by made-up macros with one read and one write port, because ASAP7 has none. Their size and timing aren't from any process, so these numbers can't be compared with others.
 - The top module has 202,775 cells of its own, because the modules around it have little logic themselves and are inlined.
-- About half of the time goes into `Kit.refine`, mostly on one core.
+- About two thirds of the time go into `Kit.refine`. The results of ABC came from a cache.
 
 **Exit criteria:**
 
