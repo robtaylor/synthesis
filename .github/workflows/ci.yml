@@ -28,46 +28,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-      # Saved right after they're made, because a cache isn't saved at the end of a job that fails.
-      - name: Tools from the cache
-        id: tools
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: ./.github/actions/setup
         with:
-          path: ${{ env.TOOLS }}
-          key: tools-${{ hashFiles('.github/tools.sh') }}
-          restore-keys: tools-
-      - name: Install what's missing
-        if: steps.tools.outputs.cache-hit != 'true'
-        run: bash .github/tools.sh "$TOOLS"
-      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: steps.tools.outputs.cache-hit != 'true'
-        with:
-          path: ${{ env.TOOLS }}
-          key: ${{ steps.tools.outputs.cache-primary-key }}
-      - name: Check that the tools were saved
-        if: steps.tools.outputs.cache-hit != 'true'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ${{ env.TOOLS }}
-          key: ${{ steps.tools.outputs.cache-primary-key }}
-          lookup-only: true
-          fail-on-cache-miss: true
-      - name: Importer from the cache
-        id: importer
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: build/importer/synth-import
-          key: importer-${{ hashFiles('importer/CMakeLists.txt', 'importer/src/**', 'importer/patches/**') }}
-      - name: Build the importer
-        if: steps.importer.outputs.cache-hit != 'true'
-        run: |
-          cmake -S importer -B build/importer -G Ninja
-          cmake --build build/importer --target synth-import
-      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        if: steps.importer.outputs.cache-hit != 'true'
-        with:
-          path: build/importer/synth-import
-          key: ${{ steps.importer.outputs.cache-primary-key }}
+          save: true
       - name: Test and lint
         run: |
           "$TOOLS/blood/blood" test
@@ -90,3 +53,30 @@ jobs:
           source "$TOOLS/oss-cad-suite/environment"
           python3 tests/gate/check_results.py build/importer/synth-import build/synth "$TOOLS/abc/abc" "$TOOLS/ibex" \
             "$TOOLS/scripts/abc_speed.script" "$TOOLS"/asap7/*.lib* | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # By itself, so that nothing else runs next to what it times. After a merge, it would only time the same change again.
+  speed:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: build/before
+      - uses: ./.github/actions/setup
+      - name: Build this version and the one before
+        run: |
+          for directory in . build/before; do
+            mkdir -p "$directory/build"
+            (cd "$directory" && "$TOOLS/blood/blood" build synth.main -o build/synth | tee build/log)
+            # A refused build leaves the old program in place.
+            grep -q "^ok: built" "$directory/build/log"
+          done
+      - name: Time the mapper next to the version before and Yosys
+        run: |
+          source "$TOOLS/oss-cad-suite/environment"
+          python3 tests/gate/check_speed.py build/importer/synth-import build/synth "$TOOLS/abc/abc" \
+            "$TOOLS/ibex" "$TOOLS/scripts/abc_speed.script" "$TOOLS"/asap7/*.lib* --before build/before/build/synth \
+            | tee -a "$GITHUB_STEP_SUMMARY"

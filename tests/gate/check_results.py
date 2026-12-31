@@ -11,7 +11,7 @@ The mapper always gives the same result, so any difference from results.json com
 
 The results of Yosys are in yosys.json. Each has a key made from the version of Yosys and everything else that they
 depend on. When a key is no longer right, `--yosys` makes those results again. That needs OpenSTA and sv2v, and the
-version of Yosys in .github/tools.sh. CI doesn't have those two, so their versions are stored but not checked.
+version of Yosys in .github/tools.sh. CI doesn't have OpenSTA, so their versions are stored but not checked.
 """
 
 import argparse
@@ -60,6 +60,11 @@ def rtl_of(design: str) -> Path:
     return ROOT / f"importer/tests/rtl/{design}.sv"
 
 
+def plain_verilog(options: argparse.Namespace, design: str) -> str:
+    """The design as Verilog that Yosys can read."""
+    return ibex_verilog(options.ibex, design) if design.startswith("ibex") else rtl_of(design).read_text()
+
+
 def yosys_key(options: argparse.Namespace, design: str, report: dict[str, list[str]]) -> str:
     """Changes with everything that the results of Yosys depend on, except for the versions of OpenSTA and sv2v."""
     version = re.search(r"git sha1 (\w+)", run("yosys", "-V").stdout)
@@ -79,8 +84,7 @@ def yosys_key(options: argparse.Namespace, design: str, report: dict[str, list[s
 def run_yosys(options: argparse.Namespace, design: str, ir: str, report: dict[str, list[str]], directory: Path) -> dict:
     """The medians of several runs with the design in another order each time."""
     rtl = directory / "plain.v"
-    is_ibex = design.startswith("ibex")
-    rtl.write_text(ibex_verilog(options.ibex, design) if is_ibex else rtl_of(design).read_text())
+    rtl.write_text(plain_verilog(options, design))
     settings = argparse.Namespace(
         **vars(options), sta=options.yosys, runs=SEEDS, seconds=SECONDS, reference_abc="yosys-abc"
     )
@@ -88,7 +92,7 @@ def run_yosys(options: argparse.Namespace, design: str, ir: str, report: dict[st
     delays, areas = zip(*runs)
     assert max(delays) < float("inf"), f"a run of {design} took more than {SECONDS} s"
     versions = {"sta": run(options.yosys, "-version").stdout.strip()}
-    if is_ibex:
+    if design.startswith("ibex"):
         versions["sv2v"] = run("sv2v", "--version").stdout.strip()
     return {
         "delay": round(statistics.median(delays), 2),

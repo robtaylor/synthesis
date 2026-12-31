@@ -10,6 +10,7 @@ BLOOD=0.0.25
 YOSYS=2026-12-28
 ABC=f53b0162cdf382f6e504949431fb3a4b3503427e
 FLOW_SCRIPTS=1c2948c95624a25774aedc459500cb53ee7d5f90
+SV2V=0.0.13
 IBEX=35c95d7a1324bcb6cd0a89c4276949301e8b4823
 
 # missing DIRECTORY VERSION: whether that version still has to be installed. Removes another one.
@@ -77,6 +78,16 @@ if missing scripts "$FLOW_SCRIPTS"; then
   fetch "https://raw.githubusercontent.com/The-OpenROAD-Project/OpenROAD-flow-scripts/$FLOW_SCRIPTS/flow/scripts/abc_speed.script" \
     b9fdf10e71bed1207573261c5496df103d73aaee09d86d327cdfe6afbfa07114 scripts/abc_speed.script
   echo "$FLOW_SCRIPTS" > scripts/version
+fi
+
+# Makes Verilog that Yosys can read.
+if missing sv2v "$SV2V"; then
+  mkdir -p sv2v
+  fetch "https://github.com/zachjs/sv2v/releases/download/v$SV2V/sv2v-Linux.zip" \
+    552799a1d76cd177b9b4cc63a3e77823a3d2a6eb4ec006569288abeff28e1ff8 sv2v.zip
+  unzip -q -j sv2v.zip sv2v-Linux/sv2v -d sv2v
+  rm sv2v.zip
+  echo "$SV2V" > sv2v/version
 fi
 
 if missing ibex "$IBEX"; then
