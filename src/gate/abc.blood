@@ -132,17 +132,21 @@ pub struct Recipe {
 /// The file with what `Recipe.first` made, for a directory of `Abc.work`.
 priv fn halfway(work: str) -> str { "$work/halfway.xaig" }
 
+/// Writes a file that only ABC reads. Unlike `Fs.write`, this doesn't wait until it's safely on the disk. For a design with
+/// many small modules, that wait took half of the run time.
+priv fn scratch(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write_atomic(path, bytes)? }
+
 /// Maps the logic of a module with ABC. `arrivals` has the time in ps at which each input is there, or is empty if
 /// they're all there at the start.
 pub fn Abc.map(abc: Abc, low: Lowered, gates: Gates, names: Vec<str>, arrivals: Vec<f64>) -> Mapped needs { std.sys.Fs, std.sys.Process } fails { FormatError, std.sys.IoError } {
     let library = "${abc.work}/gates.genlib"
     let before = "${abc.work}/logic.xaig"
     let after = "${abc.work}/mapped.xaig"
-    std.sys.Fs.write(library, std.bytes.of_str(gates.text))?
+    scratch(library, std.bytes.of_str(gates.text))?
     // Restructuring counts levels, and mapping counts ps, so ABC gets the arrivals twice. A level counts as one
     // fanout-of-4 delay. Half or twice as much did worse.
     let levels: Vec<u64> = [(x / gates.fo4.delay).round().to_u64() for x in arrivals]
-    std.sys.Fs.write(before, write_xaiger(low.graph, low.outputs, names, levels).into_vec())?
+    scratch(before, write_xaiger(low.graph, low.outputs, names, levels).into_vec())?
     if std.sys.Fs.exists(after)? { std.sys.Fs.remove(after)? }
     let command = std.sys.command(abc.program)
     std.sys.arg(mut command, "-q")
@@ -166,12 +170,12 @@ priv fn Abc.write_arrivals(abc: Abc, arrivals: Vec<f64>) -> str needs { std.sys.
     // Constraints go by name, and ABC only takes names from a network of the older kind. So this one has nothing else.
     let names = "${abc.work}/names.blif"
     let inputs = [" x$k" for k in 0..arrivals.len()]
-    std.sys.Fs.write(names, std.bytes.of_str(".model names\n.inputs${std.text.join(inputs, "")}\n.outputs y\n.names y\n.end\n"))?
+    scratch(names, std.bytes.of_str(".model names\n.inputs${std.text.join(inputs, "")}\n.outputs y\n.names y\n.end\n"))?
     let constraints = "${abc.work}/arrivals.txt"
     let lines = [".input_arrival x$k ${arrivals[k]}\n" for k in 0..arrivals.len()]
-    std.sys.Fs.write(constraints, std.bytes.of_str(std.text.join(lines, "")))?
+    scratch(constraints, std.bytes.of_str(std.text.join(lines, "")))?
     // `&if` refuses a design with timing if there's no library of boxes. Nothing uses this box.
     let boxes = "${abc.work}/boxes.txt"
-    std.sys.Fs.write(boxes, std.bytes.of_str("none 1 1 1 1\n1\n"))?
+    scratch(boxes, std.bytes.of_str("none 1 1 1 1\n1\n"))?
     "read_blif $names; read_constr -n $constraints; read_box $boxes; "
 }
