@@ -8,7 +8,7 @@
 
 **Goal of this session:** map designs with many copies of a module without flattening them, at little cost in speed and area. This is WS3 of the [plan](../plans/larger-designs.md).
 
-**Next session should pick up:** limits for each use of a module (follow-up 3). Look for a design that needs it first.
+**Next session should pick up:** buffers for critical pins of macros (follow-up 4), or `mac` without a period (follow-up 9).
 
 **Verification command:**
 
@@ -17,7 +17,7 @@
 ~/.blood/bin/blood build synth.main -o build/synth
 python3 tests/gate/check_netlists.py SYNTH_IMPORT build/synth ABC LIBERTY... \
   --rtl importer/tests/rtl/{boundaries,hierarchy,macros,kept_clocks}.sv "--map=--keep-levels 9" --break 8
-# Expect: 58 tests pass, "ok: built", "ok" for each of the four files, and all 120 wrong netlists found.
+# Expect: 59 tests pass, "ok: built", "ok" for each of the four files, and all 120 wrong netlists found.
 ```
 
 A build that's refused leaves the old binary in place, so check for `ok: built`.
@@ -50,6 +50,8 @@ A build that's refused leaves the old binary in place, so check for `ok: built`.
 | #28 | Add the routed Gemmini array for 700 ps |
 | #29 | Map designs with many small modules faster, and give outputs that go straight back the right load |
 | #30 | Count the copies of a module where they'd go, so that Gemmini keeps its tiles |
+| #31 | Bring the README, changelog and architecture index up to date |
+| #32 | Size a module that's used several times in a row for its critical use too |
 
 ## Open follow-ups (priority-ordered)
 
@@ -68,9 +70,9 @@ The other two questions were answered without a change:
 
 Four LogikBench designs change too. They get smaller, but at full speed `blocks-openpiton` is 11.8% slower and `koios-robot_rl` 6.1%. The numbers and reasons are in the [mapping reference](../architecture/mapping.md#modules). `blocks-openpiton` gets 461 ps flat and 605 with `--keep-from 300`, because `dynamic_input_top_4` is on the slow path and four copies of it are over the limit, `GROWTH`. If such designs matter, try to spend that limit on the modules that gain most, instead of in order.
 
-### 3. Limits for each use of a module (medium)
+### 3. Limits for each use of a module (done)
 
-`Linked.bounds` gives a module the worst arrival, limit and load over all its uses. With three or more uses in a row without registers, that asks for more than any one use needs, and the module gets larger than necessary. No design we measure has such a chain. Timing a module against each use, or each group of similar uses, would fix it. Try it on a design with a combinational chain of modules first.
+`refine` now also sizes a module for its most critical use only, if a path goes through several of its uses. On chains of 2 to 8 small modules with 20 to 40% of time to spare, that saves up to 15% of area. With little time to spare, it can cost some area. On LogikBench, it changes 4 of 18 designs that keep modules: `blocks-umidev` gets 14.8% faster, and with a period `blocks-reedsolomon` gets 6.2% smaller. The results are in the [mapping reference](../architecture/mapping.md#modules). Timing a module against all its uses at once would be exact, but the timer would have to do the work once for each use.
 
 ### 4. Buffers for critical pins of macros (small)
 

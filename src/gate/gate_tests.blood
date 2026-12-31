@@ -562,7 +562,7 @@ test "a parent sees the same delay through described modules as through linked o
 
     // The third use gets its input after one inverter, at 10 ps, and the first one's output is needed one inverter before
     // the end, at 90 ps. The module can't have those 80 ps twice, so both sides meet halfway.
-    let bounds = all.bounds(linked, m, 0)
+    let bounds = all.bounds(linked, m, 0, .None)
     assert bounds[0][0].wave.rise == 50.0
     assert bounds[1][0].rise_limit == 50.0
 
@@ -571,9 +571,38 @@ test "a parent sees the same delay through described modules as through linked o
     let timed = Timer.new(once.netlist, m, around.clone())
     timed.rebuild(once.netlist, m)
     assert !once.returning(timed, 0).any({ x => x })
-    let free = once.bounds(timed, m, 0)
+    let free = once.bounds(timed, m, 0, .None)
     assert free[0][0].wave.rise == 0.0
     assert free[1][0].rise_limit == 100.0
+}
+
+test "each use of a module in a row gets an even share of the time" {
+    let m = two_kinds()?
+    let (choices, quick) = inverters(m)
+    let around = Surroundings { driver: choices[quick].clone(), load: 1.0, period: 100.0, bounds: [] }
+    let own = child(m)
+    let cell = described(mut m, own, around)
+    let all = link([own.seen(), parent(cell, 15, [[2, 3, 4, 5], [3, 6, 7, 8], [6, 9, 10, 11], [9, 12, 13, 14]], 12).seen()], m)
+    let t = Timer.new(all.netlist, m, around.clone())
+    t.rebuild(all.netlist, m)
+    assert around.period - t.worst == 40.0
+
+    // The last use gets its input at 60 ps, and the first one's output is needed at 40. No module can do both.
+    let worst = all.bounds(t, m, 0, .None)
+    assert worst[0][0].wave.rise == 60.0 && worst[1][0].rise_limit == 40.0
+
+    // All are equally critical. Each takes 10 of the 40 ps, so it gets 25 of the 100.
+    assert all.critical_use(t, 0) == .Some(1)
+    for k in 0..4 {
+        let seen = all.bounds(t, m, 0, .Some(k + 1))
+        assert seen[0][0].wave.rise == 25.0 * k.to_f64() && seen[1][0].rise_limit == 25.0 * (k + 1).to_f64()
+    }
+
+    // Uses that don't follow each other don't have to share.
+    let beside = link([own.seen(), parent(cell, 9, [[2, 3, 4, 5], [2, 6, 7, 8]], 3).seen()], m)
+    let timed = Timer.new(beside.netlist, m, around.clone())
+    timed.rebuild(beside.netlist, m)
+    assert beside.critical_use(timed, 0) is .None
 }
 
 test "modules share the families that they have in common" {
@@ -617,7 +646,7 @@ test "outputs that share a net get the load outside once" {
     let all = link([own.seen(), parent(cell, 9, [[2, 3, 4, 5], [3, 6, 7, 8]], 5).seen()], m)
     let linked = Timer.new(all.netlist, m, around.clone())
     linked.rebuild(all.netlist, m)
-    around.bounds = all.bounds(linked, m, 0)
+    around.bounds = all.bounds(linked, m, 0, .None)
     let alone = Timer.new(own, m, around.clone())
     alone.rebuild(own, m)
     assert alone.loads[3] == 2.0
@@ -668,7 +697,7 @@ test "inputs that share a net have a load each" {
     assert t.loads[2] == 3.0
     let seen = all.describe(t, m, [1], own, [.None, .None, .None, .None], [])
     assert seen.pins[0].capacitance == 1.0 && seen.pins[3].capacitance == 2.0
-    let bounds = all.bounds(t, m, 0)
+    let bounds = all.bounds(t, m, 0, .None)
     assert bounds[0][0].at_load == 1.0 && bounds[3][0].at_load == 2.0
 }
 
@@ -690,7 +719,7 @@ test "an output that goes straight back to its own module has the load and the l
     let t = Timer.new(all.netlist, m, around.clone())
     t.rebuild(all.netlist, m)
     assert around.period - t.worst == 20.0
-    let bounds = all.bounds(t, m, 0)
+    let bounds = all.bounds(t, m, 0, .None)
     assert bounds[1][0].load == 1.0
     // `y` changes at 10 ps and has to by 90, so both sides meet halfway.
     let returning = all.returning(t, 0)

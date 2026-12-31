@@ -172,7 +172,8 @@ First, `Design.push_constants` looks for inputs that get the same constant in ev
 
 - **Finding modules in the way.** `Linked.crossed` finds modules with a slow path that has at least 12% of the slowest path's delay on each side of a port. Nothing can restructure the logic on both sides together, so such a path would stay slow. With `--keep-from` alone, the module is inlined, and its parents are mapped again. When no more modules are in the way, the other recipes are tried and the check is repeated. With the other options it stays, and the report says so. A path that meets `--period` doesn't count. All the copies together may add up to half of the cells that the design has with each module counted once. Modules over that limit are kept, and the report names them. `Design.copies` counts the copies up to the next module above that may stay. That includes one that was inlined for having too little logic, because it stays once it holds the logic of others.
 - **Mapping again for what's around.** `Kit.draft_late` runs ABC again for each module, with the latest arrival of each input of its logic over all uses of the module. Then `Kit.refine` goes through the modules up to eight times, or until nothing gets better. It aims for 3% less time than the design takes, or for the period if that's longer. If the design doesn't meet the period, it then goes through them up to three more times and aims for just the time the design takes, because most modules don't need to be any faster. It sizes all drafts of a module for the latest arrival, earliest requirement and largest load over all its uses. In the whole design, it tries the best draft, and also the best of those that were made without arrivals. It keeps a change only if the design gets better. Without a period, faster is better at first, whatever it costs, because a costly change can pay off later. Then `Kit.refine` goes back to the design with the lowest price × delay⁴ of all that it tried, also those that it didn't keep. From there on, more speed has to lower that score. If a module saves area but makes the design up to 5% too slow, it's sized again for a little less time, up to three times. Drafts keep their sizes from the round before if nothing around or inside the module has changed since. That saves 3 to 9% of the CPU time for small designs with a RAM and a period, and nothing measurable for `ibex_core`.
-- **Sharing the time of a path that comes back.** A path can leave a module, go through others and enter it again. If the module could use all the slack of that path each time, the design would end up too slow, although the module meets its limits. `Linked.returning` finds the nets on such paths. On those, both sides count on a time halfway between arrival and limit. If each part of a path keeps to these times, the whole path meets its limit. That includes an output that's connected straight to an input of the same use, without any logic outside. This doesn't work well for three or more uses of a module in a row without registers. All uses share one set of limits, and the worst over all of them asks for more than any one needs.
+- **Sharing the time of a path that comes back.** A path can leave a module, go through others and enter it again. If the module could use all the slack of that path each time, the design would end up too slow, although the module meets its limits. `Linked.returning` finds the nets on such paths. On those, both sides count on a time halfway between arrival and limit. If each part of a path keeps to these times, the whole path meets its limit. That includes an output that's connected straight to an input of the same use, without any logic outside.
+- **Several uses in a row.** If a path goes from one use of a module to the next, the worst over all uses combines the late inputs of the last use with the early limits of the first. No use really has that, and the module gets larger than necessary. So `Kit.refine` also sizes the module for only its most critical use, which `Linked.critical_use` finds. There, the agreed time on each net is as far along as the net is on its slowest path. With halfway, the uses in between would get none of the spare time. The change stays only if it makes the whole design better.
 
 An output can come straight from an input of its module. It's one wire, so `Design.see_through` connects what such an output feeds to the net at the input, and leaves the output pin open. Then the parent sees all loads on that net, and times it once.
 
@@ -232,6 +233,36 @@ With the single recipe `&syn4; &dch; &nf`, we also mapped it flat:
 | `--keep-from 300` | 812.0 | 135,895 | 24 | 3.0 |
 
 So with the same recipe, boundaries cost 18% in delay and 7% in area, for a run that's 27 times faster. All recipes together take less time on the kept modules than one does on the flat design, and give a much faster result. The flat design hasn't been mapped with all of them.
+
+Chains of the same small module without registers, with one 16-bit adder and a mux in each use, show what sizing for the critical use does. All modules are kept. The periods are multiples of the delay that a separate module for each use gets:
+
+| Uses | Period | Before, delay and area | Now, delay and area |
+|---|---|---|---|
+| 2 | none | 456.4, 57.6 | 436.5, 60.4 |
+| 2 | 466 (1.05) | 468.6, 57.6 | 464.4, 59.9 |
+| 2 | 533 (1.2) | 515.4, 52.5 | 525.3, 50.1 |
+| 2 | 622 (1.4) | 497.0, 53.3 | 621.0, 47.8 |
+| 4 | none | 838.1, 104.5 | 828.6, 116.2 |
+| 4 | 853 (1.05) | 850.1, 104.4 | 849.6, 109.6 |
+| 4 | 975 (1.2) | 930.9, 94.1 | the same |
+| 4 | 1137 (1.4) | 1017.6, 87.6 | 1126.8, 85.1 |
+| 8 | none | 1611.6, 198.2 | 1540.9, 215.1 |
+| 8 | 1677 (1.05) | 1644.9, 198.1 | the same |
+| 8 | 1916 (1.2) | 1644.9, 198.1 | 1904.9, 167.7 |
+| 8 | 2236 (1.4) | 2114.1, 167.0 | 2089.7, 158.0 |
+
+On LogikBench with `--keep-levels 9`, 18 designs keep modules and finish in 120 seconds. This changes the netlists of four of them. The second pair of columns is with a period 20% longer than the delay before:
+
+| Design | Delay | Area | Delay, with a period | Area, with a period |
+|---|---|---|---|---|
+| `blocks-umidev` | -14.8% | -1.2% | -2.2% | -0.2% |
+| `blocks-openpiton` | +3.3% | -0.8% | -0.1% | -0.1% |
+| `blocks-reedsolomon` | -1.0% | -4.7% | +0.8% | -6.2% |
+| `large-tpu` | the same | the same | -0.1% | -4.8% |
+
+All of them meet their period. The Gemmini array with its tiles kept, and `ibex_core` with `--keep-levels 1`, give the same netlists as before.
+
+Two other ways were tried. Moving the times of each use until they line up doesn't work, because the bits of a bus arrive in a different order at each use. Spreading the time evenly in all cases made the Gemmini array 12% larger at full speed, for 1% less delay.
 
 ## Timing and sizing
 
