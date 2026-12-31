@@ -114,9 +114,23 @@ pub struct Abc {
     pub program: str
     /// A directory for the files that go back and forth. They stay there.
     pub work: str
-    /// Commands to run between reading and writing. The last one has to map.
-    pub recipe: str
+    /// The `work` directory of an earlier run for the same logic, to go on from the end of its `Recipe.first`.
+    pub from: Option<str>
+    pub recipe: Recipe
 }
+
+/// Commands to run between reading and writing.
+pub struct Recipe {
+    /// The place of the recipe to start from, at the end of its `first`.
+    pub from: Option<u64>
+    /// What other recipes can start from, or empty. It must not end with a mapping.
+    pub first: str
+    /// The last command has to map.
+    pub rest: str
+}
+
+/// The file with what `Recipe.first` made, for a directory of `Abc.work`.
+priv fn halfway(work: str) -> str { "$work/halfway.xaig" }
 
 /// Maps the logic of a module with ABC. `arrivals` has the time in ps at which each input is there, or is empty if
 /// they're all there at the start.
@@ -133,7 +147,9 @@ pub fn Abc.map(abc: Abc, low: Lowered, gates: Gates, names: Vec<str>, arrivals: 
     let command = std.sys.command(abc.program)
     std.sys.arg(mut command, "-q")
     let timing = if arrivals.is_empty() { "" } else { abc.write_arrivals(arrivals)? }
-    std.sys.arg(mut command, "read_genlib $library; $timing&read $before; ${abc.recipe}; &write $after")
+    let start = if abc.from is .Some(x) { halfway(x) } else { before }
+    let first = if abc.recipe.first.is_empty() { "" } else { "${abc.recipe.first}; &write ${halfway(abc.work)}; " }
+    std.sys.arg(mut command, "read_genlib $library; $timing&read $start; $first${abc.recipe.rest}; &write $after")
     let done = std.sys.Process.run_status(command)?
     if !std.sys.Fs.exists(after)? {
         fail FormatError { message: "ABC failed: ${done.stdout.trim()} ${done.stderr.trim()}" }

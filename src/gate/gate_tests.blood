@@ -618,6 +618,23 @@ test "outputs that share a net get the load outside once" {
     assert apart.loads[3] == 2.0 && apart.loads[4] == 2.0
 }
 
+test "recipes that share rounds start from one before them" {
+    let all = recipes()
+    let shared: u64 = 0
+    for k in 0..all.len() {
+        assert !all[k].rest.is_empty()
+        let .Some(from) = all[k].from else { continue }
+        shared += 1
+        assert from < k && !all[from].first.is_empty()
+        // The report has all commands, so that each recipe can be repeated with `--recipe`.
+        assert all[k].commands(all).starts_with("${all[0].first}; ")
+        assert all[k].commands(all).ends_with("; ${all[k].rest}")
+    }
+    assert shared == 3
+    assert all[6].commands(all) == "${all[0].first}; ${all[5].first}; ${all[6].rest}"
+    assert all[0].commands(all) == "${all[0].first}; ${all[0].rest}" && all[1].commands(all) == all[1].rest
+}
+
 test "inputs that share a net have a load each" {
     let m = two_kinds()?
     let (choices, quick) = inverters(m)

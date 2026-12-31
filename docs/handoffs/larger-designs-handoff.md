@@ -8,7 +8,7 @@
 
 **Goal of this session:** map designs with many copies of a module without flattening them, at little cost in speed and area. This is WS3 of the [plan](../plans/larger-designs.md).
 
-**Next session should pick up:** the routed array for 700 ps (follow-up 7). Then see why `ibex_core` takes so long (follow-up 8).
+**Next session should pick up:** the routed array for 700 ps (follow-up 7). Then try a cheaper choice of arithmetic style (follow-up 8).
 
 **Verification command:**
 
@@ -17,7 +17,7 @@
 ~/.blood/bin/blood build synth.main -o build/synth
 python3 tests/gate/check_netlists.py SYNTH_IMPORT build/synth ABC LIBERTY... \
   --rtl importer/tests/rtl/{boundaries,hierarchy,macros,kept_clocks}.sv "--map=--keep-levels 9" --break 8
-# Expect: 54 tests pass, "ok: built", "ok" for each of the four files, and all 104 wrong netlists found.
+# Expect: 55 tests pass, "ok: built", "ok" for each of the four files, and all 104 wrong netlists found.
 ```
 
 A build that's refused leaves the old binary in place, so check for `ok: built`.
@@ -45,6 +45,7 @@ A build that's refused leaves the old binary in place, so check for `ok: built`.
 | #23 | Compare the routed Gemmini arrays with the right clock latency |
 | #24 | Time the mapper in CI, next to the version before and Yosys |
 | #25 | See through modules that pass a signal on, and give each input its own load and slews |
+| #26 | Share the rounds that several ABC recipes begin with |
 
 ## Open follow-ups (priority-ordered)
 
@@ -91,7 +92,9 @@ It's the only module of `ibex_core` without a proof. This belongs to WS6, with t
 
 ### 8. Run time of `ibex_core` (medium)
 
-A CI job on pull requests times the mapper next to the version before and Yosys, on the same computer (#24). It only shows a trend. On `ibex_core`, ours takes 3.6 times as long as one run of Yosys on four cores, and 9 times the CPU time. Two builds of the same mapper differ by about 4%. Find out where the time goes: the number of recipes, or the sizing.
+A CI job on pull requests times the mapper next to the version before and Yosys, on the same computer (#24). It only shows a trend. Before #26, ours took 3.6 times as long as one run of Yosys on four cores, and 9 times the CPU time. Two builds of the same mapper differ by about 4%.
+
+About 90% of the CPU time is ABC. Our own code, sizing included, took 15 of 170 seconds. #26 shares the rounds that several recipes begin with, which saves 22% without changing a netlist. Now half of what's left goes into trying six arithmetic styles, each with a recipe of 13 seconds. Try choosing the style with a cheaper recipe, and check how often it picks another one. Cheaper options for `&dch` were tried: `-g` and `-x` made `ibex_core` 6 and 9% slower.
 
 ### 9. `mac` is slower without a period (small)
 
