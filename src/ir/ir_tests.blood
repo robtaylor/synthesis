@@ -566,6 +566,50 @@ test "a constant that every use agrees on gets into the module, and into the one
     }
 }
 
+test "an output that comes straight from an input is seen as what's connected there" {
+    // `outer` passes `a` on through two uses of `inner`, and `top` through `outer`.
+    let inner = """
+        module "inner" {
+        %0 = input "x" u4 !0
+        %1 = not %0 !0
+        output "same" %0 !0
+        output "other" %1 !0
+        }
+
+        """
+    let outer = """
+        module "outer" {
+        %0 = input "a" u4 !0
+        %1 = inst "p" of "inner" ["x": %0] !0
+        %2 = pin u4 %1 "same" !0
+        %3 = inst "q" of "inner" ["x": %2] !0
+        %4 = pin u4 %3 "same" !0
+        output "o" %4 !0
+        }
+
+        """
+    let top = """
+        module "top" {
+        %0 = input "i" u4 !0
+        %1 = inst "r" of "outer" ["a": %0] !0
+        %2 = pin u4 %1 "o" !0
+        %3 = not %2 !0
+        output "y" %3 !0
+        }
+
+        """
+    let d = read("$HEADER$inner$outer$top")?
+    assert !has_errors(check(mut d))
+    d.see_through(d.hierarchy()?.children_first)
+    assert !has_errors(check(mut d))
+    for (name, output) in [("outer", "o"), ("top", "y")] {
+        let .Some(m) = d.modules.find({ m => m.name == name }) else { assert false }
+        let value = m.outputs[0].value
+        if name == "top" { value = m.nodes[value].args[0] }
+        assert m.outputs[0].name == output && m.nodes[value].op.is_input()
+    }
+}
+
 test "steps put a module after all that it uses" {
     // 0 uses all others, and 1 uses 2. So only 2 and 3 can go together.
     let h = Hierarchy { children_first: [2, 1, 3, 0], tops: [0], uses: [[1, 2, 3], [2], [], []] }

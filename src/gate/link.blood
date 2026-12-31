@@ -24,6 +24,9 @@ pub struct Linked {
     /// The ports of each module, with the nets that `Use.nets` goes by. Another netlist for the same module can number
     /// them differently.
     ports: Vec<Vec<NetPort>>
+    /// The load that each module puts on each bit of its ports, in order. Several bits can be on one net outside, so the
+    /// load of that net doesn't say it.
+    port_loads: Vec<Vec<f64>>
 }
 
 priv struct Linker {
@@ -39,6 +42,29 @@ priv struct Linker {
 /// A net that isn't there yet.
 const MISSING: u64 = 0xffff_ffff_ffff_ffff
 
+/// The load that each module puts on each bit of its ports, in order. Modules come after those that they use.
+priv fn port_loads(netlists: Vec<view Netlist>, m: synth.tech.Model, by_name: Map<str, u64>) -> Vec<Vec<f64>> {
+    let out: Vec<Vec<f64>> = []
+    for n in netlists {
+        let loads: Vec<f64> = Vec.filled(n.nets, 0.0)
+        for i in 0..n.instances.len() {
+            let chosen = n.chosen(i)
+            let x = n.instances[i]
+            for k in 0..x.inputs.len() { loads[x.inputs[k]] += m.library.cells[chosen.cell].pins[chosen.pins[k]].capacitance }
+        }
+        for x in n.macros {
+            let c = m.library.cells[x.cell]
+            // The cell of a module has a pin for each bit of each port, in order.
+            let on: Vec<f64> = if by_name.lookup(c.name) is .Some(k) { out[k].clone() } else { [q.capacitance for q in c.pins] }
+            for k in 0..x.nets.len() { if x.nets[k] is .Some(net) { loads[net] += on[k] } }
+        }
+        let own: Vec<f64> = []
+        for p in n.ports { for x in p.nets { own.push(loads[x]) } }
+        out.push(own)
+    }
+    out
+}
+
 /// Links the last netlist with those that it uses. A macro is one of them if its cell has the same name.
 pub fn link(netlists: Vec<view Netlist>, m: synth.tech.Model) -> Linked {
     let top = netlists.len() - 1
@@ -53,7 +79,7 @@ pub fn link(netlists: Vec<view Netlist>, m: synth.tech.Model) -> Linked {
     let l = Linker {
         by_name
         first_family
-        out: Linked { netlist: Netlist { name: netlists[top].name.clone(), families, instances: [], macros: [], nets: 2, ports: [] }, uses: [], ports: [n.ports.clone() for n in netlists] }
+        out: Linked { netlist: Netlist { name: netlists[top].name.clone(), families, instances: [], macros: [], nets: 2, ports: [] }, uses: [], ports: [n.ports.clone() for n in netlists], port_loads: port_loads(netlists, m, by_name) }
         instead: Map.new()
     }
     let given: Vec<Option<u64>> = []
@@ -131,10 +157,10 @@ priv fn Timer.load_from(t: Timer, n: Netlist, m: synth.tech.Model, u: Use, net: 
     out
 }
 
-/// When each edge of a net has to be there for what's inside a use of a module, or for the rest of the design.
-priv fn Timer.limits_from(t: Timer, n: Netlist, m: synth.tech.Model, u: Use, net: u64, inside: bool) -> (f64, f64) {
+/// When each edge of a net has to be there for what's inside a use of a module, or for the rest of the design, if the
+/// net had the slews of `w`.
+priv fn Timer.limits_from(t: Timer, n: Netlist, m: synth.tech.Model, u: Use, net: u64, w: Wave, inside: bool) -> (f64, f64) {
     let (rise, fall) = if inside { (ALWAYS, ALWAYS) } else { t.port_limits[net] }
-    let w = t.waves[net]
     for x in t.sinks[net] {
         if is_within(x.0, u.instances) != inside { continue }
         let (r, f) = t.sink_limits(n, m, x, w)
@@ -227,10 +253,10 @@ pub fn Linked.bounds(l: Linked, t: Timer, m: synth.tech.Model, unit: u64) -> Vec
                 let x = out[k][b].clone()
                 if ports[k].is_input {
                     x.wave = x.wave.worst(t.agreed_wave(returning, net, t.waves[net]))
-                    x.at_load = t.load_from(l.netlist, m, u, net, true)
+                    x.at_load = l.port_loads[unit][place]
                     x.resistance = std.num.max(x.resistance, t.resistance(l.netlist, m, net))
                 } else if t.is_made_in(u, net) {
-                    let (rise, fall) = t.agreed_limits(returning, net, t.limits_from(l.netlist, m, u, net, false))
+                    let (rise, fall) = t.agreed_limits(returning, net, t.limits_from(l.netlist, m, u, net, t.waves[net], false))
                     x.load = std.num.max(x.load, t.load_from(l.netlist, m, u, net, false))
                     x.outside = first.lookup(net) ?? place
                     first.insert(net, x.outside)
@@ -289,6 +315,9 @@ pub fn Linked.crossed(l: Linked, t: Timer, period: f64) -> Vec<bool> {
 /// The loads that a module's outputs are described for, as multiples of the usual one.
 const LOADS: [f64; 7] = [0.0, 0.25, 1.0, 4.0, 16.0, 64.0, 256.0]
 
+/// The slews that a module's inputs are described for, as multiples of that of the usual driver with the usual load.
+const SLEWS: [f64; 6] = [0.0, 0.5, 1.0, 2.0, 4.0, 8.0]
+
 /// A table with one row.
 priv fn row(columns: Vec<f64>, values: Vec<f64>) -> Option<synth.tech.Grid> { .Some(synth.tech.Grid { rows: [0.0], columns: columns.clone(), values: values.clone() }) }
 
@@ -311,8 +340,9 @@ pub fn Linked.describe(l: Linked, t: Timer, m: synth.tech.Model, uses: Vec<u64>,
         role: .Module
     }
     let loads: Vec<f64> = [x * t.around.load for x in LOADS]
-    let is_output = Vec.filled(own.nets, false)
-    for p in own.ports { if !p.is_input { for x in p.nets { is_output[x] = true } } }
+    let usual = t.usual_slew()
+    let slews: Vec<f64> = [x * usual for x in SLEWS]
+    let unit = l.uses[uses[0]].unit
     for k in 0..own.ports.len() {
         let p = own.ports[k]
         let first = c.pins.len()
@@ -320,7 +350,7 @@ pub fn Linked.describe(l: Linked, t: Timer, m: synth.tech.Model, uses: Vec<u64>,
             let pin = synth.tech.Pin {
                 name: bit_name(p.name, b, p.nets.len())
                 direction: if p.is_input { .Input } else { .Output }
-                capacitance: 0.0
+                capacitance: if p.is_input { l.port_loads[unit][c.pins.len()] } else { 0.0 }
                 function: ""
                 is_three_state: false
                 gate_use: .None
@@ -329,22 +359,27 @@ pub fn Linked.describe(l: Linked, t: Timer, m: synth.tech.Model, uses: Vec<u64>,
                 clock_edge: edges[k]
                 line: 0
             }
-            let (rise, fall) = (NEVER, NEVER)
+            // For each slew.
+            let rise = Vec.filled(slews.len(), NEVER)
+            let fall = Vec.filled(slews.len(), NEVER)
             // For each load.
             let waves = Vec.filled(loads.len(), STILL)
             for at in uses {
                 let u = l.uses[at]
                 let net = u.nets[p.nets[b]]
-                let inside = t.load_from(n, m, u, net, true)
                 if p.is_input {
-                    pin.capacitance = std.num.max(pin.capacitance, inside)
-                    // One that goes straight out again is needed when anything outside needs it.
-                    let limits = if is_output[p.nets[b]] { (t.rise_limit[net], t.fall_limit[net]) } else { t.limits_from(n, m, u, net, true) }
-                    let (r, f) = t.agreed_limits(returning, net, limits)
-                    if r < ALWAYS { rise = std.num.max(rise, t.around.period - r) }
-                    if f < ALWAYS { fall = std.num.max(fall, t.around.period - f) }
+                    if edges[k] is .Some(_) { continue }
+                    // One that goes straight out again has loads outside too, but the parent sees those itself.
+                    for j in 0..slews.len() {
+                        // The parent can only save gates in front of a pin if it knows what a slow edge costs behind it.
+                        let w = Wave { rise_slew: slews[j], fall_slew: slews[j], ..t.waves[net] }
+                        let (r, f) = t.agreed_limits(returning, net, t.limits_from(n, m, u, net, w, true))
+                        if r < ALWAYS { rise[j] = std.num.max(rise[j], t.around.period - r) }
+                        if f < ALWAYS { fall[j] = std.num.max(fall[j], t.around.period - f) }
+                    }
                     continue
                 }
+                let inside = t.load_from(n, m, u, net, true)
                 for j in 0..loads.len() {
                     // An output can come straight from an input. Then its driver is outside, and sees the load too.
                     let w = t.wave_at(n, m, net, inside + loads[j])
@@ -353,7 +388,7 @@ pub fn Linked.describe(l: Linked, t: Timer, m: synth.tech.Model, uses: Vec<u64>,
             }
             if edges[k] is .None {
                 pin.arcs.push(if p.is_input {
-                    synth.tech.Arc { from: 0, kind: .Setup { clock: .Rise }, sense: .Either, rise: row([0.0], [rise]), fall: row([0.0], [fall]), rise_slew: .None, fall_slew: .None }
+                    synth.tech.Arc { from: 0, kind: .Setup { clock: .Rise }, sense: .Either, rise: row(slews, rise), fall: row(slews, fall), rise_slew: .None, fall_slew: .None }
                 } else {
                     synth.tech.Arc { from: 0, kind: .Launch { from: .Rise }, sense: .Either, rise: row(loads, [w.rise for w in waves]), fall: row(loads, [w.fall for w in waves]), rise_slew: row(loads, [w.rise_slew for w in waves]), fall_slew: row(loads, [w.fall_slew for w in waves]) }
                 })

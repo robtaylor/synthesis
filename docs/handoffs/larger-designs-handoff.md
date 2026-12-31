@@ -8,7 +8,7 @@
 
 **Goal of this session:** map designs with many copies of a module without flattening them, at little cost in speed and area. This is WS3 of the [plan](../plans/larger-designs.md).
 
-**Next session should pick up:** follow-up 1. The branch `price` has a try at a limit on what speed may cost. Follow-up 8 is independent of it.
+**Next session should pick up:** route the new array for full speed (follow-up 7). Then see why `ibex_core` takes so long (follow-up 8).
 
 **Verification command:**
 
@@ -17,7 +17,7 @@
 ~/.blood/bin/blood build synth.main -o build/synth
 python3 tests/gate/check_netlists.py SYNTH_IMPORT build/synth ABC LIBERTY... \
   --rtl importer/tests/rtl/{boundaries,hierarchy,macros,kept_clocks}.sv "--map=--keep-levels 9" --break 8
-# Expect: 51 tests pass, "ok: built", "ok" for each of the four files, and all 104 wrong netlists found.
+# Expect: 54 tests pass, "ok: built", "ok" for each of the four files, and all 104 wrong netlists found.
 ```
 
 A build that's refused leaves the old binary in place, so check for `ok: built`.
@@ -44,43 +44,17 @@ A build that's refused leaves the old binary in place, so check for `ok: built`.
 | #21 | Compare with stored results of Yosys in CI |
 | #23 | Compare the routed Gemmini arrays with the right clock latency |
 | #24 | Time the mapper in CI, next to the version before and Yosys |
+| #25 | See through modules that pass a signal on, and give each input its own load and slews |
 
 ## Open follow-ups (priority-ordered)
 
-### 1. Exact timing for signals that pass through a module (medium, important)
+### 1. Loads of outputs that feed the same module (small)
 
-The user asked on 2026-12-30 to treat this as important. An output that comes straight from an input is one wire, but the parent sees two. #15 made the output get later with its load, which took the Gemmini array from 1458 to 622 ps. The timing that the parent is sized with is still wrong in three ways:
+`Linked.port_loads` has the load of each pin, but only inputs use it. If an output is connected outside to an input of the same use, `Linked.describe` counts that input's load as part of the output's own, and the parent adds it again. In `Linked.bounds` that load is missing. Use `port_loads` for outputs too, and measure it, because it can change results.
 
-- The driver of the input doesn't see the load behind the output, so it can be too weak.
-- The output doesn't show the other loads on the input, so what follows it is timed too early.
-- `Linked.bounds` gives such an output no load and no limit.
+`Linked.describe` also scans all sinks of a net for each use and slew. On a net that many modules share, that's quadratic. The sinks inside a use are next to each other in the list, so a search could find them.
 
-The reported delay is right, because the linked design has one wire. But `refine` can only reject a bad result, and not find the better one.
-
-**Tried, and not merged:** the branch `see-through` connects whatever such an output feeds to the net at the input, and leaves the output pin open. The proof accepts that, and the design is right. But on top of #17 it made the Gemmini array 0.3 to 2.4% larger at fixed periods, and 17% larger as fast as possible, for 1 ps. With `--keep-from 300` it was 3% faster and 22% larger. `ibex_core` got 1.2% smaller in one setting and 1.4% slower in another. A better model shouldn't make designs larger, so something else is probably off. Two suspects:
-
-- **Outputs that share a net.** `Linked.describe` times each of them without the load of the others, so the parent sees them too early. Either note in the `Cell` which outputs are one net, or let the parent read only one of them.
-- **`refine` takes any gain in speed at any price.** As fast as possible, it accepted 3 ps for 18% more area. Since #18 it makes modules smaller again where that costs no speed, but the tiles of Gemmini are on the slowest paths and stay large. Try a limit on what a picosecond may cost.
-
-The second suspect was right, for Gemmini. `refine` tries two drafts for each module, and it took the second for 0.4% more speed and 21% more area.
-
-**A limit on the price** is on the branch `price`, and on `see-through-2` together with `see-through`. Without a period, a design is as good as `price * delay^4`. `refine` first takes everything that's faster, as before, and notes the best design on the way, after every change it keeps. It goes back to that one before it makes modules smaller, and from then on more speed has to be worth its price. Limiting each step instead doesn't work, because a costly step can pay off later. With 8 instead of 4, the tiles stay as large as before. Delay in ps and area, as fast as possible:
-
-| | `main` | `price` | `see-through-2` |
-|---|---|---|---|
-| Gemmini, tiles kept by name | 622.5 / 84,333 | 622.5 / 84,297 | 642.7 / 80,675 |
-| Gemmini, `--keep-from 300` | 831.4 / 68,458 | 845.5 / 62,799 | 814.2 / 61,068 |
-| `ibex_core`, `--keep-levels 1` | 1054.5 / 1378 | 1055.6 / 1376 | 1060.9 / 1371 |
-| `gemm_layer`, `--keep-from 300` | 423.2 / 156,758 | not measured | 423.2 / 156,758 |
-
-With a period, the limit changes nothing. There, `see-through` alone made the Gemmini array 2.4% larger at 640 ps and 0.6% larger at 700 ps, and `ibex_core` with `--keep-levels 1` 1.2% smaller at 1300 ps.
-
-**The tiles get 3% slower with `see-through` because of how they're sized.** One draft of `Tile` (number 11) gives `main` its good result: when it's sized for 606 ps, it gets 622 ps with an area of 281. With `see-through`, the same draft sized for 607 ps only gets 638 ps with 277. Two other ideas were tried, made no difference, and were taken out again:
-
-- **Outputs that share a net:** `Linked.describe` added the load of the others to each of them, in equal shares. All three designs came out the same.
-- **A third choice in `refine`:** the draft with the least `price * delay^4`, next to the two that it tries now.
-
-**Next:** find out what stops the sizing of draft 11 at 638 ps. Compare its bounds with and without `see-through`, first for the inputs that go straight through, which now have the load of what's behind them. If it's fixed, merge both branches. Until then, `price` alone is hardly worth it. Both still need a unit test, the netlist check with `--break 8`, new numbers in `results.json` if they change, and /simplify.
+A design with several modules weighs speed against price with `EXCHANGE`, but a flat one still takes the cheapest draft within 2% of the fastest (`best_of`). See if both should use the same rule.
 
 ### 2. Keep whole tiles on Gemmini (medium)
 
@@ -112,12 +86,12 @@ It's the only module of `ibex_core` without a proof. This belongs to WS6, with t
 - **Give `--latency` for large designs.** Without it, `route.py` assumes that the clock takes 36 ps to the registers. It takes about 400 in our array and 515 in that of Yosys. The tile isn't affected, because its slowest paths go from port to port.
 - **The last step runs out of memory for the array from Yosys.** The power analysis needs more than the 15 GB that Docker has. The routed design is complete before that. OpenSTA can time it from `6_final.v`, `6_final.sdc` and `6_final.spef`. For our array that gives exactly the timing of the flow. The areas above are from OpenSTA too, for both. They leave out 10,774 cells that aren't in the netlist, worth 0.5% of our area.
 - **To start it again:** make a directory with the netlists and a `summary.json` like the one that `compare_yosys.py --keep` writes, with `gemmini` as `top`. Then run `route.py DIRECTORY --runs 1 --jobs 1 --cores 6 --seconds 28800 --latency 400 --equal-speed`. The latency is the same for both tools there, so each needs its own run.
-- **Being routed since 2026-12-31:** our netlist for full speed, with a latency of 515 ps. HighTide routes the array at 1500 ps on ASAP7, with 660,386 cells and a shortest period of 1416 ps.
+- **Our array for full speed isn't routed yet.** The netlist from before follow-up 1, with an area of 117,566, ran out of the 15 GB of Docker in detailed routing after two hours. Map it again, because it gets much smaller since #25, and use a latency of about 500 ps. HighTide routes the array at 1500 ps on ASAP7, with 660,386 cells and a shortest period of 1416 ps.
 - **Same cells for both tools:** use `--dont-use '*x1p*_ASAP7*,*xp*_ASAP7*,SDF*,ICG*'`, as OpenROAD-flow-scripts does. The 622 ps in the mapping reference were measured with all cells.
 
 ### 8. Run time of `ibex_core` (medium)
 
-A CI job on pull requests times the mapper next to the version before and Yosys, on the same computer (#24). It only shows a trend. On `ibex_core`, ours takes longer than one run of Yosys. Find out where the time goes: the number of recipes, or the sizing.
+A CI job on pull requests times the mapper next to the version before and Yosys, on the same computer (#24). It only shows a trend. On `ibex_core`, ours takes 3.6 times as long as one run of Yosys on four cores, and 9 times the CPU time. Two builds of the same mapper differ by about 4%. Find out where the time goes: the number of recipes, or the sizing.
 
 ### 9. `mac` is slower without a period (small)
 
@@ -125,6 +99,7 @@ A CI job on pull requests times the mapper next to the version before and Yosys,
 
 ## Critical context
 
+- **Tried for #25 and dropped,** because they gained nothing once the loads and slews were right: judging the arrival at each use by that use's own limits, keeping changes that only cost area for a while, and not shrinking gates below zero slack in a module that misses its target.
 - **Test the proof after changing it.** `check_netlists.py --break 8` makes wrong netlists, and the proof has to fail on them. Yosys's `opt` after a first round of `equiv_simple` removed points that weren't proved yet, so wrong netlists passed. `connect -set` without `-nounset` takes away drivers.
 - **To test the arrivals, force them.** The small designs in the netlist check rarely end up with a draft made with arrivals: 1 of 13 modules did. For the pull request, a changed copy of `refine` that always took such a draft was built and proved too. With it, 12 of the 13 used one.
 - **`refine` needs a way out.** Drafting with arrivals from the first link made `gemm_layer` 18% slower than no arrivals at all, until `refine` also tried the best draft without them.

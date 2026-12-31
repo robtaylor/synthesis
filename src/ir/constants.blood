@@ -31,11 +31,7 @@ pub fn Design.push_constants(mut d: Design, children_first: Vec<u64>) {
             instead.insert(i, d.modules[k].nodes.len())
             d.modules[k].nodes.push(Node { op: .Const { value }, ty: node.ty, args: [], from: node.from.clone() })
         }
-        if !instead.is_empty() {
-            for n in mut d.modules[k].nodes { n.args = [instead.lookup(a) ?? a for a in n.args] }
-            for f in mut d.modules[k].facts { f.args = [instead.lookup(a) ?? a for a in f.args] }
-            for o in mut d.modules[k].outputs { o.value = instead.lookup(o.value) ?? o.value }
-        }
+        d.modules[k].redirect(instead)
         for n in d.modules[k].nodes {
             let .Inst(inst) = n.op else { continue }
             let .Some(child) = index.lookup(inst.of) else { continue }
