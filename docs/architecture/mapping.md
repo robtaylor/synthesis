@@ -177,6 +177,8 @@ So it helps most with kept modules and a period. It's a bad choice for a flat de
 
 Restructuring in ABC blurs or drops origins, so `recover.blood` works them out again. It simulates the graph before and after ABC with the same 10,240 random input patterns. A signal that has the same function as one of our gates that's in use, or its inverse, gets that gate's origins. Any other signal gets the origins of what it feeds. Rare signals, which change in fewer than 8 patterns, must also depend on the same inputs to match.
 
+The simulation goes through all signals for 512 patterns at a time, and through the inputs that each signal depends on for 64 inputs at a time. Keeping all of that at once took memory that grew with the square of the module.
+
 A buffer takes the origin of its driver. Every cell in the Verilog has a `src` attribute with up to 24 places. Flops also have a `register` attribute with the RTL name and bit, and `is_inverted` says whether the flop stores the inverse.
 
 ## Modules

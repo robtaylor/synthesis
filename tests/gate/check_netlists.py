@@ -68,10 +68,13 @@ def has_macros(liberty: str) -> bool:
     return bool(re.search(r"^\s*memory\s*\(", read(liberty), re.MULTILINE))
 
 
+def map_command(options: argparse.Namespace, ir: Path, out: Path, *extra: str) -> list[str]:
+    files = [str(ir), str(out), *options.liberty]
+    return [options.synth, "map", "--abc", options.abc, *extra, *options.map.split(), *files]
+
+
 def map_design(options: argparse.Namespace, ir: Path, out: Path, *extra: str) -> subprocess.CompletedProcess:
-    return run(
-        options.synth, "map", "--abc", options.abc, *extra, *options.map.split(), str(ir), str(out), *options.liberty
-    )
+    return run(*map_command(options, ir, out, *extra))
 
 
 def map_report(options: argparse.Namespace, ir: Path, out: Path, *extra: str) -> dict[str, list[str]]:
