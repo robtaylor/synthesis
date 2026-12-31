@@ -45,12 +45,13 @@ jobs:
           grep -q "^ok: built" build/log
       - name: Prove netlists, and check that wrong ones are found
         run: |
+          # These take seconds. The limit is for slow runners, and a proof that hits it shouldn't pass unnoticed.
           source "$TOOLS/oss-cad-suite/environment"
           python3 tests/gate/check_netlists.py build/importer/synth-import build/synth "$TOOLS/abc/abc" "$TOOLS"/asap7/*.lib* \
-            --rtl importer/tests/rtl/{boundaries,hierarchy,macros,kept_clocks,surroundings}.sv "--map=--keep-levels 9" --break 8
+            --rtl importer/tests/rtl/{boundaries,hierarchy,macros,kept_clocks,surroundings}.sv "--map=--keep-levels 9" --break 8 --seconds 300 --must-finish
           # Registers that are the same are only joined with a period.
           python3 tests/gate/check_netlists.py build/importer/synth-import build/synth "$TOOLS/abc/abc" "$TOOLS"/asap7/*.lib* \
-            --rtl importer/tests/rtl/same_registers.sv "--map=--period 500" --break 8
+            --rtl importer/tests/rtl/same_registers.sv "--map=--period 500" --break 8 --seconds 300 --must-finish
       - name: Compare delay and area with results.json and yosys.json
         run: |
           source "$TOOLS/oss-cad-suite/environment"
