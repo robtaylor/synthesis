@@ -124,12 +124,26 @@ Some RAM models give the same delay for any load. The first buffering pass there
 
 ## Registers that do nothing
 
-Two kinds of register bits are left out, and each is reported with its line:
+Four kinds of register bits are left out, and each is reported with its line:
 
 - Bits that can never leave their reset value. They become constants, which assumes the reset is applied before the register is used.
+- Bits without a reset that only ever load one constant. Their power-up value is `any`, so it can be that constant.
+- Bits that always have the same value as an earlier one, which is used instead. Both have the same clock, edge and reset. If neither has a reset, their power-up values are `any`, so they can be the same.
 - Bits that nothing reads, apart from other such bits.
 
-The search repeats until it finds no more, because leaving a bit out can show that others aren't needed. Synchronizers are always kept. A power-up value can't be kept in a flop, so it gives a warning.
+`settle.blood` finds the first three by assuming too much and taking it back. It assumes that all bits with the same clock and reset value are the same, builds the logic again with that, and splits those that then load different things. That goes on until nothing changes, so two counters that go together are found too. After 500 rounds it gives up and leaves the registers in, because each round only settles one more stage of a long shift register. The whole search repeats until it finds no more, because leaving a bit out can show that others aren't needed.
+
+Designers sometimes copy a register on purpose, to split a large load. Ibex does that for part of the instruction. Joining such copies cost no speed that we could measure. These are medians of `ibex_core` with its input in five orders, on 2026-12-31:
+
+| Options | Delay before, ps | Delay, ps | Area before | Area |
+|---|---|---|---|---|
+| none | 827 | 823 | 1424 | 1496 |
+| `--period 1300` | 1295 | 1292 | 1170 | 1158 |
+| `--period 1300 --keep-levels 1` | 1298 | 1296 | 1308 | 1294 |
+
+Without a period, single runs go from 794 to 855 ps and from 1404 to 1541 of area before the change, so neither difference in the first row means much.
+
+Synchronizers are always kept. So are registers without a reset whose power-up value isn't `any`. A power-up value can't be kept in a flop, so it gives a warning.
 
 ## Candidates
 

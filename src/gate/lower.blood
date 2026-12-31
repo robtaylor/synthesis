@@ -671,6 +671,11 @@ priv fn Lowerer.start_register(mut l: Lowerer, m: synth.tech.Model, i: u64) fail
             bits.push(if v { TRUE } else { FALSE })
             continue
         }
+        if l.idle.stand_in(i, k) is .Some((node, bit)) {
+            assert node < i || (node == i && bit < k)
+            bits.push(if node == i { bits[bit] } else { l.values[node][bit] })
+            continue
+        }
         let value: Option<bool> = if resets.is_empty() { .None } else { .Some(resets[k] == TRUE) }
         let need = FlopNeed { negedge: reg.negedge, async_reset: value }
         let kind = find_flop(m, need) ?? (fail MapError { node: .Some(i), message: "the library has no flop for this register" })

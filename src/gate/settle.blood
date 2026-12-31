@@ -1,22 +1,15 @@
 /// Finds register bits that the design doesn't need.
 namespace synth.gate
 
-/// What's known about a signal when some registers are assumed to be constant.
-@derive(Copy, Eq)
-priv enum Known { Zero, One, Varies }
-
-priv fn known_literal(values: Vec<Known>, lit: u64) -> Known {
-    match values[lit >> 1] {
-        .Varies => .Varies
-        v => if (v is .One) == (lit & 1 == 0) { .One } else { .Zero }
-    }
-}
-
 /// Why a register bit isn't needed.
 @derive(Copy, Eq)
 pub enum Reason {
     /// It never leaves its reset value, which is this. That counts on the reset being used before the register is.
     Stuck(bool)
+    /// It has no reset, and never loads anything but this. Its power-up value can be anything, so it can be this too.
+    Always(bool)
+    /// It always has the same value as this bit of this node, which comes earlier.
+    Same { node: u64, bit: u64 }
     /// Nothing reads it, apart from other bits like it.
     Unread
 }
@@ -29,10 +22,15 @@ pub fn Idle.new() -> Idle { Idle { bits: Map.new() } }
 /// The constant to use instead of a register bit, if it's left out.
 pub fn Idle.value(idle: Idle, node: u64, bit: u64) -> Option<bool> {
     match idle.bits.lookup((node, bit)) {
-        .Some(.Stuck(v)) => .Some(v)
+        .Some(.Stuck(v)) | .Some(.Always(v)) => .Some(v)
         .Some(.Unread) => .Some(false)
-        .None => .None
+        .Some(.Same { .. }) | .None => .None
     }
+}
+
+/// The register bit to use instead of this one, if it's left out for that.
+pub fn Idle.stand_in(idle: Idle, node: u64, bit: u64) -> Option<(u64, u64)> {
+    if idle.bits.lookup((node, bit)) is .Some(.Same { node: other, bit: k }) { .Some((other, k)) } else { .None }
 }
 
 /// Finds the register bits that do nothing. Leaving some out can show that others aren't needed either.
@@ -40,46 +38,153 @@ pub fn find_idle(m: synth.ir.Module, model: synth.tech.Model) -> Idle fails { Ma
     let idle = Idle.new()
     loop {
         let before = idle.bits.len()
-        lower(m, model, Style.plain(), idle)?.add_idle(m, mut idle)
+        let l = lower(m, model, Style.plain(), idle)?
+        l.add_constant(m, false, mut idle)
+        l.add_constant(m, true, mut idle)
+        l.add_unread(m, mut idle)
+        // Only once the others are gone, because it takes longer.
+        if idle.bits.len() == before { l.add_same(m, mut idle) }
         if idle.bits.len() == before { break idle }
     }
 }
 
-/// Adds the register bits of a graph that do nothing. Synchronizers are left alone.
-priv fn Lowered.add_idle(l: Lowered, m: synth.ir.Module, mut out: Idle) {
-    let input_of = Vec.filled(l.registers.len(), 0u64)
-    for k in 0..l.inputs.len() { if l.inputs[k] is .Register { index } { input_of[index] = l.graph.inputs[k] } }
-    // Assume every bit with a reset is stuck, and drop the ones that aren't until nothing changes.
+/// The registers by the variable of the graph that has their output.
+priv fn Lowered.registers_by_input(l: Lowered) -> Map<u64, u64> {
+    let at: Map<u64, u64> = Map.new()
+    for k in 0..l.inputs.len() { if l.inputs[k] is .Register { index } { at.insert(l.graph.inputs[k], index) } }
+    at
+}
+
+/// The literal for `lit`, given the one of each variable.
+priv fn value_of(value: Vec<u64>, lit: u64) -> u64 { flip(value[lit >> 1], lit & 1 == 1) }
+
+/// How often an assumption is corrected before the search gives up and leaves the registers in. Each round goes through
+/// all logic, and only settles one more stage of a long shift register.
+const MOST_ROUNDS: u64 = 500
+
+/// What a register bit is assumed to be.
+@derive(Copy)
+priv enum Assumed {
+    Constant(bool)
+    /// The same as this one, which can be itself. That one has to say so of itself too.
+    LikeRegister(u64)
+}
+
+/// A literal for each variable, if the registers are as assumed. Signals with the same literal are the same.
+priv fn Lowered.values_if(l: Lowered, assumed: Vec<Assumed>) -> Vec<u64> {
+    let register_at = l.registers_by_input()
+    let g = Aig.new()
+    let own = [if assumed[k] is .LikeRegister(other) && other == k { g.input() } else { FALSE } for k in 0..assumed.len()]
+    let value = Vec.filled(l.graph.len(), FALSE)
+    for v in 1..l.graph.len() {
+        value[v] = if l.graph.is_and(v) {
+            g.and(value_of(value, l.graph.left[v]), value_of(value, l.graph.right[v]))
+        } else if register_at.lookup(v) is .Some(k) {
+            let held = match assumed[k] {
+                .Constant(x) => if x { TRUE } else { FALSE }
+                .LikeRegister(other) => own[other]
+            }
+            // The graph has the output pin, which can be the inverse of the register.
+            flip(held, l.kinds[l.registers[k].kind].is_inverted)
+        } else {
+            g.input()
+        }
+    }
+    value
+}
+
+/// What a register loads, given the literal of each variable.
+priv fn Lowered.loaded(l: Lowered, value: Vec<u64>, k: u64) -> u64 {
+    flip(value_of(value, l.outputs[l.registers[k].data]), l.kinds[l.registers[k].kind].is_data_inverted)
+}
+
+/// Adds the register bits that are constant, if those without a reset start with `guess`. Synchronizers are left alone.
+priv fn Lowered.add_constant(l: Lowered, m: synth.ir.Module, guess: bool, mut out: Idle) {
+    // Assume that every bit is constant, and drop the ones that aren't until nothing changes.
     let held: Vec<Option<bool>> = []
+    let resets: Vec<bool> = []
     for r in l.registers {
         let .Reg(reg) = m.nodes[r.node].op else { continue }
-        held.push(if reg.reset is .Some(x) && !reg.is_sync { .Some(bit_of(x.value, r.bit)) } else { .None })
+        resets.push(reg.reset is .Some(_))
+        // Two guesses only go together if the second one counts on what the first one found.
+        held.push(if out.value(r.node, r.bit) is .Some(v) { .Some(v) } else if reg.is_sync { .None } else if reg.reset is .Some(x) { .Some(bit_of(x.value, r.bit)) } else if reg.init is .Some(_) { .None } else { .Some(guess) })
     }
+    let round: u64 = 0
     loop {
-        let values = Vec.filled(l.graph.len(), Known.Varies)
-        values[0] = .Zero
-        for k in 0..l.registers.len() {
-            // The graph has the output pin, which can be the inverse of the register.
-            if held[k] is .Some(v) { values[input_of[k]] = if v != l.kinds[l.registers[k].kind].is_inverted { .One } else { .Zero } }
-        }
-        for v in 1..l.graph.len() {
-            if !l.graph.is_and(v) { continue }
-            let (a, b) = (known_literal(values, l.graph.left[v]), known_literal(values, l.graph.right[v]))
-            values[v] = if a is .Zero || b is .Zero { .Zero } else if a is .One && b is .One { .One } else { .Varies }
-        }
+        if round == MOST_ROUNDS { return }
+        round += 1
+        let value = l.values_if([if held[k] is .Some(v) { .Constant(v) } else { .LikeRegister(k) } for k in 0..l.registers.len()])
         let changed = false
         for k in 0..l.registers.len() {
             let .Some(v) = held[k] else { continue }
-            let r = l.registers[k]
-            let wanted: Known = if v != l.kinds[r.kind].is_data_inverted { .One } else { .Zero }
-            if known_literal(values, l.outputs[r.data]) == wanted { continue }
+            if l.loaded(value, k) == (if v { TRUE } else { FALSE }) { continue }
             held[k] = .None
             changed = true
         }
         if !changed { break }
     }
-    for k in 0..l.registers.len() { if held[k] is .Some(v) { out.bits.insert((l.registers[k].node, l.registers[k].bit), .Stuck(v)) } }
+    for k in 0..l.registers.len() {
+        let key = (l.registers[k].node, l.registers[k].bit)
+        if held[k] is .Some(v) && !out.bits.contains(key) { out.bits.insert(key, if resets[k] { .Stuck(v) } else { .Always(v) }) }
+    }
+}
 
+/// What two registers need to have in common before they can be the same. The first one is the group that they were in.
+@derive(Copy, Eq, Hash)
+priv struct Likeness { group: u64, data: u64, reset: u64 }
+
+/// Adds the register bits that always have the same value as an earlier one.
+///
+/// Registers without a reset can power up with different values. As theirs can be anything, it can be the same too.
+priv fn Lowered.add_same(l: Lowered, m: synth.ir.Module, mut out: Idle) {
+    let count = l.registers.len()
+    // Assume that all bits with the same clock and reset value are the same, and split the groups until nothing changes.
+    // A group goes by its first register.
+    let group: Vec<u64> = []
+    let first: Map<(u64, bool, u64), u64> = Map.new()
+    for k in 0..count {
+        let r = l.registers[k]
+        let .Reg(reg) = m.nodes[r.node].op else { continue }
+        // Each synchronizer, and each register with a power-up value, stays by itself.
+        let start: u64 = if reg.reset is .Some(x) { if bit_of(x.value, r.bit) { 1 } else { 0 } } else { 2 }
+        let key = (r.clock, reg.negedge, start)
+        if reg.is_sync || reg.init is .Some(_) {
+            group.push(k)
+        } else if first.lookup(key) is .Some(other) {
+            group.push(other)
+        } else {
+            first.insert(key, k)
+            group.push(k)
+        }
+    }
+    let round: u64 = 0
+    loop {
+        if round == MOST_ROUNDS { return }
+        round += 1
+        let value = l.values_if([.LikeRegister(x) for x in group])
+        let is_split = false
+        let split: Vec<u64> = []
+        let found: Map<Likeness, u64> = Map.new()
+        for k in 0..count {
+            let r = l.registers[k]
+            let reset: u64 = if r.reset is .Some(at) { flip(value_of(value, l.outputs[at]), l.kinds[r.kind].is_reset_low) } else { FALSE }
+            let like = Likeness { group: group[k], data: l.loaded(value, k), reset }
+            let home = found.lookup(like) ?? k
+            if home == k { found.insert(like, k) }
+            if home != group[k] { is_split = true }
+            split.push(home)
+        }
+        group = move split
+        if !is_split { break }
+    }
+    for k in 0..count {
+        let (r, other) = (l.registers[k], l.registers[group[k]])
+        if group[k] != k { out.bits.insert((r.node, r.bit), .Same { node: other.node, bit: other.bit }) }
+    }
+}
+
+/// Adds the register bits that nothing reads. Synchronizers are left alone.
+priv fn Lowered.add_unread(l: Lowered, m: synth.ir.Module, mut out: Idle) {
     // Everything that a port, a clock or a register in use looks at is in use.
     let is_used = Vec.filled(l.graph.len(), false)
     let is_live = Vec.filled(l.registers.len(), false)
@@ -88,11 +193,8 @@ priv fn Lowered.add_idle(l: Lowered, m: synth.ir.Module, mut out: Idle) {
     for o in l.made_clocks.values() { waiting.push(l.outputs[o] >> 1) }
     for x in l.instances { for p in x.pins { if p is .Some(.Data { output }) { waiting.push(l.outputs[output] >> 1) } } }
     for p in l.ports { if !p.is_clock { for b in 0..p.width { waiting.push(l.outputs[p.start + b] >> 1) } } }
-    let register_at: Map<u64, u64> = Map.new()
-    for k in 0..l.registers.len() {
-        register_at.insert(input_of[k], k)
-        if m.nodes[l.registers[k].node].op is .Reg(reg) && reg.is_sync { waiting.push(input_of[k]) }
-    }
+    let register_at = l.registers_by_input()
+    for v in l.graph.inputs { if register_at.lookup(v) is .Some(k) && m.nodes[l.registers[k].node].op is .Reg(reg) && reg.is_sync { waiting.push(v) } }
     let at: u64 = 0
     while at < waiting.len() {
         let v = waiting[at]
@@ -114,8 +216,24 @@ priv fn Lowered.add_idle(l: Lowered, m: synth.ir.Module, mut out: Idle) {
     }
 }
 
+/// `[3:0]`, or nothing for all bits.
+priv fn range_text(low: u64, count: u64, width: u64) -> str {
+    if count == width { "" } else if count == 1 { "[$low]" } else { "[${low + count - 1}:$low]" }
+}
+
+/// Whether `next`, `distance` bits after one that has `why`, can be in the same message.
+priv fn Reason.goes_on(why: Reason, next: Reason, distance: u64) -> bool {
+    match why {
+        .Stuck(_) => next is .Stuck(_)
+        .Always(_) | .Unread => next == why
+        .Same { node, bit } => next == Reason.Same { node, bit: bit + distance }
+    }
+}
+
 /// Joins the bits of each register into ranges, for a message.
-pub fn Idle.report(idle: Idle, d: synth.ir.Design, m: synth.ir.Module) -> Vec<str> {
+pub fn Idle.report(idle: Idle, d: synth.ir.Design, m: synth.ir.Module, is_alone: bool) -> Vec<str> {
+    // Other modules can have registers with the same names.
+    let suffix = if is_alone { "" } else { " in ${m.name}" }
     let out: Vec<str> = []
     for i in 0..m.nodes.len() {
         let .Reg(reg) = m.nodes[i].op else { continue }
@@ -123,14 +241,16 @@ pub fn Idle.report(idle: Idle, d: synth.ir.Design, m: synth.ir.Module) -> Vec<st
         let k: u64 = 0
         while k < width {
             let start = k
-            let is_stuck = idle.bits.lookup((i, k)) is .Some(.Stuck(_))
-            while k < width && idle.bits.lookup((i, k)) is .Some(why) && (why is .Stuck(_)) == is_stuck { k += 1 }
-            if k == start {
-                k += 1
-                continue
+            k += 1
+            let .Some(why) = idle.bits.lookup((i, start)) else { continue }
+            while k < width && idle.bits.lookup((i, k)) is .Some(next) && why.goes_on(next, k - start) { k += 1 }
+            let what = match why {
+                .Stuck(_) => "never leaves its reset value"
+                .Always(v) => if v { "is always 1" } else { "is always 0" }
+                .Unread => "is never read"
+                .Same { node, bit } => "is the same as ${m.name_of(node)}${range_text(bit, k - start, m.nodes[node].ty.width())}"
             }
-            let range = if k - start == width { "" } else if k - start == 1 { "[$start]" } else { "[${k - 1}:$start]" }
-            out.push("${d.place_of(m, i)}: note: ${reg.name}$range ${if is_stuck { "never leaves its reset value" } else { "is never read" }}")
+            out.push("${d.place_of(m, i)}: note: ${reg.name}${range_text(start, k - start, width)} $what$suffix")
         }
     }
     out
