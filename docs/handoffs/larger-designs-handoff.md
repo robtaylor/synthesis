@@ -8,7 +8,7 @@
 
 **Goal of this session:** map designs with many copies of a module without flattening them, at little cost in speed and area. This is WS3 of the [plan](../plans/larger-designs.md).
 
-**Next session should pick up:** the routed array for 700 ps (follow-up 7). Then try a cheaper choice of arithmetic style (follow-up 8).
+**Next session should pick up:** the routed array for 700 ps (follow-up 7). Then the loads of outputs (follow-up 1).
 
 **Verification command:**
 
@@ -17,7 +17,7 @@
 ~/.blood/bin/blood build synth.main -o build/synth
 python3 tests/gate/check_netlists.py SYNTH_IMPORT build/synth ABC LIBERTY... \
   --rtl importer/tests/rtl/{boundaries,hierarchy,macros,kept_clocks}.sv "--map=--keep-levels 9" --break 8
-# Expect: 55 tests pass, "ok: built", "ok" for each of the four files, and all 104 wrong netlists found.
+# Expect: 55 tests pass, "ok: built", "ok" for each of the four files, and all 120 wrong netlists found.
 ```
 
 A build that's refused leaves the old binary in place, so check for `ok: built`.
@@ -87,14 +87,14 @@ It's the only module of `ibex_core` without a proof. This belongs to WS6, with t
 - **Give `--latency` for large designs.** Without it, `route.py` assumes that the clock takes 36 ps to the registers. It takes about 400 in our array and 515 in that of Yosys. The tile isn't affected, because its slowest paths go from port to port.
 - **The last step runs out of memory for the array from Yosys.** The power analysis needs more than the 15 GB that Docker has. The routed design is complete before that. OpenSTA can time it from `6_final.v`, `6_final.sdc` and `6_final.spef`. For our array that gives exactly the timing of the flow. The areas above are from OpenSTA too, for both. They leave out 10,774 cells that aren't in the netlist, worth 0.5% of our area.
 - **To start it again:** make a directory with the netlists and a `summary.json` like the one that `compare_yosys.py --keep` writes, with `gemmini` as `top`. Then run `route.py DIRECTORY --runs 1 --jobs 1 --cores 6 --seconds 28800 --latency 400 --equal-speed`. The latency is the same for both tools there, so each needs its own run.
-- **Our array for full speed doesn't fit in memory.** It has 940,016 cells, and ran out of the 15 GB of Docker in detailed routing after two hours. #25 only made it 1% smaller with the cells below. Its gain of 15% needs all cells. Mapped with `--period 700`, the array has 762,976 cells, fewer than that of Yosys. That one is being routed since 2026-12-31, with a latency of 515 ps. HighTide routes the array at 1500 ps on ASAP7, with 660,386 cells and a shortest period of 1416 ps.
+- **Our array for full speed doesn't fit in memory.** It has 940,016 cells, and ran out of the 15 GB of Docker in detailed routing after two hours. #25 only made it 1% smaller with the cells below. Its gain of 15% needs all cells. Mapped with `--period 700`, the array has 762,976 cells, fewer than that of Yosys. That one was routed without violations on 2026-12-31, with a latency of 515 ps and up to 14.3 GB, but Docker was quit before the result was saved. It's being routed again from `5_1_grt.odb`. To continue a run like that, use the flow's own targets for single steps, `make ... do-5_2_route do-5_3_fillcell do-5_route do-6_1_fill do-6_report`. A plain `make finish` runs synthesis again. HighTide routes the array at 1500 ps on ASAP7, with 660,386 cells and a shortest period of 1416 ps.
 - **Same cells for both tools:** use `--dont-use '*x1p*_ASAP7*,*xp*_ASAP7*,SDF*,ICG*'`, as OpenROAD-flow-scripts does. The 622 ps in the mapping reference were measured with all cells.
 
 ### 8. Run time of `ibex_core` (medium)
 
-A CI job on pull requests times the mapper next to the version before and Yosys, on the same computer (#24). It only shows a trend. Before #26, ours took 3.6 times as long as one run of Yosys on four cores, and 9 times the CPU time. Two builds of the same mapper differ by about 4%.
+A CI job on pull requests times the mapper next to the version before and Yosys, on the same computer (#24). It only shows a trend. For `ibex_core`, ours takes 2.4 times as long as one run of Yosys on four cores. Before #26 it was 3.6 times. Two builds of the same mapper differ by about 4%.
 
-About 90% of the CPU time is ABC. Our own code, sizing included, took 15 of 170 seconds. #26 shares the rounds that several recipes begin with, which saves 22% without changing a netlist. Now half of what's left goes into trying six arithmetic styles, each with a recipe of 13 seconds. Try choosing the style with a cheaper recipe, and check how often it picks another one. Cheaper options for `&dch` were tried: `-g` and `-x` made `ibex_core` 6 and 9% slower.
+About 90% of the CPU time is ABC. Our own code, sizing included, took 15 of 170 seconds. #26 shares the rounds that several recipes begin with, which saves 22% without changing a netlist. Now half of what's left goes into trying six arithmetic styles, each with a recipe of 13 seconds. A cheaper recipe can't choose the style: it often picks another one. But trying each style with `&nf` too gives better results without a period. Over 65 LogikBench designs with several styles, they get 0.6% faster and 4.5% smaller on average. With a period it gained nothing, and with several modules `ibex_core --keep-levels 1` got 5.5% slower, so it isn't used in either case. The late recipes of `refine` only use the style that was best before, so a better way to choose the style of a kept module could still help. Cheaper options for `&dch` were tried: `-g` and `-x` made `ibex_core` 6 and 9% slower.
 
 ### 9. `mac` is slower without a period (small)
 
@@ -109,6 +109,7 @@ About 90% of the CPU time is ABC. Our own code, sizing included, took 15 of 170 
 - **Keeping small wrappers was tried and dropped.** When inlining a module would make 400 copies, its small parent can be kept instead, so that it's merged there. That worked, but once the buffers were fixed, the mapper found as good a split without it.
 - **When a module meets its limits but the design gets slower, the limits are wrong.** Compare the module's own delay with that of the design for each try in `refine`. That found two bugs, which had looked like bad luck with the order of changes. Printing the lines in the report works, because `dbg` does nothing in a release build.
 - **Small changes move the results.** Other orders of the same steps moved the delay or area of `ibex_core` by several percent in either direction. Measure `ibex_core` with `--period 1300 --keep-levels 1`, with `--keep-levels 1`, with `--period 1300 --keep-from 500`, with `--period 1300 --keep-from 1`, and `gemm_layer` with `--keep-from 300`.
+- **Kill the whole process group when a mapping takes too long.** `timeout` only stops the mapper, and its ABC processes go on. With `python3`, start it with `start_new_session` and use `killpg`. While an array is being routed, map only small designs.
 - **Time old and new in turn, with nothing else running.** The CPU time of the same run varies by up to 30% with what runs next to it. This made a change look 13% faster on `ibex_core` that gains nothing there.
 - **Keep the order of `Parts.units`.** `refine` goes through them in order, and another order gives other results.
 - **The importer stays on slang and sv-elab.** The user confirmed this on 2026-12-30, instead of Surelog. If sv-elab gets in the way, write our own lowering on slang's syntax tree. Its project doesn't accept contributions written with AI.

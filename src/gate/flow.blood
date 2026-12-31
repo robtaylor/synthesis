@@ -27,6 +27,9 @@ pub struct Options {
 /// One round of restructuring in ABC, after a mapping.
 const ROUND: str = "&st; &syn2; &if -g -K 6; &synch2; &nf"
 
+/// Without a period, every arithmetic style of a design with only one module is also tried with this recipe. The best style with it can be another one.
+const QUICK: str = "&nf"
+
 /// Ways to restructure and map logic. The arithmetic styles are compared with the first, which does well on most modules.
 /// Arithmetic does best if its structure is kept, as the second does.
 /// Control logic wants more, and nothing wins everywhere. `-R` trades some delay for area, which sizing
@@ -318,7 +321,8 @@ priv fn Kit.candidates(kit: Kit, logic: u64, places: Vec<str>, arrivals: Vec<f64
 }
 
 /// Maps one module with the first recipe, as if nothing but the usual surroundings were around it. `d` says where things are in the source.
-priv fn Kit.map_module(kit: Kit, d: synth.ir.Design, original: synth.ir.Module, rams: Vec<RamMacro>, work: str, period: f64) -> Unit needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { MapError, FormatError, synth.ir.Loop, std.sys.IoError } {
+/// `is_alone` says whether the design has no other modules.
+priv fn Kit.map_module(kit: Kit, d: synth.ir.Design, original: synth.ir.Module, rams: Vec<RamMacro>, work: str, period: f64, is_alone: bool) -> Unit needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { MapError, FormatError, synth.ir.Loop, std.sys.IoError } {
     let chosen = use_rams(original, kit.model, rams)
     let module = build_memories(chosen.module, chosen.refused)?
     let idle = find_idle(module, kit.model)?
@@ -341,7 +345,16 @@ priv fn Kit.map_module(kit: Kit, d: synth.ir.Design, original: synth.ir.Module, 
     }
     let u = Unit { module, inlined: [], period, logics, drafts: [], built: [], best: 0, is_full: false, work: work.clone(), edges: [], memories: chosen.report.clone(), warnings }
     let ways = kit.ways()
-    let candidates = [Candidate { logic: k, recipe: ways[0].clone(), work: "$work/style-${u.logics[k].style.name()}", from: .None, arrivals: [] } for k in 0..u.logics.len()]
+    let tries = [("style", ways[0].clone())].to_vec()
+    // Without a period, a style that's worse with the first recipe can be the best with a quick one. With a period, that gains nothing.
+    // With several modules, the best style for one of them isn't always the best for the design, and that made one design 5% slower.
+    if is_alone && ways.len() > 1 && u.logics.len() > 1 && kit.options.period <= 0.0 { tries.push(("quick", Recipe.alone(QUICK))) }
+    let candidates: Vec<Candidate> = []
+    for (name, recipe) in tries {
+        for k in 0..u.logics.len() {
+            candidates.push(Candidate { logic: k, recipe: recipe.clone(), work: "$work/$name-${u.logics[k].style.name()}", from: .None, arrivals: [] })
+        }
+    }
     u = kit.build_all(move u, candidates)?
     let edges: Vec<Option<synth.tech.Edge>> = []
     for p in u.netlist().ports {
@@ -358,10 +371,13 @@ priv fn Kit.map_module(kit: Kit, d: synth.ir.Design, original: synth.ir.Module, 
 
 /// Tries the other recipes too, with the arithmetic that did best.
 priv fn Kit.complete(kit: Kit, move given: Unit) -> Unit needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { MapError, FormatError, synth.ir.Loop, std.sys.IoError } {
-    // It was made with the first recipe, so the others can start from it.
-    let first = given.drafts[given.best].way.clone()
-    let places = [if k == 0 { first.work.clone() } else { "${given.work}/recipe-$k" } for k in 0..kit.ways().len()]
-    let all = kit.candidates(first.logic, places, [])
+    // The draft of that arithmetic with the first recipe, which the others can start from. Those come first, one for each style.
+    let logic = given.drafts[given.best].way.logic
+    let first = given.drafts[logic].way.clone()
+    let ways = kit.ways()
+    assert first.logic == logic && first.recipe.commands(ways) == ways[0].commands(ways)
+    let places = [if k == 0 { first.work.clone() } else { "${given.work}/recipe-$k" } for k in 0..ways.len()]
+    let all = kit.candidates(logic, places, [])
     let u = kit.build_all(move given, [all[k].clone() for k in 1..all.len()])?
     u.is_full = true
     u
@@ -623,6 +639,8 @@ priv struct Ready {
     /// The modules that are inlined into it already, in order.
     within: Vec<str>
     is_top: bool
+    /// Whether the design has no other modules, except those inlined into it.
+    is_alone: bool
     period: f64
 }
 
@@ -669,7 +687,7 @@ priv fn Kit.map_part(kit: Kit, job: Job, d: synth.ir.Design, x: Ready) -> Fate n
     } else {
         // Named after its place in the design, which stays the same when others are inlined.
         let work = if x.is_top { kit.options.work.clone() } else { "${kit.options.work}/module-${x.place}" }
-        let new = kit.map_module(d, m, job.rams, work, period)?
+        let new = kit.map_module(d, m, job.rams, work, period, x.is_alone)?
         new.inlined = x.within.clone()
         new
     }
@@ -711,8 +729,9 @@ priv fn Kit.map_parts(mut kit: Kit, mut d: synth.ir.Design, job: Job, hierarchy:
             }
             // Paths can go through several modules, and nobody knows yet how much time each of them has. So all of them
             // start out fast, and `refine` gives back what isn't needed.
-            let period = if is_top && out.units.is_empty() { kit.options.period } else { 0.0 }
-            ready.push(Ready { place: k, module: move module, within: move within, is_top, period })
+            let is_alone = is_top && out.units.is_empty()
+            let period = if is_alone { kit.options.period } else { 0.0 }
+            ready.push(Ready { place: k, module: move module, within: move within, is_top, is_alone, period })
         }
         let done = std.tasks.par_map_dynamic(ready, 1, { x =>
             let r: std.Result<Fate, Failure> = try { .Ok(kit.map_part(job, d, x)?) } catch {
