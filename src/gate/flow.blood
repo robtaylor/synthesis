@@ -345,7 +345,8 @@ priv fn Kit.candidates(kit: Kit, logic: u64, places: Vec<str>, arrivals: Vec<f64
 priv fn Kit.map_module(kit: Kit, d: synth.ir.Design, original: synth.ir.Module, rams: Vec<RamMacro>, work: str, period: f64, is_alone: bool) -> Unit needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { MapError, FormatError, synth.ir.Loop, std.sys.IoError } {
     let chosen = use_rams(original, kit.model, rams)
     let module = build_memories(chosen.module, chosen.refused)?
-    let idle = find_idle(module, kit.model)?
+    // Without a period, speed matters more than what the copies of a register cost.
+    let idle = find_idle(module, kit.model, kit.options.period > 0.0)?
     let logics = lower_all(module, kit.model, idle)?
     let warnings = idle.report(d, module, is_alone)
     for x in match_instances(module, kit.model)? {
