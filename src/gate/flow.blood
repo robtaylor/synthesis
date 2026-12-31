@@ -20,6 +20,8 @@ pub struct Options {
     pub period: f64
     /// Commands for ABC, instead of the usual choices. The last one has to map.
     pub recipe: Option<str>
+    /// Leaves out the drafts that take the most time after an edit, for a somewhat worse netlist.
+    pub is_quick: bool
     /// How much a percent of leakage counts, next to a percent of area.
     pub leakage_weight: f64
     /// Which modules are mapped separately. The others are inlined.
@@ -522,7 +524,8 @@ priv fn Kit.refine(mut kit: Kit, mut p: Parts, move first: Whole) -> Whole needs
     // was for other periods.
     let sized: Vec<Option<Sized>> = [.None for _ in p.units]
     if p.units.len() == 1 && p.units[0].period > 0.0 { sized[0] = .Some(Sized { aim: Aim { period: p.units[0].period, bounds: [] }, built: p.units[0].built.clone() }) }
-    kit.draft_late(mut p, now)?
+    // Arrivals change with an edit in any other module, so these drafts can hardly ever come from the cache.
+    if !kit.options.is_quick { kit.draft_late(mut p, now)? }
     // First, every module is sized for a little less time than the design takes, to make it faster. Most modules don't
     // need that, so then they're sized for just the time it takes.
     // A costly change can pay off later, so all that make it faster are kept at first. Without a period, it then goes back to
@@ -720,7 +723,7 @@ priv fn Kit.map_part(kit: Kit, job: Job, d: synth.ir.Design, x: Ready) -> Fate n
         new
     }
     if job.is_full && !u.is_full {
-        u = kit.complete(move u)?
+        if x.is_alone && kit.options.is_quick { u.is_full = true } else { u = kit.complete(move u)? }
         if x.is_alone && period <= 0.0 { kit.size_again(mut u) }
     }
     .Kept(u)

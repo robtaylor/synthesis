@@ -163,6 +163,16 @@ Times for `ibex_core --keep-levels 1` on 2026-12-31, as single runs:
 
 An edit in one module changes when signals arrive in the others. Each module is also mapped for its arrivals, and those results can't be used again.
 
+`--effort quick` leaves those drafts out. A flat design has none, so there it leaves out the seven extra recipes instead. This is `ibex_core` after the same edit, with the cache from before it, on 2026-12-31:
+
+| Options | Full | Quick | Delay, quick | Area, quick |
+|---|---|---|---|---|
+| `--keep-levels 1 --period 1300` | 14 s | 4 s | +0.4% | +6.9% |
+| `--keep-levels 1` | 29 s | 25 s | +2.3% | +2.3% |
+| `--period 1300` | 53 s | 29 s | +0.7% | +3.0% |
+
+So it helps most with kept modules and a period. It's a bad choice for a flat design without a period: `ibex_core` gets 6 to 13% slower, for about 30% less CPU time. Don't use it to judge a small change: here the full runs say that the edit saves 1.5% of area, and the quick ones that it costs 3.5%.
+
 ## Origins
 
 Restructuring in ABC blurs or drops origins, so `recover.blood` works them out again. It simulates the graph before and after ABC with the same 10,240 random input patterns. A signal that has the same function as one of our gates that's in use, or its inverse, gets that gate's origins. Any other signal gets the origins of what it feeds. Rare signals, which change in fewer than 8 patterns, must also depend on the same inputs to match.
@@ -317,7 +327,7 @@ The mean delay changed by at most 0.3% when going as fast as possible. With a pe
 ## Command
 
 ```sh
-synth map [--abc PROGRAM] [--period PS] [--dont-use NAMES] [--work DIR] [--cache DIR] [--recipe TEXT] [--leakage-weight N] [--rams FILES] [--keep FILE] [--keep-levels N] [--keep-from N] [--write-keep FILE] FILE OUTPUT LIBERTY...
+synth map [--abc PROGRAM] [--period PS] [--dont-use NAMES] [--work DIR] [--cache DIR] [--effort quick|full] [--recipe TEXT] [--leakage-weight N] [--rams FILES] [--keep FILE] [--keep-levels N] [--keep-from N] [--write-keep FILE] FILE OUTPUT LIBERTY...
 ```
 
 `--dont-use` takes a list with `*` wildcards. `--work` keeps the files exchanged with ABC.

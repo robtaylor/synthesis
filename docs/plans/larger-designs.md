@@ -125,10 +125,10 @@ First result on 2026-12-29: `ibex_core` was imported with 33 instances, inlined 
 
 ### WS4 — Caching and run time
 
-**Status:** Not started.
+**Status:** The cache is there, and `--effort quick` for runs after an edit. Results and times are in the [mapping reference](../architecture/mapping.md#cache). Incremental timing hasn't started, and there's no target for the time yet.
 
 - Cache results by the content of a module, its constraints and the technology, so that an edit only redoes the modules that it changes.
-- Reuse the work of ABC when only the clock period changes. Today a second period repeats all of it.
+- Reuse the work of ABC when only the clock period changes.
 - Make timing incremental.
 
 **Exit criteria:**
