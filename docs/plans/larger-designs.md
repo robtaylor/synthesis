@@ -165,11 +165,12 @@ The array was also routed once for each tool, ours aiming for the speed of Yosys
 
 | | Ours | Yosys | Ours relative to Yosys |
 |---|---|---|---|
-| Delay between registers, ps | 818 | 1042 | 0.78 |
-| Cell area | 61,268 | 95,116 | 0.64 |
-| Gates and registers | 479,344 | 790,235 | 0.61 |
+| Delay between registers, ps | 795 | 1027 | 0.77 |
+| Delay with ports, ps | 795 | 1034 | 0.77 |
+| Cell area | 61,555 | 95,195 | 0.65 |
+| Gates and registers | 480,745 | 790,591 | 0.61 |
 
-Neither has violations of hold times or design rules. The delay only counts paths between registers, because both runs assumed that the clock takes 36 ps to the registers. It takes 400 to 535 ps, so paths to the outputs looked too slow, and the flow worked on those for nothing. That can have made both designs larger or slower.
+Neither has violations of hold times or design rules. Both had a clock period of 782 ps, which neither met. Ports get the clock as late as registers do: about 400 ps in our array and 515 ps in that of Yosys. An earlier run assumed 36 ps for both, so the flow worked on paths to the outputs that only looked slow. With the right latency, both came out 1 to 3% faster with the same area, which may be noise. The report of the flow runs out of memory for the array from Yosys, so OpenSTA timed both, and it agrees with the flow on ours.
 
 **Exit criteria:**
 

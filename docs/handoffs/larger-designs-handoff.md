@@ -8,7 +8,7 @@
 
 **Goal of this session:** map designs with many copies of a module without flattening them, at little cost in speed and area. This is WS3 of the [plan](../plans/larger-designs.md).
 
-**Next session should pick up:** follow-up 1. The branch `price` has a try at a limit on what speed may cost. Then route both arrays again, each with its own `--latency` (follow-up 7).
+**Next session should pick up:** follow-up 1. The branch `price` has a try at a limit on what speed may cost. Follow-up 8 is independent of it.
 
 **Verification command:**
 
@@ -60,9 +60,25 @@ The reported delay is right, because the linked design has one wire. But `refine
 - **Outputs that share a net.** `Linked.describe` times each of them without the load of the others, so the parent sees them too early. Either note in the `Cell` which outputs are one net, or let the parent read only one of them.
 - **`refine` takes any gain in speed at any price.** As fast as possible, it accepted 3 ps for 18% more area. Since #18 it makes modules smaller again where that costs no speed, but the tiles of Gemmini are on the slowest paths and stay large. Try a limit on what a picosecond may cost.
 
-The parent's own delay was within about 1% of the design's, and on the slow side, in a trace of the Gemmini array with `see-through`. So the second suspect is more likely.
+The second suspect was right, for Gemmini. `refine` tries two drafts for each module, and it took the second for 0.4% more speed and 21% more area.
 
-On top of #18 (branch `see-through-2`), as fast as possible, the Gemmini array with tiles kept gets 619.9 ps and an area of 99,662, against 622.5 ps and 84,333 without. `ibex_core` with `--keep-levels 1` gets 1060.9 ps and 1371, against 1054.5 ps and 1378. At 1300 ps, `--keep-levels 1` gets smaller, 1292 against 1308, and `--keep-from 1` stays about the same, 1297 against 1295. So it still isn't worth merging. Measure it again when `refine` has a limit on cost.
+**A limit on the price** is on the branch `price`, and on `see-through-2` together with `see-through`. Without a period, a design is as good as `price * delay^4`. `refine` first takes everything that's faster, as before, and notes the best design on the way, after every change it keeps. It goes back to that one before it makes modules smaller, and from then on more speed has to be worth its price. Limiting each step instead doesn't work, because a costly step can pay off later. With 8 instead of 4, the tiles stay as large as before. Delay in ps and area, as fast as possible:
+
+| | `main` | `price` | `see-through-2` |
+|---|---|---|---|
+| Gemmini, tiles kept by name | 622.5 / 84,333 | 622.5 / 84,297 | 642.7 / 80,675 |
+| Gemmini, `--keep-from 300` | 831.4 / 68,458 | 845.5 / 62,799 | 814.2 / 61,068 |
+| `ibex_core`, `--keep-levels 1` | 1054.5 / 1378 | 1055.6 / 1376 | 1060.9 / 1371 |
+| `gemm_layer`, `--keep-from 300` | 423.2 / 156,758 | not measured | 423.2 / 156,758 |
+
+With a period, the limit changes nothing. There, `see-through` alone made the Gemmini array 2.4% larger at 640 ps and 0.6% larger at 700 ps, and `ibex_core` with `--keep-levels 1` 1.2% smaller at 1300 ps.
+
+**The tiles get 3% slower with `see-through` because of how they're sized.** One draft of `Tile` (number 11) gives `main` its good result: when it's sized for 606 ps, it gets 622 ps with an area of 281. With `see-through`, the same draft sized for 607 ps only gets 638 ps with 277. Two other ideas were tried, made no difference, and were taken out again:
+
+- **Outputs that share a net:** `Linked.describe` added the load of the others to each of them, in equal shares. All three designs came out the same.
+- **A third choice in `refine`:** the draft with the least `price * delay^4`, next to the two that it tries now.
+
+**Next:** find out what stops the sizing of draft 11 at 638 ps. Compare its bounds with and without `see-through`, first for the inputs that go straight through, which now have the load of what's behind them. If it's fixed, merge both branches. Until then, `price` alone is hardly worth it. Both still need a unit test, the netlist check with `--break 8`, new numbers in `results.json` if they change, and /simplify.
 
 ### 2. Keep whole tiles on Gemmini (medium)
 
@@ -90,11 +106,11 @@ It's the only module of `ibex_core` without a proof. This belongs to WS6, with t
 - **To repeat it for the tile:** cut the file before `module Tile_240`, so that `Tile` is the top. Then run `tests/gate/compare_yosys.py` with `--keep`, and `tests/gate/route.py` on what it leaves.
 - **One tile is done,** with results in WS5 of the [plan](../plans/larger-designs.md). After routing it's 21% faster than that of Yosys at the same area, or 43% smaller and 14% faster when it only aims for the speed of Yosys.
 - **The array is done before placement,** with results in WS5 too. Aiming for the speed of Yosys, ours has 28% less area. As fast as possible, it's 37% faster and 38% larger.
-- **Both arrays are routed,** ours aiming for the speed of Yosys, with results in WS5. Ours gets 818 ps between registers with an area of 61,268, and that of Yosys 1042 ps with 95,116. It took 74 and 90 minutes on the eight cores of Docker. That's one run of each, on 2026-12-30.
-- **The delay with ports is wrong in both.** `route.py` assumed that the clock takes 36 ps to the registers, and it takes about 400 in our array and 515 in that of Yosys. The flow spent its effort on paths to outputs that only looked slow. The tile isn't affected, because its slowest paths go from port to port. `route.py` now has `--latency`, but it's the same for both tools. For a clean comparison, route each with its own.
+- **Both arrays are routed,** ours aiming for the speed of Yosys, each with its own `--latency`, with results in WS5. Ours gets 795 ps with an area of 61,555, and that of Yosys 1027 ps with 95,195. That's one run of each, on 2026-12-31. They took 54 and 97 minutes on the eight cores of Docker.
+- **Give `--latency` for large designs.** Without it, `route.py` assumes that the clock takes 36 ps to the registers. It takes about 400 in our array and 515 in that of Yosys. The tile isn't affected, because its slowest paths go from port to port.
 - **The last step runs out of memory for the array from Yosys.** The power analysis needs more than the 15 GB that Docker has. The routed design is complete before that. OpenSTA can time it from `6_final.v`, `6_final.sdc` and `6_final.spef`. For our array that gives exactly the timing of the flow. The areas above are from OpenSTA too, for both. They leave out 10,774 cells that aren't in the netlist, worth 0.5% of our area.
-- **To start it again:** make a directory with the netlists and a `summary.json` like the one that `compare_yosys.py --keep` writes, with `gemmini` as `top`. Then run `route.py DIRECTORY --runs 1 --jobs 1 --cores 6 --seconds 28800 --latency 400 --equal-speed`.
-- **After that:** our netlist for full speed. HighTide routes the array at 1500 ps on ASAP7, with 660,386 cells and a shortest period of 1416 ps.
+- **To start it again:** make a directory with the netlists and a `summary.json` like the one that `compare_yosys.py --keep` writes, with `gemmini` as `top`. Then run `route.py DIRECTORY --runs 1 --jobs 1 --cores 6 --seconds 28800 --latency 400 --equal-speed`. The latency is the same for both tools there, so each needs its own run.
+- **Being routed since 2026-12-31:** our netlist for full speed, with a latency of 515 ps. HighTide routes the array at 1500 ps on ASAP7, with 660,386 cells and a shortest period of 1416 ps.
 - **Same cells for both tools:** use `--dont-use '*x1p*_ASAP7*,*xp*_ASAP7*,SDF*,ICG*'`, as OpenROAD-flow-scripts does. The 622 ps in the mapping reference were measured with all cells.
 
 ### 8. Run time in CI (small)
