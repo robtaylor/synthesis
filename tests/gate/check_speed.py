@@ -1,4 +1,4 @@
-"""Time the mapper next to an older one and Yosys, all on the same computer.
+"""Measure the time and memory of the mapper next to an older one and Yosys, all on the same computer.
 
     python3 tests/gate/check_speed.py IMPORTER SYNTH ABC IBEX SCRIPT LIBERTY... --before SYNTH
         [--runs N] [--designs NAMES]
@@ -12,6 +12,8 @@ The older mapper gets the IR of the new importer. If it can't read that, its col
 
 Yosys maps each design once in each run, with its default adders. compare_yosys.py runs it 15 times and takes the best adders.
 Turning SystemVerilog into the Verilog that Yosys reads isn't counted.
+
+Memory comes from one more run of each mapper. It's the peak of the largest process, so that of ABC if the mapper needs less.
 """
 
 import argparse
@@ -27,7 +29,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "importer/tests"))
 
 from check import run
-from check_netlists import map_design, map_report, read
+from check_netlists import map_command, map_design, map_report, read
 from check_results import import_arguments, plain_verilog, rtl_of
 
 DESIGNS = ("mac", "sums", "ibex_core")
@@ -43,6 +45,19 @@ def timed(job: Callable[[], object]) -> tuple[float, float]:
     start, before = time.monotonic(), used()
     job()
     return time.monotonic() - start, used() - before
+
+
+# In a Python of its own, because the system only tells the peak of all children so far.
+PEAK = "import resource, subprocess, sys; subprocess.run(sys.argv[1:], stdout=subprocess.DEVNULL, check=True); "
+PEAK += "print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)"
+
+
+def peak(command: list[str]) -> float:
+    """The most memory that a command needs, in MB."""
+    done = run(sys.executable, "-c", PEAK, *command)
+    assert done.returncode == 0, done.stderr[-2000:]
+    # Linux counts in KiB, and macOS in bytes.
+    return int(done.stdout) * (1 if sys.platform == "darwin" else 1024) / 1e6
 
 
 def yosys_script(options: argparse.Namespace, rtl: Path, top: str, report: dict, directory: Path) -> str:
@@ -73,8 +88,9 @@ def main() -> int:
     options = parser.parse_args()
     older = argparse.Namespace(**{**vars(options), "synth": options.before})
     print("Seconds, with CPU seconds in brackets. Ratios below 1 mean that we're faster.\n")
-    print("| Design | Import | Map | Map before | Yosys | Map, relative to before | All, relative to Yosys |")
-    print("|---|---|---|---|---|---|---|")
+    columns = ("Design", "Import", "Map", "Map before", "Yosys", "Map, relative to before", "All, relative to Yosys")
+    columns += ("Memory of map, MB", "Memory before, MB")
+    print(f"| {' | '.join(columns)} |\n|{'---|' * len(columns)}")
     with tempfile.TemporaryDirectory() as name:
         directory = Path(name)
         ir, out, rtl = (directory / f for f in ("in.ir", "out.v", "plain.v"))
@@ -112,7 +128,9 @@ def main() -> int:
             ratios = [f"{ours / before:.2f}", f"{(imported + ours) / yosys:.2f}"]
             if failed:
                 cells[2] = ratios[0] = "n/a"
-            return f"| {' | '.join([design, *cells, *ratios])} |"
+            memory = [f"{peak(map_command(options, ir, out)):.0f}"]
+            memory.append("n/a" if failed else f"{peak(map_command(older, ir, out)):.0f}")
+            return f"| {' | '.join([design, *cells, *ratios, *memory])} |"
 
         for design in options.designs:
             print(measure(design), flush=True)

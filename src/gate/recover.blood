@@ -9,30 +9,41 @@ namespace synth.gate
 const PATTERNS: u64 = 160
 const SEED: u64 = 0x5eed
 
-/// The value of every variable for every pattern, as `PATTERNS` words each.
-priv fn simulate(inputs: Vec<u64>, left: Vec<u64>, right: Vec<u64>) -> Vec<u64> {
-    let count = left.len()
+/// How many words to simulate at once. All of them, for all signals of a large design, would take gigabytes.
+const BLOCK: u64 = 8
+
+/// Random values for each input, as `PATTERNS` words each.
+priv fn stimuli(count: u64) -> Vec<u64> {
     let random = std.rand.seeded(SEED)
-    let out = Vec.filled(count * PATTERNS, 0u64)
-    let is_input = Vec.filled(count, false)
-    for v in inputs {
-        is_input[v] = true
+    let out: Vec<u64> = Vec.with_capacity(count * PATTERNS)
+    for _ in 0..count {
         for k in 0..PATTERNS {
             // Mostly even odds, but wide ANDs and ORs only switch if some patterns are nearly all ones or zeros.
             let x = random.next()
             let y = x & random.next() & random.next()
-            out[v * PATTERNS + k] = match k % 4 {
+            out.push(match k % 4 {
                 0 => y
                 1 => y ^ std.u64.MAX
                 _ => x
-            }
+            })
         }
     }
-    for v in 1..count {
+    out
+}
+
+/// The value of every variable for `BLOCK` words of patterns, starting with word `from`.
+priv fn simulate(inputs: Vec<u64>, stimuli: Vec<u64>, left: Vec<u64>, right: Vec<u64>, from: u64) -> Vec<u64> {
+    let out = Vec.filled(left.len() * BLOCK, 0u64)
+    let is_input = Vec.filled(left.len(), false)
+    for i in 0..inputs.len() {
+        is_input[inputs[i]] = true
+        for k in 0..BLOCK { out[inputs[i] * BLOCK + k] = stimuli[i * PATTERNS + from + k] }
+    }
+    for v in 1..left.len() {
         if is_input[v] { continue }
         let (a, b) = (left[v] >> 1, right[v] >> 1)
         let (flip_a, flip_b) = (if left[v] & 1 == 1 { std.u64.MAX } else { 0u64 }, if right[v] & 1 == 1 { std.u64.MAX } else { 0u64 })
-        for k in 0..PATTERNS { out[v * PATTERNS + k] = (out[a * PATTERNS + k] ^ flip_a) & (out[b * PATTERNS + k] ^ flip_b) }
+        for k in 0..BLOCK { out[v * BLOCK + k] = (out[a * BLOCK + k] ^ flip_a) & (out[b * BLOCK + k] ^ flip_b) }
     }
     out
 }
@@ -42,33 +53,40 @@ priv fn simulate(inputs: Vec<u64>, left: Vec<u64>, right: Vec<u64>) -> Vec<u64> 
 /// Unrelated signals that hardly ever change can look alike, so for those the inputs that they depend on
 /// have to be the same too.
 priv fn signatures(inputs: Vec<u64>, left: Vec<u64>, right: Vec<u64>) -> Vec<Option<(u64, u64)>> {
-    let values = simulate(inputs, left, right)
-    let out: Vec<Option<(u64, u64)>> = Vec.filled(left.len(), .None)
-    // A sum of one random number for each input would count shared inputs twice, so sets are kept as bits.
-    let words = inputs.len() / 64 + 1
-    let support = Vec.filled(left.len() * words, 0u64)
-    let is_input = Vec.filled(left.len(), false)
-    for k in 0..inputs.len() {
-        support[inputs[k] * words + k / 64] = 1u64 << (k % 64)
-        is_input[inputs[k]] = true
-    }
-    for v in 1..left.len() {
-        if is_input[v] { continue }
-        for k in 0..words { support[v * words + k] = support[(left[v] >> 1) * words + k] | support[(right[v] >> 1) * words + k] }
-        let flip = if values[v * PATTERNS] & 1 == 1 { std.u64.MAX } else { 0u64 }
-        let (a, b, ones) = (0x243f6a8885a308d3u64, 0x13198a2e03707344u64, 0u64)
-        for k in 0..PATTERNS {
-            let x = values[v * PATTERNS + k] ^ flip
-            ones += std.u64.popcount(x)
-            a = mix(a ^ x)
-            b = mix(b ^ x)
+    assert PATTERNS % BLOCK == 0
+    let count = left.len()
+    let given = stimuli(inputs.len())
+    let is_input = Vec.filled(count, false)
+    for v in inputs { is_input[v] = true }
+    let (a, b) = (Vec.filled(count, 0x243f6a8885a308d3u64), Vec.filled(count, 0x13198a2e03707344u64))
+    let ones = Vec.filled(count, 0u64)
+    let flips = Vec.filled(count, 0u64)
+    for block in 0..PATTERNS / BLOCK {
+        let values = simulate(inputs, given, left, right, block * BLOCK)
+        for v in 1..count {
+            if is_input[v] { continue }
+            if block == 0 && values[v * BLOCK] & 1 == 1 { flips[v] = std.u64.MAX }
+            for k in 0..BLOCK {
+                let x = values[v * BLOCK + k] ^ flips[v]
+                ones[v] += std.u64.popcount(x)
+                a[v] = mix(a[v] ^ x)
+                b[v] = mix(b[v] ^ x)
+            }
         }
-        let rare = std.num.min(ones, PATTERNS * 64 - ones)
-        if rare == 0 { continue }
-        if rare < 8 { for k in 0..words { b = mix(b ^ support[v * words + k]) } }
-        out[v] = .Some((a, b))
     }
-    out
+    let rare = [std.num.min(x, PATTERNS * 64 - x) for x in ones]
+    // Which inputs each signal depends on, for 64 inputs at a time. A sum of one random number for each input would count
+    // shared inputs twice.
+    let support = Vec.filled(count, 0u64)
+    for word in 0..inputs.len() / 64 + 1 {
+        for k in 0..inputs.len() { support[inputs[k]] = if k / 64 == word { 1u64 << (k % 64) } else { 0u64 } }
+        for v in 1..count {
+            if is_input[v] { continue }
+            support[v] = support[left[v] >> 1] | support[right[v] >> 1]
+            if rare[v] > 0 && rare[v] < 8 { b[v] = mix(b[v] ^ support[v]) }
+        }
+    }
+    [if v == 0 || is_input[v] || rare[v] == 0 { .None } else { .Some((a[v], b[v])) } for v in 0..count]
 }
 
 @overflow(wrap)

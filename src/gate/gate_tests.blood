@@ -95,12 +95,13 @@ test "a graph survives being written and read" {
         outputs.push(TRUE)
         let m = read_xaiger(write_xaiger(g, outputs, [], []).into_vec())?
         assert m.inputs == 6 && m.outputs.len() == 6 && m.outputs[5] == TRUE
-        let before = simulate(g.inputs, g.left, g.right)
-        let after = simulate([v for v in 1..7u64], m.left, m.right)
+        let given = stimuli(6)
+        let before = simulate(g.inputs, given, g.left, g.right, 0)
+        let after = simulate([v for v in 1..7u64], given, m.left, m.right, 0)
         for k in 0..outputs.len() {
             let (a, b) = (outputs[k], m.outputs[k])
             assert a & 1 == b & 1
-            for w in 0..PATTERNS { assert before[(a >> 1) * PATTERNS + w] == after[(b >> 1) * PATTERNS + w] }
+            for w in 0..BLOCK { assert before[(a >> 1) * BLOCK + w] == after[(b >> 1) * BLOCK + w] }
             if g.is_and(a >> 1) { assert m.origins[b >> 1] == g.origins(a >> 1) }
         }
     }

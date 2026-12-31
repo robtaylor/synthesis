@@ -138,9 +138,9 @@ First result on 2026-12-29: `ibex_core` was imported with 33 instances, inlined 
 
 ### WS5 — Accelerators
 
-**Status:** In progress. The compute array of Gemmini maps, see [Modules](../architecture/mapping.md#modules). Its memories and controller are left, and the array for full speed needs more than 15 GB to route.
+**Status:** In progress. The compute array of Gemmini maps, see [Modules](../architecture/mapping.md#modules). The array for full speed needs more than 15 GB to route. The small NVDLA from LogikBench maps too. Its memories and controllers take the place of the rest of Gemmini, which was dropped on 2026-12-31 because LogikBench has better designs for that.
 
-- Pin the generated Verilog of one Gemmini configuration. Then do the small NVDLA configuration.
+- Prove the netlist of the small NVDLA, compare it with Yosys and route it.
 - Compare with Yosys and ABC after routing, as the first prototype did. Do it on GT2N as well as ASAP7, starting with one threshold voltage. See the [notes on GT2N](../research/process-aware.md#11-inventory-of-open-libraries-measured-typical-corner-unless-stated).
 - Check on RTL variants of real modules how often we pick the winner, and whether pairs within 2% are really too close to tell. On ten small functions we predicted 21 of 24 clear differences.
 
@@ -176,6 +176,16 @@ The array was also routed, once for each of these netlists. Ours aiming for the 
 | Clock period for the flow, ps | 782 | 524.5 | 782 |
 
 Aiming for the speed of Yosys, ours is 23% faster with 35% less area. With `--period 700` it's 26% faster with 4% more area. So the last 5% of speed cost 60% more area, and the slower one is the better choice for most uses. Our two netlists had different periods in the flow, so part of that difference comes from the flow. None of the three met its period, and none has violations of hold times or design rules. Ports get the clock as late as registers do: about 400 ps in our array and 515 ps in that of Yosys. An earlier run assumed 36 ps for both, so the flow worked on paths to the outputs that only looked slow. With the right latency, both came out 1 to 3% faster with the same area, which may be noise. The report of the flow runs out of memory for the array from Yosys and for ours with `--period 700`, so OpenSTA timed all three. It agrees with the flow on the one where that finished.
+
+First result for the small NVDLA on 2026-12-31, with `--keep-from 300 --period 1000 --effort quick`:
+
+| Delay | Area | Of that, RAMs | Cells | Time | Peak memory |
+|---|---|---|---|---|---|
+| 999 ps | 185,200 | 85,133 | 849,745 | 20 minutes | 11 GB |
+
+- It uses commit `771f20cc` of the design, as LogikBench packages it, without its FPGA models for the three largest kinds of RAM. Those are replaced by made-up macros with one read and one write port, because ASAP7 has none. Their size and timing aren't from any process, so these numbers can't be compared with others.
+- The top module has 202,775 cells of its own, because the modules around it have little logic themselves and are inlined.
+- About half of the time goes into `Kit.refine`, mostly on one core.
 
 **Exit criteria:**
 

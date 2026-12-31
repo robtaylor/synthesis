@@ -8,7 +8,9 @@
 
 **Goal of this session:** map designs with many copies of a module without flattening them, at little cost in speed and area. This is WS3 of the [plan](../plans/larger-designs.md).
 
-**Next session should pick up:** the rest of Gemmini, its memories and controller (WS5). After that come the proofs of WS6, and NVDLA. The user agreed to this order on 2026-12-31.
+**Next session should pick up:** the run time of `Kit.refine` on the small NVDLA (follow-up 11), and then its proof, a comparison with Yosys and routing (WS5). The rest of Gemmini was dropped on 2026-12-31, because LogikBench has better designs with memories and controllers.
+
+**State on 2026-12-31:** #33 to #36 are merged. The branch `memory` becomes #37. Its last changes came from a review, and still need to show the same NVDLA netlist as before them.
 
 **Verification command:**
 
@@ -55,6 +57,8 @@ A build that's refused leaves the old binary in place, so check for `ok: built`.
 | #33 | Keep the results of ABC for later runs |
 | #34 | Size the fastest drafts again for other periods |
 | #35 | Add `--effort quick` for runs after an edit |
+| #36 | Import divisions by a power of two |
+| #37 | Use much less memory for large designs |
 
 ## Open follow-ups (priority-ordered)
 
@@ -136,6 +140,19 @@ These are single runs, partly with other jobs next to them.
 - **No late drafts at all** is what `--effort quick` does for kept modules. A full run needs them: in the reports from this work, one of them won for 57% of 2,914 modules, and no recipe stands out.
 - Keep the arrivals of the last run for a module whose logic is the same, if they're close to the new ones. That's faster, but then a result depends on what ran before. The exit criteria of WS4 rule that out.
 - Without ABC, 5 s of our own code are left, most of it sizing. `Kit.finish` depends only on the draft, the aim and the library, so it can be cached the same way.
+
+### 11. Large designs: run time and memory (in progress)
+
+The small NVDLA has 849,745 cells. It took 45 GB at first, because `recover.blood` kept a bit for each input of each signal, and `refine` had three copies of all candidates of all modules. Now it's 11 GB, with the same netlist. The highest point is in `refine`, while it sizes the candidates of the top module.
+
+- **Time:** 20 minutes in quick mode. `refine` takes about half of it, mostly on one core, because each try links and times the whole design again.
+- **Memory:** each cell has its own list of up to 24 origins, in every candidate. Sharing those lists should help.
+- **CI** reports the peak memory of the mapper in the speed job, next to that of the version before.
+- **Tried and dropped: inlining only one module of a combinational loop,** instead of flattening the whole design. It works, but no design that we have forms such a loop. NVDLA was only thought to.
+- **Wrong macros are found late.** A clock pin that isn't marked in the RTL gave its error after 104 s of mapping. The checks in `macros.blood` could run on all modules first.
+- **RAMs that store the read address** instead of the word get no macro. NVDLA's FPGA models and the memories that Chisel makes are written that way.
+
+**To repeat it:** use `large/nvdlasmall` of LogikBench. Import it with the defines in its `nvdlasmall.py`, `--single-unit`, `--best-effort-hierarchy` and `--top NV_nvdla`. Leave out `nv_ram_rws_256x64.v`, `nv_ram_rwsp_160x65.v` and `nv_ram_rwsp_80x65.v`, and give wrappers around black boxes with the same ports instead. Their clock port needs `(* clock *)`.
 
 ## Critical context
 
