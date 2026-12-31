@@ -8,7 +8,7 @@
 
 **Goal of this session:** map designs with many copies of a module without flattening them, at little cost in speed and area. This is WS3 of the [plan](../plans/larger-designs.md).
 
-**Next session should pick up:** the routed array for 700 ps (follow-up 7). Then the loads of outputs (follow-up 1).
+**Next session should pick up:** the loads of outputs (follow-up 1).
 
 **Verification command:**
 
@@ -46,6 +46,7 @@ A build that's refused leaves the old binary in place, so check for `ok: built`.
 | #24 | Time the mapper in CI, next to the version before and Yosys |
 | #25 | See through modules that pass a signal on, and give each input its own load and slews |
 | #26 | Share the rounds that several ABC recipes begin with |
+| #27 | Try every arithmetic style with a quick recipe too |
 
 ## Open follow-ups (priority-ordered)
 
@@ -77,17 +78,17 @@ It's the only module of `ibex_core` without a proof. This belongs to WS6, with t
 
 `excludes` does since #9, but `implies` and `ReadUse.ignores` still take it as one item. That can cost a register or a macro. One function that says whether a condition forces a literal could serve all three.
 
-### 7. Compare the Gemmini array with Yosys (in progress)
+### 7. Compare the Gemmini array with Yosys (done, except for full speed)
 
 - **Input:** `gemmini.v` from HighTide's commit `0f386b8`, in `designs/src/gemmini/`. Its SHA-256 starts with `60f4edab`. Import it with `--top gemmini --best-effort-hierarchy`, and map it with a `--keep` file that says `keep Tile*`.
 - **To repeat it for the tile:** cut the file before `module Tile_240`, so that `Tile` is the top. Then run `tests/gate/compare_yosys.py` with `--keep`, and `tests/gate/route.py` on what it leaves.
 - **One tile is done,** with results in WS5 of the [plan](../plans/larger-designs.md). After routing it's 21% faster than that of Yosys at the same area, or 43% smaller and 14% faster when it only aims for the speed of Yosys.
 - **The array is done before placement,** with results in WS5 too. Aiming for the speed of Yosys, ours has 28% less area. As fast as possible, it's 38% faster and 37% larger. With `--period 700` it's 33% faster and 5% larger.
-- **Both arrays are routed,** ours aiming for the speed of Yosys, each with its own `--latency`, with results in WS5. Ours gets 795 ps with an area of 61,555, and that of Yosys 1027 ps with 95,195. That's one run of each, on 2026-12-31. They took 54 and 97 minutes on the eight cores of Docker.
+- **The arrays are routed,** ours aiming for the speed of Yosys, each with its own `--latency`, with results in WS5. Ours gets 795 ps with an area of 61,555, and that of Yosys 1027 ps with 95,195. That's one run of each, on 2026-12-31. They took 54 and 97 minutes on the eight cores of Docker.
 - **Give `--latency` for large designs.** Without it, `route.py` assumes that the clock takes 36 ps to the registers. It takes about 400 in our array and 515 in that of Yosys. The tile isn't affected, because its slowest paths go from port to port.
 - **The last step runs out of memory for the array from Yosys.** The power analysis needs more than the 15 GB that Docker has. The routed design is complete before that. OpenSTA can time it from `6_final.v`, `6_final.sdc` and `6_final.spef`. For our array that gives exactly the timing of the flow. The areas above are from OpenSTA too, for both. They leave out 10,774 cells that aren't in the netlist, worth 0.5% of our area.
 - **To start it again:** make a directory with the netlists and a `summary.json` like the one that `compare_yosys.py --keep` writes, with `gemmini` as `top`. Then run `route.py DIRECTORY --runs 1 --jobs 1 --cores 6 --seconds 28800 --latency 400 --equal-speed`. The latency is the same for both tools there, so each needs its own run.
-- **Our array for full speed doesn't fit in memory.** It has 940,016 cells, and ran out of the 15 GB of Docker in detailed routing after two hours. #25 only made it 1% smaller with the cells below. Its gain of 15% needs all cells. Mapped with `--period 700`, the array has 762,976 cells, fewer than that of Yosys. That one was routed without violations on 2026-12-31, with a latency of 515 ps and up to 14.3 GB, but Docker was quit before the result was saved. It's being routed again from `5_1_grt.odb`. To continue a run like that, use the flow's own targets for single steps, `make ... do-5_2_route do-5_3_fillcell do-5_route do-6_1_fill do-6_report`. A plain `make finish` runs synthesis again. HighTide routes the array at 1500 ps on ASAP7, with 660,386 cells and a shortest period of 1416 ps.
+- **Our array for full speed doesn't fit in memory.** It has 940,016 cells, and ran out of the 15 GB of Docker in detailed routing after two hours. #25 only made it 1% smaller with the cells below. Its gain of 15% needs all cells. Mapped with `--period 700`, the array has 762,976 cells, fewer than that of Yosys. That one was routed on 2026-12-31 and gets 758 ps with an area of 98,619. The report ran out of memory, so OpenSTA timed it. It was continued from `5_1_grt.odb`, after Docker was quit during the first run. To continue a run like that, use the flow's own targets for single steps, `make ... do-5_2_route do-5_3_fillcell do-5_route do-6_1_fill do-6_report`. A plain `make finish` runs synthesis again. HighTide routes the array at 1500 ps on ASAP7, with 660,386 cells and a shortest period of 1416 ps.
 - **Same cells for both tools:** use `--dont-use '*x1p*_ASAP7*,*xp*_ASAP7*,SDF*,ICG*'`, as OpenROAD-flow-scripts does. The 622 ps in the mapping reference were measured with all cells.
 
 ### 8. Run time of `ibex_core` (medium)
