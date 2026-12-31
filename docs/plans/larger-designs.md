@@ -156,12 +156,16 @@ The whole array, with 1024 processing elements, before placement and with the sa
 
 | | Delay, ps | Area | Time |
 |---|---|---|---|
-| Ours, full speed | 652 | 117,566 | 1 minute |
-| Ours, aiming for the speed of Yosys | 849 | 61,427 | 30 s |
+| Ours, full speed | 644 | 116,492 | 1 minute |
+| Ours, `--period 700` | 699 | 89,432 | 1 minute |
+| Ours, `--period 800` | 798 | 61,700 | 1 minute |
+| Ours, aiming for the speed of Yosys | 914 | 61,551 | 30 s |
 | Yosys, full speed, Kogge-Stone adders | 1043 | 84,932 | 21 minutes, with other jobs running |
 | Yosys, full speed, its default adders | 1071 | 86,510 | 21 minutes, with other jobs running |
 
-The array was also routed once for each tool, ours aiming for the speed of Yosys:
+The times are from 2026-12-30. The delays and areas of ours are from 2026-12-31, after #25. Before that, full speed was 652 ps with an area of 117,566, and aiming for the speed of Yosys gave 849 ps with 61,427.
+
+The array was also routed once for each tool, ours aiming for the speed of Yosys and mapped before #25:
 
 | | Ours | Yosys | Ours relative to Yosys |
 |---|---|---|---|
