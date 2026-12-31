@@ -1,10 +1,11 @@
 /// The mapped netlist.
 namespace synth.gate
 
-@derive(Copy, Eq)
+@derive(Copy, Eq, Hash)
 pub enum Part { Gate, Flop, ClockGate }
 
 /// Cells that can replace each other, smallest first.
+@derive(Eq, Hash)
 pub struct Family {
     pub part: Part
     /// The pins are in the same order for every choice: the inputs of the function, or the clock, the

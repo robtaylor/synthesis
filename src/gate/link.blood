@@ -32,8 +32,8 @@ pub struct Linked {
 priv struct Linker {
     /// Each module by its name.
     by_name: Map<str, u64>
-    /// Where the families of each one start.
-    first_family: Vec<u64>
+    /// Where the families of each one are in the linked netlist.
+    families: Vec<Vec<u64>>
     out: Linked
     /// Nets that turned out to be the same as another.
     instead: Map<u64, u64>
@@ -70,16 +70,26 @@ pub fn link(netlists: Vec<view Netlist>, m: synth.tech.Model) -> Linked {
     let top = netlists.len() - 1
     let by_name: Map<str, u64> = Map.new()
     for k in 0..netlists.len() { by_name.insert(netlists[k].name.clone(), k) }
-    let families: Vec<Family> = []
-    let first_family: Vec<u64> = []
+    // Modules use mostly the same families, and a timer works out the paths of every choice in each of them.
+    let shared: Vec<Family> = []
+    let place_of: Map<Family, u64> = Map.new()
+    let families: Vec<Vec<u64>> = []
     for n in netlists {
-        first_family.push(families.len())
-        for f in n.families { families.push(f.clone()) }
+        let places: Vec<u64> = []
+        for f in n.families {
+            let place = place_of.lookup(f) ?? shared.len()
+            if place == shared.len() {
+                shared.push(f.clone())
+                place_of.insert(f.clone(), place)
+            }
+            places.push(place)
+        }
+        families.push(places)
     }
     let l = Linker {
         by_name
-        first_family
-        out: Linked { netlist: Netlist { name: netlists[top].name.clone(), families, instances: [], macros: [], nets: 2, ports: [] }, uses: [], ports: [n.ports.clone() for n in netlists], port_loads: port_loads(netlists, m, by_name) }
+        families
+        out: Linked { netlist: Netlist { name: netlists[top].name.clone(), families: shared, instances: [], macros: [], nets: 2, ports: [] }, uses: [], ports: [n.ports.clone() for n in netlists], port_loads: port_loads(netlists, m, by_name) }
         instead: Map.new()
     }
     let given: Vec<Option<u64>> = []
@@ -130,7 +140,7 @@ priv fn Linker.add(mut l: Linker, netlists: Vec<view Netlist>, m: synth.tech.Mod
     let me = l.out.uses.len()
     let (first, first_macro) = (l.out.netlist.instances.len(), l.out.netlist.macros.len())
     for x in n.instances {
-        l.out.netlist.instances.push(Instance.unnamed(l.first_family[unit] + x.family, x.size, [nets[k] for k in x.inputs], nets[x.output], []))
+        l.out.netlist.instances.push(Instance.unnamed(l.families[unit][x.family], x.size, [nets[k] for k in x.inputs], nets[x.output], []))
     }
     l.out.uses.push(Use { unit, parent, instances: (first, first), macros: (first_macro, first_macro), nets: nets.clone() })
     for k in 0..n.macros.len() {
