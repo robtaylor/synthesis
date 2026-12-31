@@ -13,8 +13,8 @@
     "area": 89.78
   },
   "sums": {
-    "delay": 602.24,
-    "area": 237.2
+    "delay": 542.8,
+    "area": 232.35
   },
   "sums --period yosys": {
     "delay": 774.31,
