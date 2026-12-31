@@ -1,0 +1,57 @@
+name: Set up
+description: Install the tools in $TOOLS and build the importer, or take both from the cache
+
+inputs:
+  save:
+    # Two jobs that save the same at once get in each other's way.
+    description: Whether to save what wasn't in the cache. Only one job should.
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    # Saved right after they're made, because a cache isn't saved at the end of a job that fails.
+    - name: Tools from the cache
+      id: tools
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ env.TOOLS }}
+        key: tools-${{ hashFiles('.github/tools.sh') }}
+        restore-keys: tools-
+    - name: Install what's missing
+      if: steps.tools.outputs.cache-hit != 'true'
+      shell: bash
+      run: bash .github/tools.sh "$TOOLS"
+    - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      if: inputs.save == 'true' && steps.tools.outputs.cache-hit != 'true'
+      with:
+        path: ${{ env.TOOLS }}
+        key: ${{ steps.tools.outputs.cache-primary-key }}
+    - name: Check that the tools were saved
+      if: inputs.save == 'true' && steps.tools.outputs.cache-hit != 'true'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ env.TOOLS }}
+        key: ${{ steps.tools.outputs.cache-primary-key }}
+        lookup-only: true
+        fail-on-cache-miss: true
+    - name: Importer from the cache
+      id: importer
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: build/importer/synth-import
+        key: importer-${{ hashFiles('importer/CMakeLists.txt', 'importer/src/**', 'importer/patches/**') }}
+    - name: Build the importer
+      if: steps.importer.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        cmake -S importer -B build/importer -G Ninja
+        cmake --build build/importer --target synth-import
+    - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      if: inputs.save == 'true' && steps.importer.outputs.cache-hit != 'true'
+      with:
+        path: build/importer/synth-import
+        key: ${{ steps.importer.outputs.cache-primary-key }}
+    - name: Find sv2v
+      shell: bash
+      run: echo "$TOOLS/sv2v" >> "$GITHUB_PATH"
