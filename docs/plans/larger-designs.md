@@ -199,7 +199,8 @@ Compared with Yosys and ABC on the same day, with one run each, the same cells a
 | Of that, registers | 49,770 | 50,242 | 45,507 |
 | Register bits | 159,514 | 160,901 | 145,553 |
 
-- **Registers make up nearly all of the difference in area.** Yosys joins registers that are the same, and removes those that are constant. Since #40 ours does too, inside each module. With `--period 1000` it now gets 998 ps with an area of 182,766 and 154,271 register bits. The proofs above are for the netlist from before that.
+- **Registers make up nearly all of the difference in area.** Yosys joins registers that are the same, and removes those that are constant. Ours does too since #40, inside each module. Since #41 it also leaves out what does nothing because of the rest of the design. With `--period 1000` it now gets 997 ps with an area of 177,696 and 146,052 register bits, in 9 minutes from a cache that was partly filled. That's 23% faster than Yosys with 2% less area.
+- **The proof of that newer netlist:** 122 of its 129 modules are proved, and none is wrong. The other seven weren't: six had run out of time before and were left out, and `NV_NVDLA_CDP_DP_cvtin` hadn't finished after 25 minutes. The 10,792 register bits that are left out because of the rest of the design are proved in one step, in about 80 seconds. It rejects all of 20 wrong claims. The top module isn't proved.
 - **Aiming for less speed didn't save area,** because fewer modules are on slow paths then, so fewer are inlined.
 - **Falling edges:** NVDLA models its clock gates with a register on the falling edge, so the paths to them only have half a period. Our timer gives them a full one. With real clock gates, they'd have that.
 - **Resets:** Yosys leaves three reset nets with up to 18,602 loads without buffers, because place and route adds them. Paths through them are left out for Yosys.

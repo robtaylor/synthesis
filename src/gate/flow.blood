@@ -166,6 +166,10 @@ priv struct Kit {
     driver: synth.tech.Match
     load: f64
     options: Options
+    /// Register bits that do nothing in this design, by their name in the flat design.
+    idle: Map<(str, u64), Reason>
+    /// What the names of a kept module's registers start with there, for one of its uses.
+    first_use: Map<str, str>
 }
 
 /// A module on its way to a netlist.
@@ -340,15 +344,30 @@ priv fn Kit.candidates(kit: Kit, logic: u64, places: Vec<str>, arrivals: Vec<f64
     out
 }
 
+/// What's known about the registers of a module from what's around it.
+priv fn Kit.known_idle(kit: Kit, name: str, m: synth.ir.Module) -> Idle {
+    let out = Idle.new()
+    let .Some(path) = kit.first_use.get_view(name) else { return out }
+    for i in 0..m.nodes.len() {
+        let .Reg(reg) = m.nodes[i].op else { continue }
+        let whole = "$path${reg.name}"
+        for b in 0..m.nodes[i].ty.width() {
+            if kit.idle.lookup((whole.clone(), b)) is .Some(why) { out.bits.insert((i, b), why) }
+        }
+    }
+    out
+}
+
 /// Maps one module with the first recipe, as if nothing but the usual surroundings were around it. `d` says where things are in the source.
 /// `is_alone` says whether the design has no other modules.
 priv fn Kit.map_module(kit: Kit, d: synth.ir.Design, original: synth.ir.Module, rams: Vec<RamMacro>, work: str, period: f64, is_alone: bool) -> Unit needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { MapError, FormatError, synth.ir.Loop, std.sys.IoError } {
     let chosen = use_rams(original, kit.model, rams)
     let module = build_memories(chosen.module, chosen.refused)?
     // Without a period, speed matters more than what the copies of a register cost.
-    let idle = find_idle(module, kit.model, kit.options.period > 0.0)?
+    let known = kit.known_idle(original.name, module)
+    let idle = find_idle(module, kit.model, kit.options.period > 0.0, known)?
     let logics = lower_all(module, kit.model, idle)?
-    let warnings = idle.report(d, module, is_alone)
+    let warnings = idle.report(d, module, is_alone, known)
     for x in match_instances(module, kit.model)? {
         for w in x.untimed(d, module, kit.model) { warnings.push(w.clone()) }
     }
@@ -945,12 +964,16 @@ pub fn map(mut d: synth.ir.Design, move model: synth.tech.Model, move options: O
     // Inputs come from a small buffer, and each output drives four of them.
     let driver = gates.families[gates.buffer].choices[0].clone()
     let load = model.library.cells[driver.cell].pins[driver.pins[0]].capacitance * 4.0
-    let kit = Kit { model: move model, gates: move gates, driver, load, options: move options }
+    let kit = Kit { model: move model, gates: move gates, driver, load, options: move options, idle: Map.new(), first_use: Map.new() }
     let cells = kit.model.library.cells.len()
     if kit.options.plan.wanted.any({ x => x }) {
         // First, because an output that's a constant doesn't come from an input any more.
         original.see_through(hierarchy.children_first)
         original.push_constants(hierarchy.children_first)
+        let places = find_places(original, hierarchy.children_first, kit.options.plan.wanted)
+        for k in 0..original.modules.len() { if !places.paths[k].is_empty() { kit.first_use.insert(original.modules[k].name.clone(), places.paths[k][0].clone()) } }
+        let chosen = use_rams(d.modules[0], kit.model, rams)
+        kit.idle = find_idle_everywhere(build_memories(chosen.module, chosen.refused)?, kit.model, places)?
     }
     let warnings: Vec<str> = []
     let notes: Vec<str> = []

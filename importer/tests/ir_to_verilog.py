@@ -55,7 +55,7 @@ def convert(text: str, rename: str = "") -> str:
         if t[0] == "output":
             v = values[t[2]]
             port = f"\\{t[1][1:-1]} "
-            if t[2] in shown:
+            if names.get(t[2]) == t[1]:
                 ports.append(f"output reg [{v.width - 1}:0] {port}")
                 continue
             ports.append(f"output [{v.width - 1}:0] {port}")

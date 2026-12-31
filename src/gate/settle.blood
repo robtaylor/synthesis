@@ -36,18 +36,119 @@ pub fn Idle.stand_in(idle: Idle, node: u64, bit: u64) -> Option<(u64, u64)> {
 /// Finds the register bits that do nothing. Leaving some out can show that others aren't needed either.
 ///
 /// `may_join` says whether registers that are the same can become one. Designers copy registers to split a large load.
-pub fn find_idle(m: synth.ir.Module, model: synth.tech.Model, may_join: bool) -> Idle fails { MapError, synth.ir.Loop } {
-    let idle = Idle.new()
+/// `known` has bits that are known to do nothing because of what's around the module.
+pub fn find_idle(m: synth.ir.Module, model: synth.tech.Model, may_join: bool, known: Idle) -> Idle fails { MapError, synth.ir.Loop } {
+    let idle = known.clone()
+    let refused: Set<(u64, u64)> = Set.new()
     loop {
         let before = idle.bits.len()
         let l = lower(m, model, Style.plain(), idle)?
-        l.add_constant(m, false, mut idle)
-        l.add_constant(m, true, mut idle)
-        l.add_unread(m, mut idle)
+        l.add_constant(m, false, refused, mut idle)
+        l.add_constant(m, true, refused, mut idle)
+        l.add_unread(m, Set.new(), mut idle)
         // Only once the others are gone, because it takes longer.
         if may_join && idle.bits.len() == before { l.add_same(m, mut idle) }
         if idle.bits.len() == before { break idle }
     }
+}
+
+/// Where the registers of kept modules are in the flat design.
+pub struct Places {
+    /// The kept module that each register belongs to, and its name there, by its name in the flat design. A register of
+    /// a module that isn't kept belongs to the one around it.
+    pub registers: Map<str, (u64, str)>
+    /// What comes before the names of a module's registers in the flat design, for each use of the module.
+    pub paths: Vec<Vec<str>>
+}
+
+/// Goes through all instances in a design. The last module of `children_first` is the top.
+pub fn find_places(d: synth.ir.Design, children_first: Vec<u64>, stays: Vec<bool>) -> Places {
+    let index = d.module_indices()
+    let top = children_first[children_first.len() - 1]
+    let out = Places { registers: Map.new(), paths: [[] for _ in 0..d.modules.len()] }
+    // The module, its path, the module that it belongs to, and its path inside that one.
+    let waiting: Vec<(u64, str, u64, str)> = [(top, "", top, "")]
+    while !waiting.is_empty() {
+        let (k, path, owner, inside) = waiting.pop() ?? break
+        if owner == k && inside == "" { out.paths[k].push(path.clone()) }
+        for n in d.modules[k].nodes {
+            if n.op is .Reg(reg) { out.registers.insert("$path${reg.name}", (owner, "$inside${reg.name}")) }
+            let .Inst(inst) = n.op else { continue }
+            let .Some(child) = index.lookup(inst.of) else { continue }
+            let below = "$path${inst.name}."
+            waiting.push(if stays[child] { (child, below, child, "") } else { (child, below, owner, "$inside${inst.name}.") })
+        }
+    }
+    out
+}
+
+/// The bits of a flat design that do nothing in any use of the module that they're in, by name and bit.
+///
+/// A constant can depend on others. So when the uses of a module don't agree on one, it's refused, and the search
+/// starts again without it.
+///
+/// `flat` has its memories built as registers and macros. Only registers of the IR are left out, because the proof can't
+/// tell what the others are there.
+pub fn find_idle_everywhere(flat: synth.ir.Module, model: synth.tech.Model, places: Places) -> Map<(str, u64), Reason> fails { MapError, synth.ir.Loop } {
+    // The kept module of each register, and a number that it shares with the same register in the other uses.
+    let owner_of: Map<u64, (u64, u64)> = Map.new()
+    let numbers: Map<(u64, str), u64> = Map.new()
+    let refused: Set<(u64, u64)> = Set.new()
+    for i in 0..flat.nodes.len() {
+        let .Reg(reg) = flat.nodes[i].op else { continue }
+        if places.registers.get_cloned(reg.name) is .Some((owner, name)) {
+            let number = numbers.lookup((owner, name.clone())) ?? numbers.len()
+            numbers.insert((owner, name.clone()), number)
+            owner_of.insert(i, (owner, number))
+        } else {
+            for b in 0..flat.nodes[i].ty.width() { refused.insert((i, b)) }
+        }
+    }
+    let idle = Idle.new()
+    let l = loop {
+        idle = Idle.new()
+        let settled = loop {
+            let before = idle.bits.len()
+            let l = lower(flat, model, Style.plain(), idle)?
+            l.add_constant(flat, false, refused, mut idle)
+            l.add_constant(flat, true, refused, mut idle)
+            if idle.bits.len() == before { break l }
+        }
+        let odd = idle.disagreeing(owner_of, places)
+        if odd.is_empty() { break settled }
+        for key in odd { refused.insert(key) }
+    }
+    // Whatever a register reads that stays has to stay too. Then all of those keep their values, which can be proved.
+    let constant = idle
+    loop {
+        idle = constant.clone()
+        l.add_unread(flat, refused, mut idle)
+        let odd = idle.disagreeing(owner_of, places)
+        if odd.is_empty() { break }
+        for key in odd { refused.insert(key) }
+    }
+    let out: Map<(str, u64), Reason> = Map.new()
+    for (node, bit) in idle.bits.keys() {
+        if idle.bits.lookup((node, bit)) is .Some(why) { out.insert((flat.name_of(node), bit), why) }
+    }
+    out
+}
+
+/// The bits that don't do nothing for the same reason in each use of their module.
+priv fn Idle.disagreeing(idle: Idle, owner_of: Map<u64, (u64, u64)>, places: Places) -> Vec<(u64, u64)> {
+    let found: Map<(u64, u64), (Reason, u64)> = Map.new()
+    for (node, bit) in idle.bits.keys() {
+        let .Some(why) = idle.bits.lookup((node, bit)) else { continue }
+        let .Some((_, number)) = owner_of.lookup(node) else { continue }
+        let (first, count) = found.lookup((number, bit)) ?? (why, 0)
+        found.insert((number, bit), (first, if first == why { count + 1 } else { count }))
+    }
+    let out: Vec<(u64, u64)> = []
+    for (node, bit) in idle.bits.keys() {
+        if owner_of.lookup(node) is .Some((owner, number)) && found.lookup((number, bit)) is .Some((_, count)) && count == places.paths[owner].len() { continue }
+        out.push((node, bit))
+    }
+    out
 }
 
 /// The registers by the variable of the graph that has their output.
@@ -101,7 +202,7 @@ priv fn Lowered.loaded(l: Lowered, value: Vec<u64>, k: u64) -> u64 {
 }
 
 /// Adds the register bits that are constant, if those without a reset start with `guess`. Synchronizers are left alone.
-priv fn Lowered.add_constant(l: Lowered, m: synth.ir.Module, guess: bool, mut out: Idle) {
+priv fn Lowered.add_constant(l: Lowered, m: synth.ir.Module, guess: bool, refused: Set<(u64, u64)>, mut out: Idle) {
     // Assume that every bit is constant, and drop the ones that aren't until nothing changes.
     let held: Vec<Option<bool>> = []
     let resets: Vec<bool> = []
@@ -109,7 +210,21 @@ priv fn Lowered.add_constant(l: Lowered, m: synth.ir.Module, guess: bool, mut ou
         let .Reg(reg) = m.nodes[r.node].op else { continue }
         resets.push(reg.reset is .Some(_))
         // Two guesses only go together if the second one counts on what the first one found.
-        held.push(if out.value(r.node, r.bit) is .Some(v) { .Some(v) } else if reg.is_sync { .None } else if reg.reset is .Some(x) { .Some(bit_of(x.value, r.bit)) } else if reg.init is .Some(_) { .None } else { .Some(guess) })
+        if out.value(r.node, r.bit) is .Some(v) {
+            held.push(.Some(v))
+            continue
+        }
+        let reset: Option<bool> = if reg.reset is .Some(x) { .Some(bit_of(x.value, r.bit)) } else { .None }
+        let start: Option<bool> = if reg.init is .Some(x) { .Some(bit_of(x, r.bit)) } else { .None }
+        held.push(if reg.is_sync || refused.contains((r.node, r.bit)) { .None } else {
+            match (reset, start) {
+                // The reset may come late, or never.
+                (.Some(a), .Some(b)) => if a == b { .Some(a) } else { .None }
+                (.Some(a), .None) => .Some(a)
+                (.None, .Some(_)) => .None
+                (.None, .None) => .Some(guess)
+            }
+        })
     }
     let round: u64 = 0
     loop {
@@ -186,7 +301,7 @@ priv fn Lowered.add_same(l: Lowered, m: synth.ir.Module, mut out: Idle) {
 }
 
 /// Adds the register bits that nothing reads. Synchronizers are left alone.
-priv fn Lowered.add_unread(l: Lowered, m: synth.ir.Module, mut out: Idle) {
+priv fn Lowered.add_unread(l: Lowered, m: synth.ir.Module, stay: Set<(u64, u64)>, mut out: Idle) {
     // Everything that a port, a clock or a register in use looks at is in use.
     let is_used = Vec.filled(l.graph.len(), false)
     let is_live = Vec.filled(l.registers.len(), false)
@@ -196,7 +311,7 @@ priv fn Lowered.add_unread(l: Lowered, m: synth.ir.Module, mut out: Idle) {
     for x in l.instances { for p in x.pins { if p is .Some(.Data { output }) { waiting.push(l.outputs[output] >> 1) } } }
     for p in l.ports { if !p.is_clock { for b in 0..p.width { waiting.push(l.outputs[p.start + b] >> 1) } } }
     let register_at = l.registers_by_input()
-    for v in l.graph.inputs { if register_at.lookup(v) is .Some(k) && m.nodes[l.registers[k].node].op is .Reg(reg) && reg.is_sync { waiting.push(v) } }
+    for v in l.graph.inputs { if register_at.lookup(v) is .Some(k) && m.nodes[l.registers[k].node].op is .Reg(reg) && (reg.is_sync || stay.contains((l.registers[k].node, l.registers[k].bit))) { waiting.push(v) } }
     let at: u64 = 0
     while at < waiting.len() {
         let v = waiting[at]
@@ -233,7 +348,7 @@ priv fn Reason.goes_on(why: Reason, next: Reason, distance: u64) -> bool {
 }
 
 /// Joins the bits of each register into ranges, for a message.
-pub fn Idle.report(idle: Idle, d: synth.ir.Design, m: synth.ir.Module, is_alone: bool) -> Vec<str> {
+pub fn Idle.report(idle: Idle, d: synth.ir.Design, m: synth.ir.Module, is_alone: bool, known: Idle) -> Vec<str> {
     // Other modules can have registers with the same names.
     let suffix = if is_alone { "" } else { " in ${m.name}" }
     let out: Vec<str> = []
@@ -245,14 +360,15 @@ pub fn Idle.report(idle: Idle, d: synth.ir.Design, m: synth.ir.Module, is_alone:
             let start = k
             k += 1
             let .Some(why) = idle.bits.lookup((i, start)) else { continue }
-            while k < width && idle.bits.lookup((i, k)) is .Some(next) && why.goes_on(next, k - start) { k += 1 }
+            let is_known = known.bits.contains((i, start))
+            while k < width && idle.bits.lookup((i, k)) is .Some(next) && why.goes_on(next, k - start) && known.bits.contains((i, k)) == is_known { k += 1 }
             let what = match why {
                 .Stuck(_) => "never leaves its reset value"
                 .Always(v) => if v { "is always 1" } else { "is always 0" }
                 .Unread => "is never read"
                 .Same { node, bit } => "is the same as ${m.name_of(node)}${range_text(bit, k - start, m.nodes[node].ty.width())}"
             }
-            out.push("${d.place_of(m, i)}: note: ${reg.name}${range_text(start, k - start, width)} $what$suffix")
+            out.push("${d.place_of(m, i)}: note: ${reg.name}${range_text(start, k - start, width)} $what$suffix${if is_known { " as used here" } else { "" }}")
         }
     }
     out

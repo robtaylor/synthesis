@@ -8,9 +8,9 @@
 
 **Goal of this session:** map designs with many copies of a module without flattening them, at little cost in speed and area. This is WS3 of the [plan](../plans/larger-designs.md).
 
-**Next session should pick up:** follow-up 12, which should bring the area of the small NVDLA below that of Yosys, and then routing it (WS5). It's compared with Yosys and mostly proved, with results in the [plan](../plans/larger-designs.md). Follow-ups 11 and 13 are about its run time and the rest of the proof. The rest of Gemmini was dropped on 2026-12-31, because LogikBench has better designs with memories and controllers.
+**Next session should pick up:** routing the small NVDLA (WS5), and follow-up 14 before that, because its clock gates need the right timing. It's compared with Yosys and mostly proved, with results in the [plan](../plans/larger-designs.md). Follow-ups 11 and 13 are about its run time and the rest of the proof. The rest of Gemmini was dropped on 2026-12-31, because LogikBench has better designs with memories and controllers.
 
-**State on 2026-12-31:** #33 to #39 are merged. #40 is on the branch `same-registers`.
+**State on 2026-12-31:** #33 to #40 are merged. #41 is on the branch `idle-in-context` and does follow-up 12.
 
 **Verification command:**
 
@@ -18,9 +18,10 @@
 ~/.blood/bin/blood test
 ~/.blood/bin/blood build synth.main -o build/synth
 python3 tests/gate/check_netlists.py SYNTH_IMPORT build/synth ABC LIBERTY... \
-  --rtl importer/tests/rtl/{boundaries,hierarchy,macros,kept_clocks}.sv "--map=--keep-levels 9" --break 8
+  --rtl importer/tests/rtl/{boundaries,hierarchy,macros,kept_clocks,surroundings}.sv "--map=--keep-levels 9" --break 8
 # The same with same_registers.sv and "--map=--period 500", because registers are only joined with a period.
-# Expect: 62 tests pass, "ok: built", "ok" for each of the five files, and all 128 wrong netlists found.
+# Expect: 63 tests pass, "ok: built", "ok" for each of the six files, and all wrong netlists and claims found, or
+# nearly all. An error on a clock can get past the proof.
 ```
 
 A build that's refused leaves the old binary in place, so check for `ok: built`.
@@ -63,6 +64,7 @@ A build that's refused leaves the old binary in place, so check for `ok: built`.
 | #38 | Time changes to large designs faster |
 | #39 | Give Yosys enough stack to prove large tables |
 | #40 | Leave out registers that are constant or the same as others |
+| #41 | Leave out registers that do nothing because of the rest of the design |
 
 ## Open follow-ups (priority-ordered)
 
@@ -158,15 +160,18 @@ The small NVDLA has 849,745 cells. It took 45 GB at first, because `recover.bloo
 
 **To repeat it:** use `large/nvdlasmall` of LogikBench. Import it with the defines in its `nvdlasmall.py`, `--single-unit`, `--best-effort-hierarchy` and `--top NV_nvdla`. Leave out `nv_ram_rws_256x64.v`, `nv_ram_rwsp_160x65.v` and `nv_ram_rwsp_80x65.v`, and give wrappers around black boxes with the same ports instead. Their clock port needs `(* clock *)`.
 
-### 12. Registers of kept modules that do nothing in this design (medium)
+### 12. Registers of kept modules that do nothing in this design (done)
 
-On NVDLA, Yosys has 145,553 register bits. Ours has 154,271 since #40, and had 159,514 before. That's now most of the difference in area. On the flat design, our own search leaves 144,780, in 20 s. So the rest are in kept modules, and are only constant or unread because of what's around the module.
+How it works is in the [mapping reference](../architecture/mapping.md#registers-that-do-nothing), and the effect on NVDLA in the [plan](../plans/larger-designs.md). Two reviews found real bugs, which the planted errors hadn't:
 
-The idea is to run `find_idle` once on the flat design, and leave out a bit of a kept module if it's idle in all uses, for the same reason and with the same value. The proof of each module then has to know what it can count on. `unread_outputs` and `given_constants` in `check_netlists.py` already do that for ports.
+- **An undefined input had two values.** `push_constants` let it be whatever the other uses had, and the flat search took 0. It's 0 everywhere now.
+- **A reset may come late or never.** A register with another power-up value than its reset value was still taken for a constant.
+
+The proof of the claims was first an induction in Yosys. That was slow, missed clocks and accepted some wrong start values. Now it's one combinational check on an AND graph.
 
 ### 13. Finish the proof of NVDLA (medium)
 
-121 of 129 kept modules are proved. The top and `NV_NVDLA_CSC_dl` ran out of time after 45 and 30 minutes, and the other seven have a lot of arithmetic (WS6). The top needs to be split, for example by keeping more modules or by proving parts of its registers at a time.
+122 of 129 kept modules are proved. The top and `NV_NVDLA_CSC_dl` ran out of time after 45 and 30 minutes, and the other six have a lot of arithmetic (WS6). The top needs to be split, for example by keeping more modules or by proving parts of its registers at a time.
 
 ### 14. Half-cycle paths (small)
 
@@ -176,6 +181,7 @@ The timer gives a path between opposite clock edges a full period. NVDLA's clock
 
 - **`memory-ramtdpdc` can't be mapped without a RAM.** It writes a memory on two clocks, which registers can't do. The error is right.
 - **Tried for #25 and dropped,** because they gained nothing once the loads and slews were right: judging the arrival at each use by that use's own limits, keeping changes that only cost area for a while, and not shrinking gates below zero slack in a module that misses its target.
+- **The proof of a module doesn't see clocks.** Yosys ignores which clock a flop has, so a wrong one passes there. The simulation finds it, but there's none for designs that come as IR, such as NVDLA. The graph of `prove_claims` shows how clocks could be compared too.
 - **Test the proof after changing it.** `check_netlists.py --break 8` makes wrong netlists, and the proof has to fail on them. Yosys's `opt` after a first round of `equiv_simple` removed points that weren't proved yet, so wrong netlists passed. `connect -set` without `-nounset` takes away drivers.
 - **To test the arrivals, force them.** The small designs in the netlist check rarely end up with a draft made with arrivals: 1 of 13 modules did. For the pull request, a changed copy of `refine` that always took such a draft was built and proved too. With it, 12 of the 13 used one.
 - **`refine` needs a way out.** Drafting with arrivals from the first link made `gemm_layer` 18% slower than no arrivals at all, until `refine` also tried the best draft without them.

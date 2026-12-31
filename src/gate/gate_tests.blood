@@ -180,6 +180,8 @@ const FLOPS: str = r#"library (tiny) {
   time_unit : "1ns"; capacitive_load_unit (1, pf); leakage_power_unit : "1nW";
   cell (f) { area : 1; ff (IQ, IQN) { next_state : "D"; clocked_on : "C"; }
     pin (D) { direction : input; } pin (C) { direction : input; } pin (Q) { direction : output; function : "IQ"; } }
+  cell (r) { area : 2; ff (IQ, IQN) { next_state : "D"; clocked_on : "C"; clear : "!R"; }
+    pin (D) { direction : input; } pin (C) { direction : input; } pin (R) { direction : input; } pin (Q) { direction : output; function : "IQ"; } }
 }"#
 
 /// Whether each clock gate is for falling edges, or the message if it's refused.
@@ -234,16 +236,85 @@ output "y" %17 !0
 %18 = input "clk2" clock !0
 %19 = reg "elsewhere" u2 clock posedge %18 next %3 enable %1 init any !0
 output "z" %19 !0
+%20 = input "rst_n" reset low !0
+%21 = reg "off" u1 clock posedge %0 next %21 reset async %20 to 0 init 0 !0
+%22 = reg "on_at_first" u1 clock posedge %0 next %22 reset async %20 to 0 init 1 !0
+%23 = concat %21, %22 !0
+output "w" %23 !0
 }
 """)?
     assert !synth.ir.has_errors(synth.ir.check(mut d))
     let library = synth.tech.Library.new()
     library.add(FLOPS)?
-    let notes: Vec<str> = try { find_idle(d.modules[0], synth.tech.Model.new(move library), true)?.report(d, d.modules[0], true) } catch {
+    let notes: Vec<str> = try { find_idle(d.modules[0], synth.tech.Model.new(move library), true, Idle.new())?.report(d, d.modules[0], true, Idle.new()) } catch {
         MapError { message, .. } => [message.clone()]
         synth.ir.Loop { nodes } => fail synth.ir.Loop { nodes }
     }
-    assert [n.split(": note: ")[1].clone() for n in notes] == ["b is the same as a", "after_b is the same as after_a", "one[0] is always 1", "one[1] is always 0", "never is always 0"]
+    assert [n.split(": note: ")[1].clone() for n in notes if std.text.contains(n, ": note: ")] == ["b is the same as a", "after_b is the same as after_a", "one[0] is always 1", "one[1] is always 0", "never is always 0", "off never leaves its reset value"]
+}
+
+test "a register of a kept module is left out if it does nothing in all of its uses" {
+    let d = synth.ir.read("""
+ir 0
+file 0 "a.sv"
+src 0 = 0:1.1-1.9
+module "leaf" {
+%0 = input "clk" clock !0
+%1 = input "same" u1 !0
+%2 = input "half" u1 !0
+%3 = input "d" u1 !0
+%4 = reg "same" u1 clock posedge %0 next %1 init any !0
+%5 = reg "half" u1 clock posedge %0 next %2 init any !0
+%6 = reg "tail" u1 clock posedge %0 next %3 init any !0
+%7 = reg "spare" u1 clock posedge %0 next %3 init any !0
+output "x" %4 !0
+output "y" %5 !0
+output "z" %6 !0
+output "w" %7 !0
+}
+module "box" {
+%0 = input "clk" clock !0
+%1 = input "same" u1 !0
+%2 = input "half" u1 !0
+%3 = input "d" u1 !0
+%4 = inst "u_leaf" of "leaf" ["clk": %0, "same": %1, "half": %2, "d": %3] !0
+%5 = pin u1 %4 "x" !0
+%6 = pin u1 %4 "y" !0
+output "x" %5 !0
+output "y" %6 !0
+}
+module "m" {
+%0 = input "clk" clock !0
+%1 = input "a" u1 !0
+%2 = const u1 0 !0
+%3 = reg "zero" u1 clock posedge %0 next %2 init any !0
+%4 = reg "into_tail" u1 clock posedge %0 next %1 init any !0
+%5 = inst "u_box" of "box" ["clk": %0, "same": %3, "half": %3, "d": %4] !0
+%6 = pin u1 %5 "x" !0
+%7 = pin u1 %5 "y" !0
+%8 = reg "after_half" u1 clock posedge %0 next %7 init any !0
+%9 = inst "u_leaf" of "leaf" ["clk": %0, "same": %3, "half": %1, "d": %1] !0
+%10 = pin u1 %9 "x" !0
+%11 = pin u1 %9 "y" !0
+%12 = pin u1 %9 "z" !0
+%13 = pin u1 %9 "w" !0
+%14 = reg "ignored" u1 clock posedge %0 next %13 init any !0
+%15 = concat %6, %8, %10, %11, %12 !0
+output "x" %15 !0
+}
+""")?
+    assert !synth.ir.has_errors(synth.ir.check(mut d))
+    let order = d.hierarchy()?.children_first
+    let places = find_places(d, order, [m.name != "box" for m in d.modules])
+    assert [p.len() for p in places.paths] == [2, 0, 1]
+    d.flatten_top()?
+    let library = synth.tech.Library.new()
+    library.add(FLOPS)?
+    let idle = find_idle_everywhere(d.modules[0], synth.tech.Model.new(move library), places)?
+    // `half` and `tail` do something in one use. So what's constant because of the first, or read by the second, stays.
+    let found = [name.clone() for (name, _) in idle.keys()]
+    found.sort()
+    assert found == ["ignored", "u_box.u_leaf.same", "u_box.u_leaf.spare", "u_leaf.same", "u_leaf.spare", "zero"]
 }
 
 /// The literal that a select chooses, following those that were deferred.
