@@ -533,7 +533,7 @@ priv fn described(mut m: synth.tech.Model, own: Netlist, around: Surroundings) -
     let alone = link([own.seen()], m)
     let t = Timer.new(alone.netlist, m, around.clone())
     t.rebuild(alone.netlist, m)
-    m.library.cells.push(alone.describe(t, m, [0], own, [.None, .None, .None, .None], []))
+    m.library.cells.push(alone.describe(t, m, [0], own, [.None for _ in own.ports], []))
     m.library.cells.len() - 1
 }
 
@@ -574,6 +574,20 @@ test "a parent sees the same delay through described modules as through linked o
     let free = once.bounds(timed, m, 0)
     assert free[0][0].wave.rise == 0.0
     assert free[1][0].rise_limit == 100.0
+}
+
+test "modules share the families that they have in common" {
+    let m = two_kinds()?
+    let (choices, quick) = inverters(m)
+    let own = child(m)
+    let cell = described(mut m, own, Surroundings { driver: choices[quick].clone(), load: 1.0, period: 100.0, bounds: [] })
+    let top = parent(cell, 7, [[2, 3, 4, 5]], 6)
+    // The second family is that of the child, and the first has only one of its cells.
+    top.families = [Family { part: .Gate, choices: [choices[quick].clone()], ties: [[]] }, own.families[0].clone()]
+    top.instances = [Instance.unnamed(1, quick, [3], 6, [0])]
+    let n = link([own.seen(), top.seen()], m).netlist
+    assert n.families.len() == 2 && n.instances.len() == 2
+    for x in n.instances { assert n.families[x.family] == own.families[0] }
 }
 
 test "an output that comes straight from an input gets later with its load" {

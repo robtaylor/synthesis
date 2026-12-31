@@ -5,6 +5,7 @@ namespace synth.tech
 pub const MAX_MATCH_INPUTS: u64 = 6
 
 /// One output of a cell that computes a wanted function.
+@derive(Eq, Hash)
 pub struct Match {
     pub cell: u64
     pub output: u64
