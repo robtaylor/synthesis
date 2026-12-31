@@ -5,14 +5,14 @@ equivalent to the IR. The cell models come from Yosys's reading of the Liberty f
 our reading of a cell's function shows up here.
 
     python3 tests/gate/check_netlists.py IMPORTER SYNTH ABC LIBERTY... [--rtl FILES | --designs IBEX MOCK_ALU [modules] | --ir FILES]
-        [--map OPTIONS] [--seconds N] [--break N]
+        [--map OPTIONS] [--seconds N] [--must-finish] [--break N]
 
 If the options have `--keep`, `--keep-levels` or `--keep-from`, the design is imported with its hierarchy. With
 `--keep-from`, a long `--period` stops the mapper from inlining modules because of slow paths. The simulation runs
 the whole netlist. The proof takes each module by itself, with the modules it uses as black boxes.
 
 With `--ir`, designs come as IR, and are only proved. That suits designs that take too long to simulate. `--seconds`
-is how long each proof can take.
+is how long each proof can take, and `--must-finish` makes a proof that takes longer an error.
 
 `--break` tests the proof itself. It inverts one input of a gate, N times for each module, and the proof has to fail.
 """
@@ -817,7 +817,7 @@ def check(options: argparse.Namespace, models: str, ir: str, rtl: Path | None) -
             wrong, slow = "\n".join(filter(None, (wrong, more))), slow + more_slow
         if wrong or not slow:
             return wrong
-        return f"{TOO_SLOW if rtl else 'the proof ran out of time'}: {', '.join(slow)}"
+        return f"{TOO_SLOW if rtl and not options.must_finish else 'the proof ran out of time'}: {', '.join(slow)}"
 
 
 def check_import(options: argparse.Namespace, models: str, arguments: list[str], rtl: Path) -> str:
@@ -835,6 +835,7 @@ def main() -> int:
     parser.add_argument("--ir", nargs="+", type=Path)
     parser.add_argument("--map", default="")
     parser.add_argument("--seconds", type=int, default=PROOF_SECONDS)
+    parser.add_argument("--must-finish", action="store_true")
     parser.add_argument("--break", type=int, default=0, dest="breaks")
     options = parser.parse_args()
     options.liberty.append(str(TEST_RAM))
