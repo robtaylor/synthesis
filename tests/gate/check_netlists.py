@@ -135,6 +135,36 @@ def states(ir: str, flops: Iterable[str]) -> Iterator[tuple[str, int | None, int
             yield whole, None, value, [b for n in names for b in bits(n, int(width) // count)]
 
 
+def settled_bits(registers: dict[str, tuple[int | None, list[str]]], notes: str, module: str) -> dict[str, str]:
+    """What the mapper uses instead of the register bits that it left out: a constant, or the name of another bit."""
+    # A note names its module, unless there's only one.
+    end = rf"(?: in {re.escape(module)})?$"
+    span = r"(\S+?)(?:\[(\d+)(?::(\d+))?\])?"
+    # The names of words of a memory end in an index too, so the name can only be split if it isn't known as it is.
+    whole = {bit: [bit] for _, bits in registers.values() for bit in bits} | {n: b for n, (_, b) in registers.items()}
+
+    def bits_of(text: str) -> list[str]:
+        if text in whole:
+            return whole[text]
+        name, high, low = re.fullmatch(span, text).groups()
+        return whole[name][int(low or high) : int(high) + 1] if name in whole and high else []
+
+    settled = {}
+    for text, value in re.findall(rf"note: (\S+) is always ([01]){end}", notes, re.MULTILINE):
+        settled |= dict.fromkeys(bits_of(text), f"1'b{value}")
+    for text, other in re.findall(rf"note: (\S+) is the same as (\S+){end}", notes, re.MULTILINE):
+        settled |= dict(zip(bits_of(text), bits_of(other), strict=True))
+    stuck = {
+        b
+        for t in re.findall(rf"note: (\S+) never leaves its reset value{end}", notes, re.MULTILINE)
+        for b in bits_of(t)
+    }
+    for reset, bits in registers.values():
+        if reset is not None:
+            settled |= {bit: f"1'b{reset >> k & 1}" for k, bit in enumerate(bits) if bit in stuck}
+    return settled
+
+
 def show_registers(ir: str, netlist: str, notes: str) -> str:
     """The netlist with a wire for each register bit, under the bit's own name, for the proof to match up.
 
@@ -142,35 +172,44 @@ def show_registers(ir: str, netlist: str, notes: str) -> str:
     they'd go around the signal that the proof matches, and little could be proved without a slow induction over
     the whole module.
 
-    Bits that the mapper says are stuck at their reset value show that value. Those that are never read
-    are left out.
+    Bits that the mapper says are constant show that value, and those that are the same as another bit show that one.
+    Those that are never read are left out.
     """
     held = {f["register"]: f for f in FLOP.finditer(netlist)}
-    stuck = set()
-    for name, high, low in re.findall(r"note: (\S+?)(?:\[(\d+)(?::(\d+))?\])? never leaves its reset value", notes):
-        stuck |= {f"{name}[{k}]" for k in range(int(low or high), int(high) + 1)} if high else {name}
+    registers = {name: (reset, bits) for name, reset, _, bits in states(ir, held)}
+    settled = settled_bits(registers, notes, re.search(r'^module "([^"]*)"', ir, re.MULTILINE)[1])
     nets = set(re.findall(r"^  (?:input|output|wire) (?:\[.*?\] )?\\(\S+) ;", netlist, re.MULTILINE))
     ports = set(re.findall(r"^  (?:input|output) (?:\[.*?\] )?\\(\S+) ;", netlist, re.MULTILINE))
     wires = ""
     # The new net of each inverted output.
     moved = {}
-    for name, reset, _, bits in states(ir, held):
-        for k, bit in enumerate(bits):
-            # Yosys splits a register of one bit into `x[0]` too.
-            shown = f"{name}$state[{k}]" if name in ports else f"{name}[{k}]"
-            if shown in nets:
-                continue
-            if bit in held:
-                value = held[bit]["output"]
-                if held[bit]["inverted"] == "1":
-                    moved[bit] = f"\\{shown}$flop "
-                    wires += f"  assign {value} = ~\\{shown} ;\n"
-                    value = f"~{moved[bit]}"
-            elif reset is not None and (bit in stuck or name in stuck):
-                value = f"1'b{reset >> k & 1}"
-            else:
-                continue
-            wires += f"  (* keep *) wire \\{shown} = {value};\n"
+    # What to call each bit. Yosys splits a register of one bit into `x[0]` too.
+    names = {
+        bit: f"{name}$state[{k}]" if name in ports else f"{name}[{k}]"
+        for name, (_, bits) in registers.items()
+        for k, bit in enumerate(bits)
+    }
+    for bit, shown in names.items():
+        if bit not in held or shown in nets:
+            continue
+        value = held[bit]["output"]
+        if held[bit]["inverted"] == "1":
+            moved[bit] = f"\\{shown}$flop "
+            wires += f"  assign {value} = ~\\{shown} ;\n"
+            value = f"~{moved[bit]}"
+        wires += f"  (* keep *) wire \\{shown} = {value};\n"
+    for bit in settled:
+        if bit in held:
+            continue
+        # The bit that's used instead can have been left out too.
+        value = settled[bit]
+        while value in settled and value not in held:
+            value = settled[value]
+        if value in held:
+            value = f"\\{names[value]} "
+        # Nothing reads the bit if there's no flop for the other one either.
+        if names[bit] not in nets and value not in names:
+            wires += f"  (* keep *) wire \\{names[bit]} = {value};\n"
 
     def move(flop: re.Match) -> str:
         output = moved.get(flop["register"])

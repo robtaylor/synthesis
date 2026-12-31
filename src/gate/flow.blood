@@ -347,7 +347,7 @@ priv fn Kit.map_module(kit: Kit, d: synth.ir.Design, original: synth.ir.Module, 
     let module = build_memories(chosen.module, chosen.refused)?
     let idle = find_idle(module, kit.model)?
     let logics = lower_all(module, kit.model, idle)?
-    let warnings = idle.report(d, module)
+    let warnings = idle.report(d, module, is_alone)
     for x in match_instances(module, kit.model)? {
         for w in x.untimed(d, module, kit.model) { warnings.push(w.clone()) }
     }

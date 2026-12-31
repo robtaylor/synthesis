@@ -181,11 +181,28 @@ First result for the small NVDLA on 2026-12-31, with `--keep-from 300 --period 1
 
 | Delay | Area | Of that, RAMs | Cells | Time | Peak memory |
 |---|---|---|---|---|---|
-| 999 ps | 185,200 | 85,133 | 849,745 | 10 minutes | 9.6 GB |
+| 999 ps | 185,200 | 85,965 | 849,745 | 10 minutes | 9.6 GB |
 
 - It uses commit `771f20cc` of the design, as LogikBench packages it, without its FPGA models for the three largest kinds of RAM. Those are replaced by made-up macros with one read and one write port, because ASAP7 has none. Their size and timing aren't from any process, so these numbers can't be compared with others.
 - The top module has 202,775 cells of its own, because the modules around it have little logic themselves and are inlined.
 - About two thirds of the time go into `Kit.refine`. The results of ABC came from a cache.
+- **Proof:** of the 129 modules below the top, 121 are proved and none is wrong. Eight ran out of time: seven with a lot of arithmetic after 1 to 7 minutes, and `NV_NVDLA_CSC_dl` after 30. With an error planted in each of 115 proved modules, all 115 proofs failed as they should. The top module isn't proved.
+
+Compared with Yosys and ABC on the same day, with one run each, the same cells and RAMs, before placement, and timed by OpenSTA:
+
+| | Ours, `--period 1000` | Ours, at the speed of Yosys | Yosys |
+|---|---|---|---|
+| Slowest path between rising edges, ps | 995 | 1293 | 1298 |
+| Slowest path to a falling edge, ps | 843 | 1099 | 1033 |
+| Cell area | 185,200 | 186,022 | 180,780 |
+| Of that, logic | 49,465 | 49,815 | 49,308 |
+| Of that, registers | 49,770 | 50,242 | 45,507 |
+| Register bits | 159,514 | 160,901 | 145,553 |
+
+- **Registers make up nearly all of the difference in area.** Yosys joins registers that are the same, and removes those that are constant.
+- **Aiming for less speed didn't save area,** because fewer modules are on slow paths then, so fewer are inlined.
+- **Falling edges:** NVDLA models its clock gates with a register on the falling edge, so the paths to them only have half a period. Our timer gives them a full one. With real clock gates, they'd have that.
+- **Resets:** Yosys leaves three reset nets with up to 18,602 loads without buffers, because place and route adds them. Paths through them are left out for Yosys.
 
 **Exit criteria:**
 

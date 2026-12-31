@@ -205,6 +205,47 @@ test "a clock gate suits the edge of the registers behind it, through other gate
     assert gate_edges("negedge", "posedge")?.contains("both edges")
 }
 
+test "registers that are constant, or the same as others, are left out" {
+    let d = synth.ir.read("""
+ir 0
+file 0 "a.sv"
+src 0 = 0:1.1-1.9
+module "m" {
+%0 = input "clk" clock !0
+%1 = input "en" u1 !0
+%2 = input "other" u1 !0
+%3 = input "d" u2 !0
+%4 = const u2 1 !0
+%5 = reg "a" u2 clock posedge %0 next %3 enable %1 init any !0
+%6 = reg "b" u2 clock posedge %0 next %3 enable %1 init any !0
+%7 = reg "late" u2 clock posedge %0 next %3 enable %2 init any !0
+%8 = reg "started" u2 clock posedge %0 next %3 enable %1 init 0 !0
+%9 = reg "falling" u2 clock negedge %0 next %3 enable %1 init any !0
+%10 = reg "after_a" u2 clock posedge %0 next %5 init any !0
+%11 = reg "after_b" u2 clock posedge %0 next %6 init any !0
+%12 = reg "one" u2 clock posedge %0 next %4 enable %1 init any !0
+%13 = concat %5, %6, %7, %8, %9, %10, %11, %12 !0
+output "x" %13 !0
+%14 = const u1 0 !0
+%15 = reg "never" u1 clock posedge %0 next %2 enable %14 init any !0
+%16 = or %15, %2 !0
+%17 = reg "follows" u1 clock posedge %0 next %16 init any !0
+output "y" %17 !0
+%18 = input "clk2" clock !0
+%19 = reg "elsewhere" u2 clock posedge %18 next %3 enable %1 init any !0
+output "z" %19 !0
+}
+""")?
+    assert !synth.ir.has_errors(synth.ir.check(mut d))
+    let library = synth.tech.Library.new()
+    library.add(FLOPS)?
+    let notes: Vec<str> = try { find_idle(d.modules[0], synth.tech.Model.new(move library))?.report(d, d.modules[0], true) } catch {
+        MapError { message, .. } => [message.clone()]
+        synth.ir.Loop { nodes } => fail synth.ir.Loop { nodes }
+    }
+    assert [n.split(": note: ")[1].clone() for n in notes] == ["b is the same as a", "after_b is the same as after_a", "one[0] is always 1", "one[1] is always 0", "never is always 0"]
+}
+
 /// The literal that a select chooses, following those that were deferred.
 priv fn chosen(values: Vec<bool>, selects: Map<u64, Select>, lit: u64) -> bool {
     match selects.get_cloned(lit) {

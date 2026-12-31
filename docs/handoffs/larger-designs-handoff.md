@@ -8,9 +8,9 @@
 
 **Goal of this session:** map designs with many copies of a module without flattening them, at little cost in speed and area. This is WS3 of the [plan](../plans/larger-designs.md).
 
-**Next session should pick up:** the proof of the small NVDLA, a comparison with Yosys and routing (WS5). Follow-up 11 has ideas for its run time and memory. The rest of Gemmini was dropped on 2026-12-31, because LogikBench has better designs with memories and controllers.
+**Next session should pick up:** follow-up 12, which should bring the area of the small NVDLA below that of Yosys, and then routing it (WS5). It's compared with Yosys and mostly proved, with results in the [plan](../plans/larger-designs.md). Follow-ups 11 and 13 are about its run time and the rest of the proof. The rest of Gemmini was dropped on 2026-12-31, because LogikBench has better designs with memories and controllers.
 
-**State on 2026-12-31:** #33 to #38 are merged.
+**State on 2026-12-31:** #33 to #39 are merged. #40 is on the branch `same-registers`. Before it's merged, it needs a new `results.json` (`check_results.py --update`), and the small NVDLA mapped again for the plan. The first run, with a bug in the search that's fixed now, got 182,766 of area with 154,271 register bits.
 
 **Verification command:**
 
@@ -18,8 +18,8 @@
 ~/.blood/bin/blood test
 ~/.blood/bin/blood build synth.main -o build/synth
 python3 tests/gate/check_netlists.py SYNTH_IMPORT build/synth ABC LIBERTY... \
-  --rtl importer/tests/rtl/{boundaries,hierarchy,macros,kept_clocks}.sv "--map=--keep-levels 9" --break 8
-# Expect: 61 tests pass, "ok: built", "ok" for each of the four files, and all 120 wrong netlists found.
+  --rtl importer/tests/rtl/{boundaries,hierarchy,macros,kept_clocks,same_registers}.sv "--map=--keep-levels 9" --break 8
+# Expect: 62 tests pass, "ok: built", "ok" for each of the five files, and all 128 wrong netlists found.
 ```
 
 A build that's refused leaves the old binary in place, so check for `ok: built`.
@@ -60,6 +60,8 @@ A build that's refused leaves the old binary in place, so check for `ok: built`.
 | #36 | Import divisions by a power of two |
 | #37 | Use much less memory for large designs |
 | #38 | Time changes to large designs faster |
+| #39 | Give Yosys enough stack to prove large tables |
+| #40 | Leave out registers that are constant or the same as others |
 
 ## Open follow-ups (priority-ordered)
 
@@ -154,6 +156,20 @@ The small NVDLA has 849,745 cells. It took 45 GB at first, because `recover.bloo
 - **RAMs that store the read address** instead of the word get no macro. NVDLA's FPGA models and the memories that Chisel makes are written that way.
 
 **To repeat it:** use `large/nvdlasmall` of LogikBench. Import it with the defines in its `nvdlasmall.py`, `--single-unit`, `--best-effort-hierarchy` and `--top NV_nvdla`. Leave out `nv_ram_rws_256x64.v`, `nv_ram_rwsp_160x65.v` and `nv_ram_rwsp_80x65.v`, and give wrappers around black boxes with the same ports instead. Their clock port needs `(* clock *)`.
+
+### 12. Registers of kept modules that do nothing in this design (medium)
+
+On NVDLA, Yosys has 145,553 register bits. Ours has 154,271 since #40, and had 159,514 before. That's now most of the difference in area. On the flat design, our own search leaves 144,780, in 20 s. So the rest are in kept modules, and are only constant or unread because of what's around the module.
+
+The idea is to run `find_idle` once on the flat design, and leave out a bit of a kept module if it's idle in all uses, for the same reason and with the same value. The proof of each module then has to know what it can count on. `unread_outputs` and `given_constants` in `check_netlists.py` already do that for ports.
+
+### 13. Finish the proof of NVDLA (medium)
+
+121 of 129 kept modules are proved. The top and `NV_NVDLA_CSC_dl` ran out of time after 45 and 30 minutes, and the other seven have a lot of arithmetic (WS6). The top needs to be split, for example by keeping more modules or by proving parts of its registers at a time.
+
+### 14. Half-cycle paths (small)
+
+The timer gives a path between opposite clock edges a full period. NVDLA's clock gates are modelled with a register on the falling edge, so its paths to them get twice the time that they have. Either count half a period, or map such a register and its AND to a clock gating cell.
 
 ## Critical context
 
