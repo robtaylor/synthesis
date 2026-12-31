@@ -14,6 +14,8 @@ pub struct Options {
     pub abc: str
     /// A directory for the files exchanged with ABC. They stay there.
     pub work: str
+    /// Where to keep results of ABC for later runs.
+    pub cache: Option<Cache>
     /// The clock period in ps, or 0 for as fast as possible.
     pub period: f64
     /// Commands for ABC, instead of the usual choices. The last one has to map.
@@ -186,7 +188,7 @@ priv fn Unit.netlist(u: Unit) -> view Netlist { u.built[u.best].netlist }
 priv fn Kit.draft(kit: Kit, u: Unit, c: Candidate) -> Draft needs { std.sys.Fs, std.sys.Process } fails { MapError, FormatError, std.sys.IoError } {
     let low = u.logics[c.logic].low
     std.sys.Fs.make_dir_all(c.work)?
-    let abc = Abc { program: kit.options.abc.clone(), work: c.work.clone(), from: c.from.clone(), recipe: c.recipe.clone() }
+    let abc = Abc { program: kit.options.abc.clone(), work: c.work.clone(), from: c.from.clone(), recipe: c.recipe.clone(), cache: kit.options.cache.clone() }
     let mapped = abc.map(low, kit.gates, low.input_names(u.module), c.arrivals)?
     let recovery = mapped.recover(low.graph, low.outputs, low.owners)
     let (netlist, starts) = assemble(u.module, low, kit.gates, mapped, kit.model)?

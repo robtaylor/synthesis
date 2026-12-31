@@ -143,6 +143,24 @@ Each candidate is buffered and sized before they're compared. Of those that meet
 
 ABC gets a generated library with one gate per function, with names of its own. Its delays come from the technology model.
 
+## Cache
+
+ABC takes 80 to 90% of the CPU time. With `--cache DIR`, `synth map` keeps every result of ABC in that directory, and uses it when a later run needs the same one. The name of a result is a hash of all that ABC gets: the logic, the gates, the arrivals, the commands and the ABC program itself. So a result never gets out of date, and the netlist is the same as without a cache. After an upgrade of `synth` or ABC, or with another library, there are simply no results yet. The code is in `cache.blood`.
+
+ABC runs with `-s`. Otherwise it would run the commands of any `abc.rc` that it finds, which the hash doesn't cover. It doesn't cover files that a `--recipe` reads either, or a program that a script given as `--abc` starts. Delete the cache if one of those changes.
+
+Nothing is ever removed from the directory. It can be deleted at any time, and several runs can use it at once. `ibex_core` with one set of options takes about 8 MB.
+
+Times for `ibex_core --keep-levels 1` on 2026-12-31, as single runs:
+
+| Run | Without a cache | With one from the run before |
+|---|---|---|
+| Nothing changed, `--period 1300` | 19 s | 5 s |
+| Without a period before, now `--period 1300` | 31 s | 5 s |
+| One line of `ibex_controller` changed, `--period 1300` | 22 s | 15 s |
+
+An edit in one module changes when signals arrive in the others. Each module is also mapped for its arrivals, and those results can't be used again.
+
 ## Origins
 
 Restructuring in ABC blurs or drops origins, so `recover.blood` works them out again. It simulates the graph before and after ABC with the same 10,240 random input patterns. A signal that has the same function as one of our gates that's in use, or its inverse, gets that gate's origins. Any other signal gets the origins of what it feeds. Rare signals, which change in fewer than 8 patterns, must also depend on the same inputs to match.
@@ -297,7 +315,7 @@ The mean delay changed by at most 0.3% when going as fast as possible. With a pe
 ## Command
 
 ```sh
-synth map [--abc PROGRAM] [--period PS] [--dont-use NAMES] [--work DIR] [--recipe TEXT] [--leakage-weight N] [--rams FILES] [--keep FILE] [--keep-levels N] [--keep-from N] [--write-keep FILE] FILE OUTPUT LIBERTY...
+synth map [--abc PROGRAM] [--period PS] [--dont-use NAMES] [--work DIR] [--cache DIR] [--recipe TEXT] [--leakage-weight N] [--rams FILES] [--keep FILE] [--keep-levels N] [--keep-from N] [--write-keep FILE] FILE OUTPUT LIBERTY...
 ```
 
 `--dont-use` takes a list with `*` wildcards. `--work` keeps the files exchanged with ABC.

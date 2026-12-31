@@ -117,6 +117,7 @@ pub struct Abc {
     /// The `work` directory of an earlier run for the same logic, to go on from the end of its `Recipe.first`.
     pub from: Option<str>
     pub recipe: Recipe
+    pub cache: Option<Cache>
 }
 
 /// Commands to run between reading and writing.
@@ -148,17 +149,42 @@ pub fn Abc.map(abc: Abc, low: Lowered, gates: Gates, names: Vec<str>, arrivals: 
     let levels: Vec<u64> = [(x / gates.fo4.delay).round().to_u64() for x in arrivals]
     scratch(before, write_xaiger(low.graph, low.outputs, names, levels).into_vec())?
     if std.sys.Fs.exists(after)? { std.sys.Fs.remove(after)? }
-    let command = std.sys.command(abc.program)
-    std.sys.arg(mut command, "-q")
     let timing = if arrivals.is_empty() { "" } else { abc.write_arrivals(arrivals)? }
     let start = if abc.from is .Some(x) { halfway(x) } else { before }
+    // All that ABC gets, except for the names of files.
+    let key = if abc.cache is .Some(c) {
+        let texts = [gates.text.clone(), abc.recipe.first.clone(), abc.recipe.rest.clone(), std.text.join(["$x" for x in arrivals], " ")]
+        let parts = [std.bytes.of_str(x) for x in texts]
+        parts.push(std.sys.Fs.read(start)?)
+        let key = c.key(parts)
+        if c.find(key)? is .Some(old) {
+            scratch(after, old.mapped)?
+            if !old.halfway.is_empty() { scratch(halfway(abc.work), old.halfway)? }
+            return abc.read_result(low)?
+        }
+        key
+    } else { "" }
     let first = if abc.recipe.first.is_empty() { "" } else { "${abc.recipe.first}; &write ${halfway(abc.work)}; " }
+    let command = std.sys.command(abc.program)
+    // Without `-s`, it would run the commands of any `abc.rc` that it finds.
+    std.sys.arg(mut command, "-s")
+    std.sys.arg(mut command, "-q")
     std.sys.arg(mut command, "read_genlib $library; $timing&read $start; $first${abc.recipe.rest}; &write $after")
     let done = std.sys.Process.run_status(command)?
     if !std.sys.Fs.exists(after)? {
         fail FormatError { message: "ABC failed: ${done.stdout.trim()} ${done.stderr.trim()}" }
     }
-    let out = read_xaiger(std.sys.Fs.read(after)?)?
+    let out = abc.read_result(low)?
+    // Only a result that could be read is worth keeping.
+    if abc.cache is .Some(c) {
+        c.keep(key, Saved { mapped: std.sys.Fs.read(after)?, halfway: if first.is_empty() { [] } else { std.sys.Fs.read(halfway(abc.work))? } })?
+    }
+    out
+}
+
+/// Reads the file that ABC wrote, and checks that it fits the logic.
+priv fn Abc.read_result(abc: Abc, low: Lowered) -> Mapped needs { std.sys.Fs } fails { FormatError, std.sys.IoError } {
+    let out = read_xaiger(std.sys.Fs.read("${abc.work}/mapped.xaig")?)?
     if out.inputs != low.graph.inputs.len() || out.outputs.len() != low.outputs.len() {
         fail FormatError { message: "ABC changed the inputs or outputs" }
     }
