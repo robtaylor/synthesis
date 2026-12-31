@@ -8,7 +8,7 @@
 
 **Goal of this session:** map designs with many copies of a module without flattening them, at little cost in speed and area. This is WS3 of the [plan](../plans/larger-designs.md).
 
-**Next session should pick up:** keeping whole tiles on Gemmini (follow-up 2).
+**Next session should pick up:** limits for each use of a module (follow-up 3). Look for a design that needs it first.
 
 **Verification command:**
 
@@ -17,7 +17,7 @@
 ~/.blood/bin/blood build synth.main -o build/synth
 python3 tests/gate/check_netlists.py SYNTH_IMPORT build/synth ABC LIBERTY... \
   --rtl importer/tests/rtl/{boundaries,hierarchy,macros,kept_clocks}.sv "--map=--keep-levels 9" --break 8
-# Expect: 57 tests pass, "ok: built", "ok" for each of the four files, and all 120 wrong netlists found.
+# Expect: 58 tests pass, "ok: built", "ok" for each of the four files, and all 120 wrong netlists found.
 ```
 
 A build that's refused leaves the old binary in place, so check for `ok: built`.
@@ -49,6 +49,7 @@ A build that's refused leaves the old binary in place, so check for `ok: built`.
 | #27 | Try every arithmetic style with a quick recipe too |
 | #28 | Add the routed Gemmini array for 700 ps |
 | #29 | Map designs with many small modules faster, and give outputs that go straight back the right load |
+| #30 | Count the copies of a module where they'd go, so that Gemmini keeps its tiles |
 
 ## Open follow-ups (priority-ordered)
 
@@ -61,9 +62,11 @@ The other two questions were answered without a change:
 - **The scan in `Linked.describe` stays.** It doesn't show up in a profile of Gemmini, with 256 uses of the tile.
 - **A flat design keeps its rule for choosing a draft,** the cheapest within 2% of the fastest. With `EXCHANGE`, 46 of 146 LogikBench designs would get another draft. Those would be 24% smaller on average, but 5.5% slower, and up to 20%. Without a period, a design should be as fast as possible.
 
-### 2. Keep whole tiles on Gemmini (medium)
+### 2. Keep whole tiles on Gemmini (done)
 
-`--keep-from 300` keeps processing elements and gets 831 ps, and keeping the tiles by name gets 622. The report says that the processing elements stay because inlining them would make 512 copies. But they'd go into two kinds of tile, so only two of each have to be mapped. Check how `Parts.copies` counts that, and why the tiles didn't stay.
+`--keep-from 300` now gets 622 ps, the same as keeping the tiles by name. A tile has little logic of its own, so it was inlined first, and the copies of its processing elements were counted in the mesh.
+
+Four LogikBench designs change too. They get smaller, but at full speed `blocks-openpiton` is 11.8% slower and `koios-robot_rl` 6.1%. The numbers and reasons are in the [mapping reference](../architecture/mapping.md#modules). `blocks-openpiton` gets 461 ps flat and 605 with `--keep-from 300`, because `dynamic_input_top_4` is on the slow path and four copies of it are over the limit, `GROWTH`. If such designs matter, try to spend that limit on the modules that gain most, instead of in order.
 
 ### 3. Limits for each use of a module (medium)
 

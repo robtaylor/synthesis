@@ -14,6 +14,23 @@ pub struct Hierarchy {
 @derive(Copy)
 pub struct Recursion { pub module: u64 }
 
+/// For each module, how many copies inlining it would make. A module that `stays` counts as one place, however often it's
+/// used, and the others are inlined into what uses them. The top has to stay, and its own count is 0.
+pub fn Design.copies(d: Design, h: Hierarchy, stays: Vec<bool>) -> Vec<u64> {
+    let index = d.module_indices()
+    let n = d.modules.len()
+    let out: Vec<u64> = Vec.filled(n, 0)
+    // Those that use a module come before it.
+    for i in 0..n {
+        let k = h.children_first[n - 1 - i]
+        let times = if stays[k] { 1 } else { out[k] }
+        for node in d.modules[k].nodes {
+            if node.op is .Inst(inst) && index.lookup(inst.of) is .Some(child) { out[child] += times }
+        }
+    }
+    out
+}
+
 /// Where each module is, by name.
 pub fn Design.module_indices(d: Design) -> Map<str, u64> {
     let out: Map<str, u64> = Map.new()

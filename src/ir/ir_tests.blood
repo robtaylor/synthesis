@@ -618,3 +618,18 @@ test "steps put a module after all that it uses" {
     assert h.steps([true, false, true, true]) == [[2, 3], [1, 0]]
     assert h.steps([true, true, false, true]) == [[2, 1, 3], [0]]
 }
+
+test "copies are counted where modules would go" {
+    let text = HEADER
+    // Eight tiles, with two elements each. The last module is the one at the top.
+    let modules: Vec<(str, str, u64)> = [("pe", "", 0), ("tile", "pe", 2), ("mesh", "tile", 8)]
+    for (name, used, times) in modules {
+        let lines = ["%${2 * k + 1} = inst \"i$k\" of \"$used\" [\"x\": %0] !0\n%${2 * k + 2} = pin u1 %${2 * k + 1} \"y\" !0\n" for k in 0..times]
+        text = "${text}module \"$name\" {\n%0 = input \"x\" u1 !0\n${std.text.join(lines, "")}output \"y\" %${2 * times} !0\n}\n"
+    }
+    let d = read(text)?
+    let h = d.hierarchy()?
+    assert d.copies(h, [true, true, true]) == [2, 8, 0]
+    // Without tiles, all elements go into the mesh.
+    assert d.copies(h, [true, false, true]) == [16, 8, 0]
+}

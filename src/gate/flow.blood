@@ -386,6 +386,8 @@ priv fn Kit.complete(kit: Kit, move given: Unit) -> Unit needs { std.sys.Fs, std
 /// The modules of a design that are mapped separately, children first. The last one is the top.
 priv struct Parts {
     units: Vec<Unit>
+    /// The modules that can't be mapped on their own, whatever is inlined into them.
+    unfit: Vec<str>
 }
 
 /// All modules together, with their timing.
@@ -414,15 +416,6 @@ priv fn Kit.join(kit: Kit, units: Vec<Unit>, period: f64) -> Option<Whole> {
     timer.update(linked.netlist, kit.model)
     let price = price(linked.netlist.area(kit.model), linked.netlist.leakage(kit.model), kit.options.leakage_weight)
     .Some(Whole { delay: period - timer.worst, linked, timer, price })
-}
-
-/// The number of places that a module is used in, where a place in a module that's used often counts once.
-priv fn Parts.copies(p: Parts, w: Whole, k: u64) -> u64 {
-    let places: Set<(u64, u64)> = Set.new()
-    for u in w.linked.uses {
-        if u.unit == k && u.parent is .Some((at, macro)) { places.insert((w.linked.uses[at].unit, macro)) }
-    }
-    places.len()
 }
 
 /// How much logic can be copied to get modules out of the way of slow paths, compared with the whole design when each
@@ -647,7 +640,7 @@ priv struct Ready {
 /// What became of a module.
 priv enum Fate {
     /// It goes into the modules that use it. The note is for someone who asked to keep it.
-    Inlined { note: Option<str> }
+    Inlined { note: Option<str>, is_unfit: bool }
     Kept(Unit)
 }
 
@@ -669,10 +662,10 @@ priv fn Kit.map_part(kit: Kit, job: Job, d: synth.ir.Design, x: Ready) -> Fate n
     let period = x.period
     if !x.is_top {
         match kit.alone(m, job.dissolved) {
-            .Fits(ands) => if ands < kit.options.plan.least { return .Inlined { note: .None } }
+            .Fits(ands) => if ands < kit.options.plan.least { return .Inlined { note: .None, is_unfit: false } }
             .Not(why) => {
                 // Someone who asked for a module wants to know. This runs only once then.
-                return .Inlined { note: if kit.options.plan.is_open { .None } else { .Some("inlined ${m.name}, although it's in what to keep, because $why") } }
+                return .Inlined { note: if kit.options.plan.is_open { .None } else { .Some("inlined ${m.name}, although it's in what to keep, because $why") }, is_unfit: true }
             }
         }
     }
@@ -703,7 +696,7 @@ priv fn Kit.map_parts(mut kit: Kit, mut d: synth.ir.Design, job: Job, hierarchy:
     let inlined: Map<str, synth.ir.Module> = Map.new()
     // The modules inside each of those, itself included.
     let inside: Map<str, Vec<str>> = Map.new()
-    let out = Parts { units: [] }
+    let out = Parts { units: [], unfit: [] }
     // Those that may be kept. If someone asked for one that's dissolved, `map_part` says why it's inlined.
     let plan = kit.options.plan
     let stays = [plan.wanted[k] && !(plan.is_open && job.dissolved.contains(job.original.modules[k].name)) for k in 0..plan.wanted.len()]
@@ -751,8 +744,9 @@ priv fn Kit.map_parts(mut kit: Kit, mut d: synth.ir.Design, job: Job, hierarchy:
                     d.modules = [x.module.clone()]
                     e.raise()?
                 }
-                .Ok(.Inlined { note }) => {
+                .Ok(.Inlined { note, is_unfit }) => {
                     let name = x.module.name
+                    if is_unfit { out.unfit.push(name.clone()) }
                     if note is .Some(n) { notes.push(n.clone()) }
                     let all = x.within.clone()
                     all.push(name.clone())
@@ -800,6 +794,10 @@ priv fn Kit.map_all(mut kit: Kit, mut d: synth.ir.Design, original: synth.ir.Des
         if spare is .None {
             for u in parts.units { left += u.netlist().instances.len().to_f64() * GROWTH }
         }
+        for x in parts.unfit { job.dissolved.insert(x.clone()) }
+        // Only what's dissolved is sure to be inlined. A module with little logic of its own may stay once another is
+        // inlined into it.
+        let places = original.copies(hierarchy, [!job.dissolved.contains(m.name) for m in original.modules])
         let stuck: Vec<str> = []
         let changed = false
         for k in 0..top {
@@ -809,7 +807,8 @@ priv fn Kit.map_all(mut kit: Kit, mut d: synth.ir.Design, original: synth.ir.Des
                 stuck.push("kept $name as asked, although a slow path goes through its ports")
                 continue
             }
-            let copies = parts.copies(whole, k)
+            let .Some(at) = original.modules.find_index({ m => m.name == name }) else { assert false }
+            let copies = places[at]
             let extra = (copies.to_f64() - 1.0) * parts.units[k].netlist().instances.len().to_f64()
             if extra > left {
                 stuck.push("kept $name, although a slow path goes through its ports, because inlining makes $copies copies")
