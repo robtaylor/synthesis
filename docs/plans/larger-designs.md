@@ -138,7 +138,7 @@ First result on 2026-12-29: `ibex_core` was imported with 33 instances, inlined 
 
 ### WS5 — Accelerators
 
-**Status:** In progress. The compute array of Gemmini maps, see [Modules](../architecture/mapping.md#modules). Its memories and controller are left, and so is routing the array at full speed.
+**Status:** In progress. The compute array of Gemmini maps, see [Modules](../architecture/mapping.md#modules). Its memories and controller are left, and the array for full speed needs more than 15 GB to route.
 
 - Pin the generated Verilog of one Gemmini configuration. Then do the small NVDLA configuration, if its licence allows.
 - Compare with Yosys and ABC after routing, as the first prototype did. Do it on GT2N as well as ASAP7, starting with one threshold voltage. See the [notes on GT2N](../research/process-aware.md#11-inventory-of-open-libraries-measured-typical-corner-unless-stated).
@@ -165,16 +165,17 @@ The whole array, with 1024 processing elements, before placement and with the sa
 
 The times are from 2026-12-30. The delays and areas of ours are from 2026-12-31, after #25. Before that, full speed was 652 ps with an area of 117,566, and aiming for the speed of Yosys gave 849 ps with 61,427.
 
-The array was also routed once for each tool, ours aiming for the speed of Yosys and mapped before #25:
+The array was also routed, once for each of these netlists. Ours aiming for the speed of Yosys was mapped before #25, and ours with `--period 700` after it:
 
-| | Ours | Yosys | Ours relative to Yosys |
+| | Ours, aiming for the speed of Yosys | Ours, `--period 700` | Yosys, full speed |
 |---|---|---|---|
-| Delay between registers, ps | 795 | 1027 | 0.77 |
-| Delay with ports, ps | 795 | 1034 | 0.77 |
-| Cell area | 61,555 | 95,195 | 0.65 |
-| Gates and registers | 480,745 | 790,591 | 0.61 |
+| Delay between registers, ps | 795 | 758 | 1027 |
+| Delay with ports, ps | 795 | 758 | 1034 |
+| Cell area | 61,555 | 98,619 | 95,195 |
+| Gates and registers | 480,745 | 840,488 | 790,591 |
+| Clock period for the flow, ps | 782 | 524.5 | 782 |
 
-Neither has violations of hold times or design rules. Both had a clock period of 782 ps, which neither met. Ports get the clock as late as registers do: about 400 ps in our array and 515 ps in that of Yosys. An earlier run assumed 36 ps for both, so the flow worked on paths to the outputs that only looked slow. With the right latency, both came out 1 to 3% faster with the same area, which may be noise. The report of the flow runs out of memory for the array from Yosys, so OpenSTA timed both, and it agrees with the flow on ours.
+Aiming for the speed of Yosys, ours is 23% faster with 35% less area. With `--period 700` it's 26% faster with 4% more area. So the last 5% of speed cost 60% more area, and the slower one is the better choice for most uses. Our two netlists had different periods in the flow, so part of that difference comes from the flow. None of the three met its period, and none has violations of hold times or design rules. Ports get the clock as late as registers do: about 400 ps in our array and 515 ps in that of Yosys. An earlier run assumed 36 ps for both, so the flow worked on paths to the outputs that only looked slow. With the right latency, both came out 1 to 3% faster with the same area, which may be noise. The report of the flow runs out of memory for the array from Yosys and for ours with `--period 700`, so OpenSTA timed all three. It agrees with the flow on the one where that finished.
 
 **Exit criteria:**
 
