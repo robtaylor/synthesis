@@ -42,6 +42,8 @@ A build that's refused leaves the old binary in place, so check for `ok: built`.
 | #18 | Make modules smaller again when the design is as fast as it gets |
 | #20 | Run the tests, proofs and a comparison of results in CI |
 | #21 | Compare with stored results of Yosys in CI |
+| #23 | Compare the routed Gemmini arrays with the right clock latency |
+| #24 | Time the mapper in CI, next to the version before and Yosys |
 
 ## Open follow-ups (priority-ordered)
 
@@ -113,9 +115,9 @@ It's the only module of `ibex_core` without a proof. This belongs to WS6, with t
 - **Being routed since 2026-12-31:** our netlist for full speed, with a latency of 515 ps. HighTide routes the array at 1500 ps on ASAP7, with 660,386 cells and a shortest period of 1416 ps.
 - **Same cells for both tools:** use `--dont-use '*x1p*_ASAP7*,*xp*_ASAP7*,SDF*,ICG*'`, as OpenROAD-flow-scripts does. The 622 ps in the mapping reference were measured with all cells.
 
-### 8. Run time in CI (small)
+### 8. Run time of `ibex_core` (medium)
 
-CI compares our delay and area with `results.json`, and with stored results of Yosys in `yosys.json` (#20, #21). The user also asked for execution speed. Only show it as a trend, and compare with `main` or Yosys in the same job, because the runners vary.
+A CI job on pull requests times the mapper next to the version before and Yosys, on the same computer (#24). It only shows a trend. On `ibex_core`, ours takes longer than one run of Yosys. Find out where the time goes: the number of recipes, or the sizing.
 
 ### 9. `mac` is slower without a period (small)
 
