@@ -540,14 +540,14 @@ test "a constant that every use agrees on gets into the module, and into the one
         }
 
         """
-    // The second use differs in `x`, and doesn't care about `k`.
+    // The second use differs in `x`.
     let top = """
         module "a" {
         %0 = input "x" u4 !0
         %1 = const u4 5 !0
         %2 = any u4 !0
         %3 = inst "p" of "outer" ["k": %1, "x": %0] !0
-        %4 = inst "q" of "outer" ["k": %2, "x": %1] !0
+        %4 = inst "q" of "outer" ["k": %1, "x": %2] !0
         %5 = pin u4 %3 "o" !0
         %6 = pin u4 %4 "o" !0
         output "p" %5 !0

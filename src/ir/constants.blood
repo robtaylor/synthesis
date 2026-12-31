@@ -1,20 +1,12 @@
 /// Carries constants into the modules that are given them.
 namespace synth.ir
 
-/// What all uses of a module agree on for one of its inputs.
-priv enum Agreed {
-    /// Nothing so far, or only values that don't matter.
-    Free
-    Value(std.bigint.BigInt)
-    Differs
-}
-
 /// Uses the value of each input that's the same constant in every use of its module. The ports stay as they are.
 /// All types have to be known, and `children_first` has every module after those that it uses.
 pub fn Design.push_constants(mut d: Design, children_first: Vec<u64>) {
     let index = d.module_indices()
-    // By module and input.
-    let given: Map<(u64, str), Agreed> = Map.new()
+    // By module and input. There's no value if the uses so far differ.
+    let given: Map<(u64, str), Option<std.bigint.BigInt>> = Map.new()
     for at in 0..children_first.len() {
         // The modules that use this one are all done, so what they pass on from their own inputs is known.
         let k = children_first[children_first.len() - 1 - at]
@@ -23,11 +15,7 @@ pub fn Design.push_constants(mut d: Design, children_first: Vec<u64>) {
             let node = d.modules[k].nodes[i].clone()
             let .Input(name) = node.op else { continue }
             if !(node.ty is .Data { .. }) { continue }
-            let value = match given.get_cloned((k, name.clone())) {
-                .Some(.Value(v)) => v
-                .Some(.Free) => std.bigint.BigInt.zero()
-                _ => continue
-            }
+            let .Some(.Some(value)) = given.get_cloned((k, name.clone())) else { continue }
             instead.insert(i, d.modules[k].nodes.len())
             d.modules[k].nodes.push(Node { op: .Const { value }, ty: node.ty, args: [], from: node.from.clone() })
         }
@@ -37,17 +25,17 @@ pub fn Design.push_constants(mut d: Design, children_first: Vec<u64>) {
             let .Some(child) = index.lookup(inst.of) else { continue }
             for j in 0..inst.inputs.len() {
                 let key = (child, inst.inputs[j].clone())
-                let before = given.get_cloned(key) ?? .Free
-                let now: Agreed = match d.modules[k].nodes[n.args[j]].op {
-                    .Const { value } => match before {
-                        .Free => .Value(value.clone())
-                        .Value(v) => if v == value { .Value(v) } else { .Differs }
-                        .Differs => .Differs
-                    }
-                    .Plain(.Any) => before
-                    _ => .Differs
+                // An undefined value is 0 everywhere else too, and all that read it have to see the same.
+                let value: Option<std.bigint.BigInt> = match d.modules[k].nodes[n.args[j]].op {
+                    .Const { value } => .Some(value.clone())
+                    .Plain(.Any) => .Some(std.bigint.BigInt.zero())
+                    _ => .None
                 }
-                given.insert(key, now)
+                let agrees = match given.get_view(key) {
+                    .None => true
+                    .Some(before) => before == value
+                }
+                given.insert(key, if agrees { value } else { .None })
             }
         }
     }

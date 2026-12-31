@@ -23,7 +23,7 @@ import re
 import subprocess
 import sys
 import tempfile
-from collections.abc import Collection, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from functools import cache, partial
 from pathlib import Path
@@ -34,8 +34,10 @@ TEST_RAM = Path(__file__).parent / "test_ram.lib"
 sys.path.insert(0, str(ROOT / "importer/tests"))
 
 from check import (
+    DEEP_STACK,
     KEEP,
     PROOF_SECONDS,
+    PROOFS,
     TIMED_OUT,
     TOO_SLOW,
     black_boxes,
@@ -137,7 +139,7 @@ def states(ir: str, flops: Iterable[str]) -> Iterator[tuple[str, int | None, int
 
 def settled_bits(registers: dict[str, tuple[int | None, list[str]]], notes: str, module: str) -> dict[str, str]:
     """What the mapper uses instead of the register bits that it left out: a constant, or the name of another bit."""
-    # A note names its module, unless there's only one.
+    # A note names its module, unless there's only one. Those with more after that are for `claims_of`.
     end = rf"(?: in {re.escape(module)})?$"
     span = r"(\S+?)(?:\[(\d+)(?::(\d+))?\])?"
     # The names of words of a memory end in an index too, so the name can only be split if it isn't known as it is.
@@ -163,6 +165,76 @@ def settled_bits(registers: dict[str, tuple[int | None, list[str]]], notes: str,
         if reset is not None:
             settled |= {bit: f"1'b{reset >> k & 1}" for k, bit in enumerate(bits) if bit in stuck}
     return settled
+
+
+# What `prove_claims` says about a wrong claim.
+DIFFERENT = "the design does something else"
+# What to call the proof of all claims when it runs out of time.
+AROUND = "what's around the modules"
+
+# Register bits that the mapper leaves out only because of what's around their module, by name and bit, with the value
+# to use instead. The value of an unread bit is None, and the mapper takes 0.
+Claims = dict[str, dict[int, int | None]]
+
+
+def claims_of(ir: str, notes: str) -> Claims:
+    """What the mapper says about the registers of a module that only holds in this design."""
+    module = re.search(r'^module "([^"]*)"', ir, re.MULTILINE)[1]
+    end = rf"(?: in {re.escape(module)})? as used here$"
+    found = {}
+    for text, why in re.findall(
+        rf"note: (\S+) (is always [01]|never leaves its reset value|is never read){end}", notes, re.MULTILINE
+    ):
+        found[text] = why
+    claims: Claims = {}
+    for name, width, rest in re.findall(r'= reg "([^"]*)" [us](\d+)(.*)', ir):
+        reset = re.search(r"reset (?:a?sync) %\d+ to (-?\d+)", rest)
+        for text in [t for t in found if t.startswith(name)]:
+            span = re.fullmatch(r"(?:\[(\d+)(?::(\d+))?\])?", text.removeprefix(name))
+            if not span:
+                continue
+            high, low = span.groups()
+            why = found.pop(text)
+            for k in range(int(low or high), int(high) + 1) if high else range(int(width)):
+                value = None if why == "is never read" else int(reset[1]) >> k & 1 if "reset" in why else int(why[-1])
+                claims.setdefault(name, {})[k] = value
+    assert not found, f"notes about registers that {module} doesn't have: {found}"
+    return claims
+
+
+def force(verilog: str, claims: Claims) -> str:
+    """The module that `convert` wrote, but whatever reads these register bits gets the claimed values.
+
+    The registers stay, under other names. The old names only show the bits without a claim.
+    """
+    header, body = verilog.split("\n", 1)
+    for name, bits in claims.items():
+        old, own = f"\\{name} ", f"\\{name}$own "
+        size = re.search(rf"reg (\[(\d+):0\]) {re.escape(old)}", verilog)
+        width = int(size[2]) + 1
+        is_port = f"output {size[0]}" in header
+        shown = [f"1'b{bits[k] or 0}" if k in bits else f"{own}[{k}]" for k in range(width)]
+        whole = "{" + ", ".join(reversed(shown)) + "}"
+        lines = []
+        reads = 0
+        for line in body.splitlines():
+            # Ports of instances can have the same name.
+            if line.startswith("\\"):
+                lines.append(line)
+                continue
+            # The name for the proof that `prove` gives a register that's a port.
+            if line.startswith(f"wire {size[1]} \\{name}$state "):
+                continue
+            reads += f"_b = {old};" in line
+            lines.append(line.replace(f"_b = {old};", f"_b = {whole};").replace(old, own))
+        assert reads == 1, f"{name} isn't read in one place"
+        if is_port:
+            header = header.replace(f"output {size[0]}", f"output {size[1]} {old}")
+            lines.insert(0, f"reg {size[1]} {own};\nassign {old} = {whole};")
+        state = f"{name}$state" if is_port else name
+        lines[0:0] = [f"wire \\{state}[{k}] = {shown[k]};" for k in range(width) if k not in bits]
+        body = "\n".join(lines) + "\n"
+    return f"{header}\n{body}"
 
 
 def show_registers(ir: str, netlist: str, notes: str) -> str:
@@ -251,8 +323,9 @@ def prove(
     seconds: int,
     unread: Iterable[str],
     given: dict[str, str],
+    claims: Claims,
 ) -> str:
-    """Prove that a module of the netlist does what `ir` does.
+    """Prove that a module of the netlist does what `ir` does, if `claims` holds.
 
     Its outputs in `unread` don't count, and its inputs in `given` always have that value, in Verilog.
     """
@@ -265,7 +338,7 @@ def prove(
         f"wire {bits} {name}$state = {name} ;\n"
         for bits, name in re.findall(r"output reg (\[\d+:0\]) (\\\S+)", wanted.splitlines()[0])
     )
-    gold.write_text(boxes + wanted.replace("endmodule", aliases + "endmodule"))
+    gold.write_text(boxes + force(wanted.replace("endmodule", aliases + "endmodule"), claims))
     gate.write_text(boxes + netlist)
     drop = "".join(f"; delete -output {top}/w:{port}" for port in unread)
     drop += "".join(
@@ -292,6 +365,186 @@ def prove(
     status = directory / "status"
     unproven = re.findall(r"Unproven \$equiv \S+ (.*)", status.read_text()) if status.exists() else []
     return (proof.stdout + proof.stderr)[-500:].strip() + "\n" + "\n".join(unproven[:8])
+
+
+class Graph:
+    """The logic of a design as ANDs of two literals, with every register cut into an input and an output."""
+
+    def __init__(self, path: Path):
+        data = path.read_bytes()
+        line, at = data.split(b"\n", 1)[0].decode(), data.index(b"\n") + 1
+        kind, largest, inputs, latches, outputs, ands = line.split()[:6]
+        assert kind == "aig" and len(line.split()) == 6
+        self.inputs, self.latches, self.ands = int(inputs), int(latches), int(ands)
+        assert int(largest) == self.inputs + self.latches + self.ands
+
+        def number() -> int:
+            nonlocal at
+            end = data.index(b"\n", at)
+            value = int(data[at:end].split()[0])
+            at = end + 1
+            return value
+
+        # What each register loads, and what each output is.
+        self.next = [number() for _ in range(self.latches)]
+        self.outputs = [number() for _ in range(int(outputs))]
+
+        def difference() -> int:
+            nonlocal at
+            value = shift = 0
+            while True:
+                byte = data[at]
+                at += 1
+                value |= (byte & 127) << shift
+                if byte < 128:
+                    return value
+                shift += 7
+
+        self.gates = []
+        for k in range(self.ands):
+            left = 2 * (self.inputs + self.latches + k + 1) - difference()
+            self.gates.append((left, left - difference()))
+
+    def copy(self, into: dict[tuple[int, int], int], given: dict[int, int]) -> Callable[[int], int]:
+        """Build the logic from the ANDs in `into`, and add those that are missing. Returns where each literal went.
+
+        A register has the same number everywhere, unless `given` has a literal to use instead.
+        """
+        cut = self.inputs + self.latches
+        new = [2 * k for k in range(cut + 1)]
+        for k, literal in given.items():
+            new[self.inputs + 1 + k] = literal
+        for left, right in self.gates:
+            a, b = new[left >> 1] ^ left & 1, new[right >> 1] ^ right & 1
+            if a > b:
+                a, b = b, a
+            if a == 0 or a == b ^ 1:
+                new.append(0)
+            elif a == 1 or a == b:
+                new.append(b)
+            else:
+                new.append(into.setdefault((a, b), 2 * (cut + 1 + len(into))))
+        return lambda literal: new[literal >> 1] ^ literal & 1
+
+
+def write_graph(path: Path, cut: int, gates: list[tuple[int, int]], outputs: list[int]) -> None:
+    """Write what `outputs` need, with every register as an input."""
+    needed = {literal >> 1 for literal in outputs}
+    for k in range(len(gates) - 1, -1, -1):
+        if cut + 1 + k in needed:
+            needed |= {gates[k][0] >> 1, gates[k][1] >> 1}
+    place = {k: k for k in range(cut + 1)}
+    body = bytearray()
+
+    def difference(value: int) -> None:
+        while value > 127:
+            body.append(value & 127 | 128)
+            value >>= 7
+        body.append(value)
+
+    for k, (a, b) in enumerate(gates):
+        if cut + 1 + k in needed:
+            own = place[cut + 1 + k] = len(place)
+            low, high = sorted(2 * place[x >> 1] | x & 1 for x in (a, b))
+            difference(2 * own - high)
+            difference(high - low)
+    ports = "".join(f"{2 * place[x >> 1] | x & 1}\n" for x in outputs)
+    count = len(place) - 1
+    path.write_bytes(f"aig {count} {cut} 0 {len(outputs)} {count - cut}\n{ports}".encode() + body)
+
+
+class Whole:
+    """The flat design as a graph."""
+
+    def __init__(self, boxes: str, flat: str, directory: Path, seconds: int):
+        # The power-up value of each register that has one.
+        self.start = {n: int(v) for n, v in re.findall(r'= reg "([^"]*)" .* init (-?\d+)', flat)}
+        # What went wrong while the graph was built.
+        self.problem = ""
+        top = re.search(r'^module "([^"]*)"', flat, re.MULTILINE)[1]
+        # Yosys leaves the clocks of registers out, so each one that the design makes is an output too. So are the
+        # resets. Then what a register loads at the next clock says enough about a reset that doesn't wait for it.
+        clocks = re.findall(r"^\s*%(\d+) = as_(?:clock|reset) ", flat, re.MULTILINE)
+        flat = flat.replace(" reset async ", " reset sync ")
+        header, body = convert(flat).split("\n", 1)
+        shown = "".join(f", output clock${n}" for n in clocks)
+        assigns = "".join(f"assign clock${n} = n${n}[0];\n" for n in clocks)
+        source, graph, names = directory / "whole.v", directory / "whole.aig", directory / "whole.map"
+        source.write_text(f"{boxes}{header.removesuffix(');')}{shown});\n{assigns}{body}")
+        # Nothing may be cleaned up before every register has its name in the graph.
+        script = (
+            f"read_verilog -sv {source}; hierarchy -check -top {top}; proc -noopt; flatten; memory_collect; memory_map"
+            f"{cut_instances(flat)}; async2sync; dffunmap; setundef -zero; splitnets -ports; techmap; dffunmap; "
+            f"setundef -zero; aigmap; setattr -unset init; write_aiger -map {names} {graph}"
+        )
+        with PROOFS:
+            done = run(*DEEP_STACK, "yosys", "-q", "-p", script, seconds=seconds)
+        if done.returncode:
+            self.problem = TOO_SLOW if done.returncode == TIMED_OUT else "Yosys fails: " + done.stderr[-500:]
+            return
+        self.graph = Graph(graph)
+        text = names.read_text()
+        self.outputs = dict(re.findall(r"^output (\d+) \d+ (.*)$", text, re.MULTILINE))
+        # The number of each register bit.
+        self.place = {
+            (name.removesuffix(f"[{bit}]"), int(bit)): int(k)
+            for k, bit, name in re.findall(r"^latch (\d+) (\d+) (.*)$", text, re.MULTILINE)
+        }
+
+
+def prove_claims(abc: str, whole: Whole, claims: Claims, directory: Path, seconds: int) -> str:
+    """Prove that the whole design does the same when these register bits have the claimed values.
+
+    Let all registers have any value, except for those that are claimed to be constant, which have that one. Then those
+    have to load it again. Whatever the unread ones have can't change an output, a clock, or what any other register
+    loads. So if the design starts like that, it goes on like that. A register can start with any value, unless it has a
+    power-up value, and then that has to be the claimed one.
+    """
+    place, graph = whole.place, whole.graph
+    constant, unread = {}, {}
+    for name, bits in claims.items():
+        for k, value in bits.items():
+            if (name, k) not in place:
+                return f"{name}[{k}] isn't in the graph"
+            if value is not None and name in whole.start and whole.start[name] >> k & 1 != value:
+                return f"{DIFFERENT}, because {name}[{k}] has another power-up value"
+            (unread if value is None else constant)[place[name, k]] = value or 0
+    gates: dict[tuple[int, int], int] = {}
+    before = graph.copy(gates, constant)
+    after = graph.copy(gates, constant | unread)
+    pairs = [(whole.outputs.get(str(k), "an output"), before(x), after(x)) for k, x in enumerate(graph.outputs)]
+    known = {k: f"{name}[{bit}]" for (name, bit), k in place.items() if "$" not in name}
+    for k, x in enumerate(graph.next):
+        if k in constant:
+            pairs.append((known[k], before(x), constant[k]))
+        if k not in unread:
+            pairs.append((known.get(k, "?"), before(x), after(x)))
+    pairs = [x for x in pairs if x[1] != x[2]]
+    if not pairs:
+        return ""
+    cut = graph.inputs + graph.latches
+    sides = [directory / "before.aig", directory / "after.aig"]
+    for side, path in enumerate(sides):
+        write_graph(path, cut, list(gates), [x[side + 1] for x in pairs])
+    done = run(abc, "-s", "-c", f"&r {sides[0]}; &cec -C 100000 {sides[1]}", seconds=seconds)
+    if "Networks are equivalent" in done.stdout:
+        return ""
+    if done.returncode == TIMED_OUT or "NOT EQUIVALENT" not in done.stdout:
+        return TOO_SLOW if done.returncode == TIMED_OUT or "UNDECIDED" in done.stdout else f"ABC fails: {done.stdout}"
+    return f"{DIFFERENT} in one of {', '.join(x[0] for x in pairs[:8])}"
+
+
+def paths_of(ir: str, kept: Collection[str], top: str) -> dict[str, list[str]]:
+    """Where each kept module is in the design: what comes before the names of its registers, for each use."""
+    uses = {n: re.findall(r'= inst "([^"]*)" of "([^"]*)"', text) for n, text in split_modules(ir).items()}
+    out: dict[str, list[str]] = {name: [] for name in kept}
+    waiting = [(top, "")]
+    while waiting:
+        name, path = waiting.pop()
+        if name in out:
+            out[name].append(path)
+        waiting += [(of, f"{path}{instance}.") for instance, of in uses[name] if of in uses]
+    return out
 
 
 def split_modules(text: str) -> dict[str, str]:
@@ -354,6 +607,9 @@ def given_constants(parts: dict[str, str]) -> dict[str, dict[str, str]]:
                 values[node] = value
         for node, width, value in re.findall(r"^\s*(%\d+) = const [us](\d+) (-?\d+)", ir, re.MULTILINE):
             values[node] = f"{width}'d{int(value) % 2 ** int(width)}"
+        # The mapper picks 0 for every undefined value.
+        for node, width in re.findall(r"^\s*(%\d+) = any [us](\d+)", ir, re.MULTILINE):
+            values[node] = f"{width}'d0"
         for child, pins in re.findall(r'= inst "[^"]*" of "([^"]*)" \[(.*?)\]', ir):
             for port, node in re.findall(r'"([^"]*)": (%\d+)', pins):
                 if child in given:
@@ -424,6 +680,7 @@ def prove_modules(
     directory: Path,
     seconds: int,
     breaks: int,
+    claims: dict[str, Claims],
 ) -> tuple[str, list[str]]:
     """Prove each module of the netlist by itself, with the other modules that it uses as black boxes.
 
@@ -445,7 +702,9 @@ def prove_modules(
         own = Path(tempfile.mkdtemp(dir=directory))
         used = "".join(stubs[c] for c in sorted(instance_cells(parts[name]) & stubs.keys()))
         shown = show_registers(parts[name], text, notes)
-        return prove(boxes + used, parts[name], shown, models, name, own, seconds, unread[name], given[name])
+        return prove(
+            boxes + used, parts[name], shown, models, name, own, seconds, unread[name], given[name], claims[name]
+        )
 
     with ThreadPoolExecutor(4) as pool:
         problems = dict(zip(netlist, pool.map(one, netlist, netlist.values()), strict=True))
@@ -459,6 +718,55 @@ def prove_modules(
         if len(missed) * 4 > len(broken):
             wrong += f"\nthe proof accepts wrong versions of {', '.join(sorted(set(missed)))}"
     return wrong, [name for name, p in problems.items() if p == TOO_SLOW]
+
+
+def check_claims(
+    options: argparse.Namespace,
+    boxes: str,
+    ir: str,
+    parts: dict[str, str],
+    netlist: dict[str, str],
+    claims: dict[str, Claims],
+    directory: Path,
+) -> tuple[str, list[str]]:
+    """Prove what the proofs of the modules assume. With `--break`, more claims that are wrong have to fail."""
+    top = list(netlist)[-1]
+    flat = flattened(options.synth, ir, [top], directory)[top]
+    paths = paths_of(ir, netlist, top)
+    whole = Whole(boxes, flat, directory, max(options.seconds, 600))
+    if whole.problem:
+        return ("", [AROUND]) if whole.problem == TOO_SLOW else (whole.problem, [])
+
+    def one(claims: dict[str, Claims]) -> str:
+        everywhere = {f"{path}{r}": bits for name in claims for path in paths[name] for r, bits in claims[name].items()}
+        return prove_claims(options.abc, whole, everywhere, directory, options.seconds)
+
+    problem = one(claims)
+    if problem:
+        return ("", [AROUND]) if problem == TOO_SLOW else (f"wrong claim: {problem}", [])
+    # Any register that the netlist has should do something.
+    held = {(name, f["register"]) for name, text in netlist.items() for f in FLOP.finditer(text)}
+    bits = [
+        (name, r, k)
+        for name, part in parts.items()
+        for r, width in re.findall(r'= reg "([^"]*)" [us](\d+)', part)
+        for k in range(int(width))
+        if (name, r if width == "1" else f"{r}[{k}]") in held
+    ]
+    choose = random.Random(1)
+    tries = choose.sample(bits, min(options.breaks, len(bits)))
+    missed = []
+    for name, r, k in tries:
+        value = choose.choice((0, 1, None))
+        problem = one(claims | {name: claims[name] | {r: claims[name].get(r, {}) | {k: value}}})
+        assert problem in ("", TOO_SLOW) or problem.startswith(DIFFERENT), problem
+        if not problem.startswith(DIFFERENT):
+            missed.append(f"{r}[{k}] in {name} is {'never read' if value is None else value}")
+    if tries:
+        # Some can be true, because the mapper doesn't find everything. Others can run out of time.
+        accepted = f", but not that {', '.join(missed)}" if missed else ""
+        print(f"{top}: {len(tries) - len(missed)} of {len(tries)} wrong claims found{accepted}", flush=True)
+    return (f"the proof accepts wrong claims about {', '.join(missed)}" if len(missed) * 4 > len(tries) else ""), []
 
 
 def simulate_netlist(
@@ -500,9 +808,13 @@ def check(options: argparse.Namespace, models: str, ir: str, rtl: Path | None) -
             boxes = black_boxes(rtl.read_text())
             if problem := simulate_netlist(rtl, ir, parts, netlist, models, directory):
                 return problem
+        claims = {name: claims_of(part, mapped.stderr) for name, part in parts.items()}
         wrong, slow = prove_modules(
-            boxes, parts, netlist, mapped.stderr, options.cells, directory, options.seconds, options.breaks
+            boxes, parts, netlist, mapped.stderr, options.cells, directory, options.seconds, options.breaks, claims
         )
+        if any(claims.values()):
+            more, more_slow = check_claims(options, boxes, ir, parts, netlist, claims, directory)
+            wrong, slow = "\n".join(filter(None, (wrong, more))), slow + more_slow
         if wrong or not slow:
             return wrong
         return f"{TOO_SLOW if rtl else 'the proof ran out of time'}: {', '.join(slow)}"

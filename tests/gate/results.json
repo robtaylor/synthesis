@@ -47,11 +47,11 @@
     "area": 1150.36
   },
   "ibex_core --keep-levels 1": {
-    "delay": 1077.49,
-    "area": 1393.53
+    "delay": 1038.15,
+    "area": 1422.79
   },
   "ibex_core --period 1300 --keep-levels 1": {
-    "delay": 1295.6,
-    "area": 1278.56
+    "delay": 1299.16,
+    "area": 1295.02
   }
 }

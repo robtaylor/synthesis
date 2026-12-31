@@ -126,7 +126,7 @@ Some RAM models give the same delay for any load. The first buffering pass there
 
 Four kinds of register bits are left out, and each is reported with its line:
 
-- Bits that can never leave their reset value. They become constants, which assumes the reset is applied before the register is used.
+- Bits that can never leave their reset value. They become constants, which assumes the reset is applied before the register is used. A register with another power-up value stays, because its reset may come late or never.
 - Bits without a reset that only ever load one constant. Their power-up value is `any`, so it can be that constant.
 - Bits that always have the same value as an earlier one, which is used instead. Both have the same clock, edge and reset. If neither has a reset, their power-up values are `any`, so they can be the same.
 - Bits that nothing reads, apart from other such bits.
@@ -143,6 +143,8 @@ Registers are only joined if there's a period. Designers sometimes copy a regist
 | none | 827 ps, 1424 | 822 ps, 1469 | 823 ps, 1496 |
 
 With modules kept and no period, joining made it 3% slower. In a flat design it made no difference that we could measure, because single runs vary by several percent.
+
+With kept modules, some registers only do nothing because of what's around their module. So `find_idle_everywhere` searches the flat design first. A bit of a kept module is left out if it has the same constant in every use of the module, or isn't read in any. If the uses don't agree, the bit stays, and so does everything that was only constant because of it, or that's only read by it. The mapper reports such bits with `as used here` at the end. Copies aren't joined across modules, because the one that's used instead could be in another module.
 
 Synchronizers are always kept. So are registers without a reset whose power-up value isn't `any`. A power-up value can't be kept in a flop, so it gives a warning.
 
@@ -213,7 +215,7 @@ keep ibex_ex_block*
 
 `--write-keep FILE` writes a file that keeps the same modules as the current run. That's a way to start from what the tool chose and edit it. The names are those in the IR, which include the parameters. The code is in `keep.blood`.
 
-First, `Design.push_constants` looks for inputs that get the same constant in every use of a module, and uses the constant inside. Then modules are mapped children first, all as fast as possible. `Hierarchy.steps` puts those that don't use each other in one step, and a step's modules are mapped at the same time. A parent sees a mapped child as a cell of the library, described by `Linked.describe`. A path through a child looks like one that ends at its input and another that starts at its output, at the times that they really have. An output gets later with its load, and an input is needed earlier if it switches slowly, as with any cell. Without the second part, the parent saves area with weak gates in front of the child, and the time that this costs inside comes as a surprise.
+First, `Design.push_constants` looks for inputs that get the same constant in every use of a module, and uses the constant inside. An undefined value counts as 0 there, as it does everywhere else in the mapper. Then modules are mapped children first, all as fast as possible. `Hierarchy.steps` puts those that don't use each other in one step, and a step's modules are mapped at the same time. A parent sees a mapped child as a cell of the library, described by `Linked.describe`. A path through a child looks like one that ends at its input and another that starts at its output, at the times that they really have. An output gets later with its load, and an input is needed earlier if it switches slowly, as with any cell. Without the second part, the parent saves area with weak gates in front of the child, and the time that this costs inside comes as a surprise.
 
 `link` puts the mapped modules together into one flat netlist, which the usual `Timer` times. This serves two purposes:
 
@@ -355,8 +357,10 @@ synth map [--abc PROGRAM] [--period PS] [--dont-use NAMES] [--work DIR] [--cache
 
 - `check_netlists.py` simulates each netlist next to its RTL, and has Yosys prove it equivalent to the IR. Its cell models come from Yosys's own reading of the library. A proof that takes over 40 seconds counts as simulated only.
   With one of the `--keep` options in `--map`, it simulates the whole netlist, and proves each kept module by itself with the modules in it as black boxes. A module only has to be right in this design. An output that nothing connects doesn't count, and an input that gets the same constant in every use has that value. The proof of the parent shows that it does.
+  Registers that are left out `as used here` take one more proof. The proof of their module assumes the values that the mapper claims. `prove_claims` then checks the claims on the flat design. Every register gets any value there, except for those that are claimed to be constant. A claim that contradicts a power-up value fails. After one clock, those have to be the same again, and the value of an unread one can't change an output, a clock, a reset or what another register loads. That's one combinational check for ABC, and nearly all of it is the same logic on both sides. For `ibex_core` it takes seconds, where an induction in Yosys didn't finish in 250.
+  Yosys ignores which clock a register has, so the proof of a module doesn't notice a wrong one. The simulation does.
   `--ir` proves designs that come as IR, without a simulation, and `--seconds` gives each proof more time.
-  `--break N` tests the proof itself. It inverts one input of a gate, N times for each module, and the proof has to fail. Run it after any change to how the proof is set up. While the proof of single modules was written, one such change let 6 of 11 wrong netlists pass, and every correct design still passed too.
+  `--break N` tests the proof itself. It inverts one input of a gate, N times for each module, and the proof has to fail. It also adds N wrong claims about registers. Run it after any change to how the proof is set up. While the proof of single modules was written, one such change let 6 of 11 wrong netlists pass, and every correct design still passed too.
   Yosys pairs registers by name. Most ASAP7 flops only have an inverted output, so `show_registers` leads the cells that read it through the paired signal. Before it did, `gemm_layer` couldn't be proved in 500 seconds, because nearly every point needed the induction over the whole module.
   It treats macros as the importer's check does. `test_ram.lib` has a made-up RAM that works with any standard cells.
 - `check_rams.py` makes up memories and RAM macros, maps one with the other, and simulates the netlist next to the RTL. An X in the netlist where the RTL has a value is an error, so it shows when a design relies on something that the macro leaves undefined.
