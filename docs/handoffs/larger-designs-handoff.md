@@ -8,12 +8,7 @@
 
 **Goal of this session:** map designs with many copies of a module without flattening them, at little cost in speed and area. This is WS3 of the [plan](../plans/larger-designs.md).
 
-**Next session should pick up:** caching (follow-up 10), on the local branch `cache`. The user agreed on 2026-12-31 to stop polishing the mapper after `mac` and do this next. Then come the rest of Gemmini (memories and controller), the proofs of WS6, and NVDLA.
-
-**Two branches aren't merged yet:**
-
-- **`resize`** sizes the three fastest drafts again for five other periods, for flat designs without a period (follow-up 9). It's measured but not committed. Left to do: docs, `/simplify`, `results.json`, checks and a pull request. It also has the note in the plan that NVDLA's licence is accepted.
-- **`cache`** has `--cache DIR` (follow-up 10). It has a test and docs. It's pull request #33.
+**Next session should pick up:** faster runs after an edit (follow-up 10). The cache itself is there since #33. The user agreed on 2026-12-31 to stop polishing the mapper after `mac`. After caching come the rest of Gemmini (memories and controller), the proofs of WS6, and NVDLA.
 
 **Verification command:**
 
@@ -58,6 +53,7 @@ A build that's refused leaves the old binary in place, so check for `ok: built`.
 | #31 | Bring the README, changelog and architecture index up to date |
 | #32 | Size a module that's used several times in a row for its critical use too |
 | #33 | Keep the results of ABC for later runs |
+| #34 | Size the fastest drafts again for other periods |
 
 ## Open follow-ups (priority-ordered)
 
@@ -113,13 +109,11 @@ With many small modules, our own code and waiting for the disk took most of the 
 
 For `ibex_core`, about 90% of the CPU time is ABC. Our own code, sizing included, took 15 of 170 seconds. #26 shares the rounds that several recipes begin with, which saves 22% without changing a netlist. Now half of what's left goes into trying six arithmetic styles, each with a recipe of 13 seconds. A cheaper recipe can't choose the style: it often picks another one. But trying each style with `&nf` too gives better results without a period. Over the 76 LogikBench designs that have several styles and finish in time, they get 0.5% faster and 3.8% smaller on average. Only 23 of them change, and none of the 11 largest. Another 15 large designs took the mapper more than 400 seconds and weren't compared. With a period it gained nothing, and with several modules `ibex_core --keep-levels 1` got 5.5% slower, so it isn't used in either case. The late recipes of `refine` only use the style that was best before, so a better way to choose the style of a kept module could still help. Cheaper options for `&dch` were tried: `-g` and `-x` made `ibex_core` 6 and 9% slower.
 
-### 9. `mac` is slower without a period (measured, on the branch `resize`)
+### 9. `mac` was slower without a period (done)
 
-`mac` gets 431 ps with `--period 300`, and 441 ps when it should be as fast as possible. Both use the same draft. Sizing is a random search, and the period it aims for changes where it ends by 1 to 3% either way. There's no trend with the period, over eight designs and nine periods.
+`mac` got 431 ps with `--period 300`, and 441 ps when it should be as fast as possible. Both came from the same draft, and only the period that sizing aims for differed. `Kit.size_again` now tries five more of them, and `mac` gets 434 ps. The results are in the [mapping reference](../architecture/mapping.md#candidates). `large-tpu` gets 2.6% faster and 3.5% larger, for 10% more time.
 
-So `Kit.size_again` tries five more periods for each of the three fastest drafts. `mac` then gets 434 ps. Over 22 flat LogikBench designs it's 0.5% faster and 1.0% larger on average, none is slower, and the run time grows by 0.3%. `large-tpu` gets 2.6% faster and 3.5% larger, but the mapper took 84 s instead of 52. Fewer tries for large designs may be better.
-
-### 10. Cache the results of ABC (in progress, on the branch `cache`)
+### 10. Faster runs after an edit (in progress)
 
 ABC takes 80 to 90% of the CPU time. `--cache DIR` keeps each result under a hash of all that ABC gets: the logic, the gates, the arrivals, the commands and the ABC program. So nothing ever has to be invalidated. The code is in `cache.blood` and `Abc.map`. ABC now runs with `-s`, because it would otherwise run the commands of any `abc.rc` that it finds.
 

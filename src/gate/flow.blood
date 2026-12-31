@@ -371,6 +371,30 @@ priv fn Kit.map_module(kit: Kit, d: synth.ir.Design, original: synth.ir.Module, 
     u
 }
 
+/// How many of the fastest drafts to size again, and for which shares of their delay.
+const CONTENDERS: u64 = 3
+const AIMS: [f64; 5] = [0.3, 0.5, 0.7, 0.85, 0.95]
+
+/// Sizes the fastest drafts again for other periods. Sizing is a random search, and where it ends differs by a few percent
+/// with the period that it aims for.
+priv fn Kit.size_again(kit: Kit, mut u: Unit) needs { std.tasks.Tasks } {
+    let order: Vec<(f64, u64)> = [(u.built[k].delay, k) for k in 0..u.built.len()]
+    order.sort()
+    order.truncate(CONTENDERS)
+    let tries: Vec<(u64, f64)> = []
+    for (delay, k) in order { for share in AIMS { tries.push((k, delay * share)) } }
+    // Results that are no better are dropped at once, because each is a whole netlist.
+    let again: Vec<Option<(u64, Built)>> = std.tasks.par_map_dynamic(tries, 1, { x =>
+        let b = kit.finish(u.drafts[x.0], Aim { period: x.1, bounds: [] })
+        if b.delay < u.built[x.0].delay { .Some((x.0, b)) } else { .None }
+    })
+    for a in move again {
+        let .Some((k, b)) = a else { continue }
+        if b.delay < u.built[k].delay { u.built[k] = move b }
+    }
+    u.best = best_of(u.built, u.period, kit.options.leakage_weight)
+}
+
 /// Tries the other recipes too, with the arithmetic that did best.
 priv fn Kit.complete(kit: Kit, move given: Unit) -> Unit needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { MapError, FormatError, synth.ir.Loop, std.sys.IoError } {
     // The draft of that arithmetic with the first recipe, which the others can start from. Those come first, one for each style.
@@ -494,9 +518,10 @@ priv fn Kit.refine(mut kit: Kit, mut p: Parts, move first: Whole) -> Whole needs
     let own_cells: Map<(u64, u64), u64> = Map.new()
     // How many changes were kept.
     let changes: u64 = 0
-    // Drafts are only sized if they're new or something changed. With several modules, the first sizing was for other periods.
+    // Drafts are only sized if they're new or something changed. With several modules, or without a period, the first sizing
+    // was for other periods.
     let sized: Vec<Option<Sized>> = [.None for _ in p.units]
-    if p.units.len() == 1 { sized[0] = .Some(Sized { aim: Aim { period: p.units[0].period, bounds: [] }, built: p.units[0].built.clone() }) }
+    if p.units.len() == 1 && p.units[0].period > 0.0 { sized[0] = .Some(Sized { aim: Aim { period: p.units[0].period, bounds: [] }, built: p.units[0].built.clone() }) }
     kit.draft_late(mut p, now)?
     // First, every module is sized for a little less time than the design takes, to make it faster. Most modules don't
     // need that, so then they're sized for just the time it takes.
@@ -694,7 +719,10 @@ priv fn Kit.map_part(kit: Kit, job: Job, d: synth.ir.Design, x: Ready) -> Fate n
         new.inlined = x.within.clone()
         new
     }
-    if job.is_full && !u.is_full { u = kit.complete(move u)? }
+    if job.is_full && !u.is_full {
+        u = kit.complete(move u)?
+        if x.is_alone && period <= 0.0 { kit.size_again(mut u) }
+    }
     .Kept(u)
 }
 

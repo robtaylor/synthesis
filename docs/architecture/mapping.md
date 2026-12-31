@@ -141,6 +141,8 @@ For a design with many small modules, the rest counts more. `link` merges famili
 
 Each candidate is buffered and sized before they're compared. Of those that meet `--period`, the one with the lowest price wins. If none does, or no period was given, the winner has the lowest price of those within 2% of the fastest. Without a period, a flat design should be as fast as possible. The [price](#leakage) combines area and leakage. The report lists them all.
 
+Sizing is a random search, and the period that it aims for moves the result by 1 to 3% either way, with no trend. So for a flat design without a period, `Kit.size_again` sizes the three fastest candidates again for five other periods, and keeps the fastest result of each. Over 22 flat LogikBench designs on 2026-12-31, that made them 0.5% faster and 1.0% larger on average, and none slower. With three periods instead of five, `blocks-openpiton` got 1.9% slower.
+
 ABC gets a generated library with one gate per function, with names of its own. Its delays come from the technology model.
 
 ## Cache

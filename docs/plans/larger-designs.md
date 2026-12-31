@@ -10,7 +10,7 @@ Take the prototype from single modules to a design such as Gemmini or the small 
 
 - Done: the [first prototype](archive/first-prototype.md) is finished.
 - Done: Decision 0001 is accepted.
-- A maintainer has reviewed NVDLA's licence. Gemmini doesn't have to wait for that.
+- Done: a maintainer accepted NVDLA's licence for benchmarking, on 2026-12-31. Its RTL and netlists stay out of this repository.
 
 ## Where things stand (2026-12-29)
 
@@ -140,7 +140,7 @@ First result on 2026-12-29: `ibex_core` was imported with 33 instances, inlined 
 
 **Status:** In progress. The compute array of Gemmini maps, see [Modules](../architecture/mapping.md#modules). Its memories and controller are left, and the array for full speed needs more than 15 GB to route.
 
-- Pin the generated Verilog of one Gemmini configuration. Then do the small NVDLA configuration, if its licence allows.
+- Pin the generated Verilog of one Gemmini configuration. Then do the small NVDLA configuration.
 - Compare with Yosys and ABC after routing, as the first prototype did. Do it on GT2N as well as ASAP7, starting with one threshold voltage. See the [notes on GT2N](../research/process-aware.md#11-inventory-of-open-libraries-measured-typical-corner-unless-stated).
 - Check on RTL variants of real modules how often we pick the winner, and whether pairs within 2% are really too close to tell. On ten small functions we predicted 21 of 24 clear differences.
 

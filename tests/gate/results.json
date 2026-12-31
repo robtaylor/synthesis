@@ -1,7 +1,7 @@
 {
   "mac": {
-    "delay": 441.0,
-    "area": 88.34
+    "delay": 433.7,
+    "area": 89.39
   },
   "mac --period yosys": {
     "delay": 574.26,
@@ -13,8 +13,8 @@
     "area": 89.78
   },
   "sums": {
-    "delay": 542.8,
-    "area": 232.35
+    "delay": 541.85,
+    "area": 237.25
   },
   "sums --period yosys": {
     "delay": 774.31,
@@ -34,8 +34,8 @@
     "area": 519.57
   },
   "ibex_core": {
-    "delay": 796.73,
-    "area": 1511.74
+    "delay": 793.86,
+    "area": 1514.29
   },
   "ibex_core --period yosys": {
     "delay": 1116.27,
