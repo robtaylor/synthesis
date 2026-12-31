@@ -1,0 +1,62 @@
+/// Keeps what ABC made, so that the same work isn't done twice.
+///
+/// ABC gives the same output for the same input and commands. So a result is stored under a hash of everything that ABC
+/// gets, and there's nothing to invalidate: after an edit, only the logic that it changed has another hash.
+namespace synth.gate
+
+/// Part of every hash. It has to change when the files or the way of calling ABC do.
+const CACHE_VERSION: str = "1"
+
+/// Where results are kept.
+pub struct Cache {
+    dir: str
+    /// The hash of the ABC program.
+    program: str
+}
+
+/// What ABC made for one recipe.
+pub struct Saved {
+    pub mapped: Vec<u8>
+    /// The logic at the end of `Recipe.first`, or empty if there's none.
+    pub halfway: Vec<u8>
+}
+
+/// A hash of a list of parts. Each has its length in front, so that parts can't run into each other.
+pub fn hash_of(parts: Vec<Vec<u8>>) -> str {
+    let h = std.crypto.Blake2b.new()
+    for p in parts {
+        h.update(std.bytes.of_str("${p.len()}:"))
+        h.update(p)
+    }
+    // Half of it is still far more than enough to tell all results apart.
+    std.enc.hex_str(h.finish())[0..64].clone()
+}
+
+/// Opens the cache in a directory, and makes it if it isn't there. `program` is the file of ABC.
+pub fn Cache.open(dir: str, program: str) -> Cache needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    Cache { dir: dir.clone(), program: hash_of([std.sys.Fs.read(program)?]) }
+}
+
+/// The name under which the result for all that ABC gets is kept.
+pub fn Cache.key(c: Cache, parts: Vec<Vec<u8>>) -> str {
+    hash_of([std.bytes.of_str(x) for x in [CACHE_VERSION, c.program.clone(), hash_of(parts)]])
+}
+
+/// A result, if it's there and complete. Files aren't forced to the disk, so one can be damaged if the power fails.
+pub fn Cache.find(c: Cache, key: str) -> Option<Saved> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let paths = ["${c.dir}/$key.mapped", "${c.dir}/$key.halfway", "${c.dir}/$key.sum"]
+    for p in paths { if !std.sys.Fs.exists(p)? { return .None } }
+    let s = Saved { mapped: std.sys.Fs.read(paths[0])?, halfway: std.sys.Fs.read(paths[1])? }
+    if std.sys.Fs.read(paths[2])? == s.sum() { .Some(move s) } else { .None }
+}
+
+/// Keeps a result. Several mappers can use a cache at once, because each file appears when it's complete.
+pub fn Cache.keep(c: Cache, key: str, s: Saved) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic("${c.dir}/$key.mapped", s.mapped)?
+    std.sys.Fs.write_atomic("${c.dir}/$key.halfway", s.halfway)?
+    std.sys.Fs.write_atomic("${c.dir}/$key.sum", s.sum())?
+}
+
+/// What tells a complete result from a damaged one.
+priv fn Saved.sum(s: Saved) -> Vec<u8> { std.bytes.of_str(hash_of([s.mapped.clone(), s.halfway.clone()])) }

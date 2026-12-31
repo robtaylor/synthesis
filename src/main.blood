@@ -22,6 +22,7 @@ const USAGE: str = """
                             Together with --keep-levels, it only leaves out the small ones
            --write-keep FILE  write a file for --keep that keeps the same modules as this run
            --work DIR       keep the files exchanged with ABC in this directory
+           --cache DIR      keep results of ABC in this directory, and use those of earlier runs
            --recipe TEXT    ABC commands to restructure and map the logic, such as '&dch; &nf' (default: try several)
     """
 
@@ -80,9 +81,9 @@ priv fn load_design(path: str) -> synth.ir.Design needs { std.sys.Fs, std.sys.St
     design
 }
 
-const OPTIONS: [str; 11] = [
+const OPTIONS: [str; 12] = [
     "--abc", "--period", "--dont-use", "--leakage-weight", "--rams", "--keep", "--keep-levels", "--keep-from"
-    "--write-keep", "--work", "--recipe"
+    "--write-keep", "--work", "--recipe", "--cache"
 ]
 
 /// Words that aren't options, and the value of each option.
@@ -148,7 +149,13 @@ priv fn run_map(a: Arguments) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio
     if !(leakage_weight >= 0.0) { fail Problem { text: "--leakage-weight can't be negative" } }
     let work = kept.clone() ?? "${std.sys.temp_dir()}/synth-${std.sys.Process.pid()}"
     std.sys.Fs.make_dir_all(work)?
-    let options = synth.gate.Options { abc: a.options.lookup("--abc") ?? "abc", work: work.clone(), period, recipe: a.options.lookup("--recipe"), leakage_weight, plan }
+    let program = a.options.lookup("--abc") ?? "abc"
+    let cache: Option<synth.gate.Cache> = if a.options.lookup("--cache") is .Some(dir) {
+        // The same file has to be hashed and run.
+        program = std.sys.which(program, .AllowScripts) ?? (fail Problem { text: "error: can't find $program" })
+        .Some(synth.gate.Cache.open(dir, program)?)
+    } else { .None }
+    let options = synth.gate.Options { abc: program, work: work.clone(), cache, period, recipe: a.options.lookup("--recipe"), leakage_weight, plan }
     let out = try { synth.gate.map(mut design, move model, move options, descriptions)? } catch {
         synth.gate.MapError { node, message } => {
             let place = if node is .Some(n) { design.place_of(design.modules[0], n) } else { a.words[1].clone() }

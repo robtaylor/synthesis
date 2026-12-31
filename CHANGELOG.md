@@ -18,3 +18,4 @@ for how a release is cut.
 - Memories, built from flops or from RAM macros that the RTL instantiates or that are described with `--rams`.
 - `synth map --keep`, `--keep-levels` and `--keep-from`, which map modules separately and time them together.
 - CI, which proves netlists and compares delay, area and run time with earlier versions and Yosys.
+- `synth map --cache`, which keeps results of ABC for later runs.

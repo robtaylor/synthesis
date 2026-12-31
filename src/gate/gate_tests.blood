@@ -847,3 +847,30 @@ test "what to keep can be a number of levels or a list" {
     let wrong = try { "${read_rules("keep a\nkeep\n")?.len()}" } catch { RuleError { line, .. } => "$line" }
     assert wrong == "2"
 }
+
+test "a cache keeps a result for exactly what it was made from" {
+    provide { std.sys.MemFs } {
+        let dir = "/cache-test"
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write_atomic("$dir/abc", std.bytes.of_str("one version"))?
+        let c = Cache.open("$dir/results", "$dir/abc")?
+        let key = c.key([std.bytes.of_str("logic"), std.bytes.of_str("&nf")])
+        assert c.find(key)? is .None
+        c.keep(key, Saved { mapped: [1, 2], halfway: [3] })?
+        let .Some(found) = c.find(key)? else { assert false }
+        assert found.mapped == [1, 2] && found.halfway == [3]
+
+        // Other input, and the same text split in another place.
+        assert c.key([std.bytes.of_str("logic"), std.bytes.of_str("&dch")]) != key
+        assert c.key([std.bytes.of_str("logic&"), std.bytes.of_str("nf")]) != key
+
+        // A damaged file counts as no result.
+        std.sys.Fs.write_atomic("$dir/results/$key.halfway", [])?
+        assert c.find(key)? is .None
+
+        // Another ABC.
+        std.sys.Fs.write_atomic("$dir/abc", std.bytes.of_str("another version"))?
+        let other = Cache.open("$dir/results", "$dir/abc")?
+        assert other.key([std.bytes.of_str("logic"), std.bytes.of_str("&nf")]) != key
+    }
+}
