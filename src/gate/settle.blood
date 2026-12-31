@@ -34,7 +34,9 @@ pub fn Idle.stand_in(idle: Idle, node: u64, bit: u64) -> Option<(u64, u64)> {
 }
 
 /// Finds the register bits that do nothing. Leaving some out can show that others aren't needed either.
-pub fn find_idle(m: synth.ir.Module, model: synth.tech.Model) -> Idle fails { MapError, synth.ir.Loop } {
+///
+/// `may_join` says whether registers that are the same can become one. Designers copy registers to split a large load.
+pub fn find_idle(m: synth.ir.Module, model: synth.tech.Model, may_join: bool) -> Idle fails { MapError, synth.ir.Loop } {
     let idle = Idle.new()
     loop {
         let before = idle.bits.len()
@@ -43,7 +45,7 @@ pub fn find_idle(m: synth.ir.Module, model: synth.tech.Model) -> Idle fails { Ma
         l.add_constant(m, true, mut idle)
         l.add_unread(m, mut idle)
         // Only once the others are gone, because it takes longer.
-        if idle.bits.len() == before { l.add_same(m, mut idle) }
+        if may_join && idle.bits.len() == before { l.add_same(m, mut idle) }
         if idle.bits.len() == before { break idle }
     }
 }

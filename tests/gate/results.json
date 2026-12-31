@@ -34,8 +34,8 @@
     "area": 519.57
   },
   "ibex_core": {
-    "delay": 822.46,
-    "area": 1527.98
+    "delay": 816.51,
+    "area": 1468.86
   },
   "ibex_core --period yosys": {
     "delay": 1120.84,
@@ -47,8 +47,8 @@
     "area": 1150.36
   },
   "ibex_core --keep-levels 1": {
-    "delay": 1106.24,
-    "area": 1365.5
+    "delay": 1077.49,
+    "area": 1393.53
   },
   "ibex_core --period 1300 --keep-levels 1": {
     "delay": 1295.6,

@@ -133,15 +133,16 @@ Four kinds of register bits are left out, and each is reported with its line:
 
 `settle.blood` finds the first three by assuming too much and taking it back. It assumes that all bits with the same clock and reset value are the same, builds the logic again with that, and splits those that then load different things. That goes on until nothing changes, so two counters that go together are found too. After 500 rounds it gives up and leaves the registers in, because each round only settles one more stage of a long shift register. The whole search repeats until it finds no more, because leaving a bit out can show that others aren't needed.
 
-Designers sometimes copy a register on purpose, to split a large load. Ibex does that for part of the instruction. Joining such copies cost no speed that we could measure. These are medians of `ibex_core` with its input in five orders, on 2026-12-31:
+Registers are only joined if there's a period. Designers sometimes copy a register on purpose, to split a large load. Ibex does that for part of the instruction. These are medians of `ibex_core` with its input in five orders, on 2026-12-31:
 
-| Options | Delay before, ps | Delay, ps | Area before | Area |
-|---|---|---|---|---|
-| none | 827 | 823 | 1424 | 1496 |
-| `--period 1300` | 1295 | 1292 | 1170 | 1158 |
-| `--period 1300 --keep-levels 1` | 1298 | 1296 | 1308 | 1294 |
+| Options | Before | With constants left out | Copies joined too |
+|---|---|---|---|
+| `--period 1300` | 1295 ps, 1170 | not run | 1292 ps, 1158 |
+| `--period 1300 --keep-levels 1` | 1298 ps, 1308 | not run | 1296 ps, 1294 |
+| `--keep-levels 1` | 1087 ps, 1377 | 1078 ps, 1388 | 1112 ps, 1374 |
+| none | 827 ps, 1424 | 822 ps, 1469 | 823 ps, 1496 |
 
-Without a period, single runs go from 794 to 855 ps and from 1404 to 1541 of area before the change, so neither difference in the first row means much.
+With modules kept and no period, joining made it 3% slower. In a flat design it made no difference that we could measure, because single runs vary by several percent.
 
 Synchronizers are always kept. So are registers without a reset whose power-up value isn't `any`. A power-up value can't be kept in a flop, so it gives a warning.
 

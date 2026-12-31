@@ -18,7 +18,8 @@
 ~/.blood/bin/blood test
 ~/.blood/bin/blood build synth.main -o build/synth
 python3 tests/gate/check_netlists.py SYNTH_IMPORT build/synth ABC LIBERTY... \
-  --rtl importer/tests/rtl/{boundaries,hierarchy,macros,kept_clocks,same_registers}.sv "--map=--keep-levels 9" --break 8
+  --rtl importer/tests/rtl/{boundaries,hierarchy,macros,kept_clocks}.sv "--map=--keep-levels 9" --break 8
+# The same with same_registers.sv and "--map=--period 500", because registers are only joined with a period.
 # Expect: 62 tests pass, "ok: built", "ok" for each of the five files, and all 128 wrong netlists found.
 ```
 

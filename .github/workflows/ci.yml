@@ -47,7 +47,10 @@ jobs:
         run: |
           source "$TOOLS/oss-cad-suite/environment"
           python3 tests/gate/check_netlists.py build/importer/synth-import build/synth "$TOOLS/abc/abc" "$TOOLS"/asap7/*.lib* \
-            --rtl importer/tests/rtl/{boundaries,hierarchy,macros,kept_clocks,same_registers}.sv "--map=--keep-levels 9" --break 8
+            --rtl importer/tests/rtl/{boundaries,hierarchy,macros,kept_clocks}.sv "--map=--keep-levels 9" --break 8
+          # Registers that are the same are only joined with a period.
+          python3 tests/gate/check_netlists.py build/importer/synth-import build/synth "$TOOLS/abc/abc" "$TOOLS"/asap7/*.lib* \
+            --rtl importer/tests/rtl/same_registers.sv "--map=--period 500" --break 8
       - name: Compare delay and area with results.json and yosys.json
         run: |
           source "$TOOLS/oss-cad-suite/environment"

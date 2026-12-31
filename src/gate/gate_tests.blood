@@ -239,7 +239,7 @@ output "z" %19 !0
     assert !synth.ir.has_errors(synth.ir.check(mut d))
     let library = synth.tech.Library.new()
     library.add(FLOPS)?
-    let notes: Vec<str> = try { find_idle(d.modules[0], synth.tech.Model.new(move library))?.report(d, d.modules[0], true) } catch {
+    let notes: Vec<str> = try { find_idle(d.modules[0], synth.tech.Model.new(move library), true)?.report(d, d.modules[0], true) } catch {
         MapError { message, .. } => [message.clone()]
         synth.ir.Loop { nodes } => fail synth.ir.Loop { nodes }
     }
