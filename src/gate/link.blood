@@ -24,8 +24,8 @@ pub struct Linked {
     /// The ports of each module, with the nets that `Use.nets` goes by. Another netlist for the same module can number
     /// them differently.
     ports: Vec<Vec<NetPort>>
-    /// The load that each module puts on each bit of its ports, in order. Several bits can be on one net outside, so the
-    /// load of that net doesn't say it.
+    /// The load that each module puts on each bit of its ports, in order. Several bits can be on one net outside, inputs and
+    /// outputs too, so the load of that net doesn't say it.
     port_loads: Vec<Vec<f64>>
 }
 
@@ -158,12 +158,11 @@ priv fn Linker.add(mut l: Linker, netlists: Vec<view Netlist>, m: synth.tech.Mod
 
 priv fn is_within(k: u64, range: (u64, u64)) -> bool { k >= range.0 && k < range.1 }
 
-/// The load on a net from inside a use of a module, or from the rest of the design.
-priv fn Timer.load_from(t: Timer, n: Netlist, m: synth.tech.Model, u: Use, net: u64, inside: bool) -> f64 {
-    let out: f64 = 0.0
-    for (i, pin) in t.sinks[net] { if is_within(i, u.instances) == inside { out += t.drive(n, i).loads[pin] } }
-    for (k, cell, pin) in t.captures[net] { if is_within(k, u.macros) == inside { out += m.library.cells[cell].pins[pin].capacitance } }
-    if !inside { out += t.ports[net].to_f64() * t.around.load }
+/// The load on a net from outside a use of a module.
+priv fn Timer.load_outside(t: Timer, n: Netlist, m: synth.tech.Model, u: Use, net: u64) -> f64 {
+    let out = t.ports[net].to_f64() * t.around.load
+    for (i, pin) in t.sinks[net] { if !is_within(i, u.instances) { out += t.drive(n, i).loads[pin] } }
+    for (k, cell, pin) in t.captures[net] { if !is_within(k, u.macros) { out += m.library.cells[cell].pins[pin].capacitance } }
     out
 }
 
@@ -215,6 +214,20 @@ priv fn Timer.agreed_limits(t: Timer, returning: Vec<bool>, net: u64, limits: (f
     (limits.0 - (1.0 - SPLIT) * room(w.rise, limits.0), limits.1 - (1.0 - SPLIT) * room(w.fall, limits.1))
 }
 
+/// The nets that a use of a module drives and that go straight back to its own inputs, with the load of those inputs.
+priv fn Linked.straight_back(l: Linked, t: Timer, u: Use) -> Map<u64, f64> {
+    let out: Map<u64, f64> = Map.new()
+    let place: u64 = 0
+    for p in l.ports[u.unit] {
+        for x in p.nets {
+            let net = u.nets[x]
+            if p.is_input && t.is_made_in(u, net) { out.insert(net, (out.lookup(net) ?? 0.0) + l.port_loads[u.unit][place]) }
+            place += 1
+        }
+    }
+    out
+}
+
 /// Whether something in one use of a module is fed from elsewhere.
 priv fn enters(into: u64, from: u64) -> bool { into != NOBODY && into != from }
 
@@ -243,7 +256,11 @@ pub fn Linked.returning(l: Linked, t: Timer, unit: u64) -> Vec<bool> {
         let x = n.instances[outside[outside.len() - 1 - k]]
         if before[x.output] { for net in x.inputs { before[net] = true } }
     }
-    [after[x] && before[x] && !t.is_clock[x] for x in 0..n.nets]
+    let out = [after[x] && before[x] && !t.is_clock[x] for x in 0..n.nets]
+    for u in l.uses {
+        if u.unit == unit { for net in l.straight_back(t, u).keys() { out[net] = !t.is_clock[net] } }
+    }
+    out
 }
 
 /// What the ports of a module see, at worst over all its uses.
@@ -256,6 +273,7 @@ pub fn Linked.bounds(l: Linked, t: Timer, m: synth.tech.Model, unit: u64) -> Vec
         if u.unit != unit { continue }
         // The first output on each net. Its place stays the same when the design is linked again, unlike the net.
         let first: Map<u64, u64> = Map.new()
+        let back = l.straight_back(t, u)
         let place: u64 = 0
         for k in 0..ports.len() {
             for b in 0..ports[k].nets.len() {
@@ -266,8 +284,12 @@ pub fn Linked.bounds(l: Linked, t: Timer, m: synth.tech.Model, unit: u64) -> Vec
                     x.at_load = l.port_loads[unit][place]
                     x.resistance = std.num.max(x.resistance, t.resistance(l.netlist, m, net))
                 } else if t.is_made_in(u, net) {
-                    let (rise, fall) = t.agreed_limits(returning, net, t.limits_from(l.netlist, m, u, net, t.waves[net], false))
-                    x.load = std.num.max(x.load, t.load_from(l.netlist, m, u, net, false))
+                    let own = back.lookup(net)
+                    // The timer's limits also count what the module itself has on the net, not only what's behind its inputs.
+                    // The module meets those anyway, unless it's too slow.
+                    let limits = if own is .Some(_) && !t.is_clock[net] { (t.rise_limit[net], t.fall_limit[net]) } else { t.limits_from(l.netlist, m, u, net, t.waves[net], false) }
+                    let (rise, fall) = t.agreed_limits(returning, net, limits)
+                    x.load = std.num.max(x.load, t.load_outside(l.netlist, m, u, net) + (own ?? 0.0))
                     x.outside = first.lookup(net) ?? place
                     first.insert(net, x.outside)
                     x.rise_limit = std.num.min(x.rise_limit, rise)
@@ -357,10 +379,11 @@ pub fn Linked.describe(l: Linked, t: Timer, m: synth.tech.Model, uses: Vec<u64>,
         let p = own.ports[k]
         let first = c.pins.len()
         for b in 0..p.nets.len() {
+            let own_load = l.port_loads[unit][c.pins.len()]
             let pin = synth.tech.Pin {
                 name: bit_name(p.name, b, p.nets.len())
                 direction: if p.is_input { .Input } else { .Output }
-                capacitance: if p.is_input { l.port_loads[unit][c.pins.len()] } else { 0.0 }
+                capacitance: if p.is_input { own_load } else { 0.0 }
                 function: ""
                 is_three_state: false
                 gate_use: .None
@@ -389,10 +412,9 @@ pub fn Linked.describe(l: Linked, t: Timer, m: synth.tech.Model, uses: Vec<u64>,
                     }
                     continue
                 }
-                let inside = t.load_from(n, m, u, net, true)
                 for j in 0..loads.len() {
                     // An output can come straight from an input. Then its driver is outside, and sees the load too.
-                    let w = t.wave_at(n, m, net, inside + loads[j])
+                    let w = t.wave_at(n, m, net, own_load + loads[j])
                     waves[j] = waves[j].worst(t.agreed_wave(returning, net, w))
                 }
             }

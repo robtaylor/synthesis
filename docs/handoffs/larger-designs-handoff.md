@@ -8,7 +8,7 @@
 
 **Goal of this session:** map designs with many copies of a module without flattening them, at little cost in speed and area. This is WS3 of the [plan](../plans/larger-designs.md).
 
-**Next session should pick up:** the loads of outputs (follow-up 1).
+**Next session should pick up:** keeping whole tiles on Gemmini (follow-up 2).
 
 **Verification command:**
 
@@ -17,7 +17,7 @@
 ~/.blood/bin/blood build synth.main -o build/synth
 python3 tests/gate/check_netlists.py SYNTH_IMPORT build/synth ABC LIBERTY... \
   --rtl importer/tests/rtl/{boundaries,hierarchy,macros,kept_clocks}.sv "--map=--keep-levels 9" --break 8
-# Expect: 55 tests pass, "ok: built", "ok" for each of the four files, and all 120 wrong netlists found.
+# Expect: 57 tests pass, "ok: built", "ok" for each of the four files, and all 120 wrong netlists found.
 ```
 
 A build that's refused leaves the old binary in place, so check for `ok: built`.
@@ -47,16 +47,19 @@ A build that's refused leaves the old binary in place, so check for `ok: built`.
 | #25 | See through modules that pass a signal on, and give each input its own load and slews |
 | #26 | Share the rounds that several ABC recipes begin with |
 | #27 | Try every arithmetic style with a quick recipe too |
+| #28 | Add the routed Gemmini array for 700 ps |
+| #29 | Map designs with many small modules faster, and give outputs that go straight back the right load |
 
 ## Open follow-ups (priority-ordered)
 
-### 1. Loads of outputs that feed the same module (small)
+### 1. Loads of outputs that feed the same module (done)
 
-`Linked.port_loads` has the load of each pin, but only inputs use it. If an output is connected outside to an input of the same use, `Linked.describe` counts that input's load as part of the output's own, and the parent adds it again. In `Linked.bounds` that load is missing. Use `port_loads` for outputs too, and measure it, because it can change results.
+An output that's connected straight to an input of the same use now has the right load and limit, and both sides share the time. Of the designs we measure, only `ibex_core --keep-levels 1` is known to have such nets, five of them. Its results change by at most 1.3%, some better and some worse.
 
-`Linked.describe` also scans all sinks of a net for each use and slew. On a net that many modules share, that's quadratic. The sinks inside a use are next to each other in the list, so a search could find them.
+The other two questions were answered without a change:
 
-A design with several modules weighs speed against price with `EXCHANGE`, but a flat one still takes the cheapest draft within 2% of the fastest (`best_of`). See if both should use the same rule.
+- **The scan in `Linked.describe` stays.** It doesn't show up in a profile of Gemmini, with 256 uses of the tile.
+- **A flat design keeps its rule for choosing a draft,** the cheapest within 2% of the fastest. With `EXCHANGE`, 46 of 146 LogikBench designs would get another draft. Those would be 24% smaller on average, but 5.5% slower, and up to 20%. Without a period, a design should be as fast as possible.
 
 ### 2. Keep whole tiles on Gemmini (medium)
 
@@ -95,7 +98,9 @@ It's the only module of `ibex_core` without a proof. This belongs to WS6, with t
 
 A CI job on pull requests times the mapper next to the version before and Yosys, on the same computer (#24). It only shows a trend. For `ibex_core`, ours takes 2.4 times as long as one run of Yosys on four cores. Before #26 it was 3.6 times. Two builds of the same mapper differ by about 4%.
 
-About 90% of the CPU time is ABC. Our own code, sizing included, took 15 of 170 seconds. #26 shares the rounds that several recipes begin with, which saves 22% without changing a netlist. Now half of what's left goes into trying six arithmetic styles, each with a recipe of 13 seconds. A cheaper recipe can't choose the style: it often picks another one. But trying each style with `&nf` too gives better results without a period. Over the 76 LogikBench designs that have several styles and finish in time, they get 0.5% faster and 3.8% smaller on average. Only 23 of them change, and none of the 11 largest. Another 15 large designs took the mapper more than 400 seconds and weren't compared. With a period it gained nothing, and with several modules `ibex_core --keep-levels 1` got 5.5% slower, so it isn't used in either case. The late recipes of `refine` only use the style that was best before, so a better way to choose the style of a kept module could still help. Cheaper options for `&dch` were tried: `-g` and `-x` made `ibex_core` 6 and 9% slower.
+With many small modules, our own code and waiting for the disk took most of the time. #29 fixed that: the UART of LogikBench with 59 modules takes 15 s instead of 111. To find such a thing, build with `--symbols` and use `sample`.
+
+For `ibex_core`, about 90% of the CPU time is ABC. Our own code, sizing included, took 15 of 170 seconds. #26 shares the rounds that several recipes begin with, which saves 22% without changing a netlist. Now half of what's left goes into trying six arithmetic styles, each with a recipe of 13 seconds. A cheaper recipe can't choose the style: it often picks another one. But trying each style with `&nf` too gives better results without a period. Over the 76 LogikBench designs that have several styles and finish in time, they get 0.5% faster and 3.8% smaller on average. Only 23 of them change, and none of the 11 largest. Another 15 large designs took the mapper more than 400 seconds and weren't compared. With a period it gained nothing, and with several modules `ibex_core --keep-levels 1` got 5.5% slower, so it isn't used in either case. The late recipes of `refine` only use the style that was best before, so a better way to choose the style of a kept module could still help. Cheaper options for `&dch` were tried: `-g` and `-x` made `ibex_core` 6 and 9% slower.
 
 ### 9. `mac` is slower without a period (small)
 
@@ -103,6 +108,7 @@ About 90% of the CPU time is ABC. Our own code, sizing included, took 15 of 170 
 
 ## Critical context
 
+- **`memory-ramtdpdc` can't be mapped without a RAM.** It writes a memory on two clocks, which registers can't do. The error is right.
 - **Tried for #25 and dropped,** because they gained nothing once the loads and slews were right: judging the arrival at each use by that use's own limits, keeping changes that only cost area for a while, and not shrinking gates below zero slack in a module that misses its target.
 - **Test the proof after changing it.** `check_netlists.py --break 8` makes wrong netlists, and the proof has to fail on them. Yosys's `opt` after a first round of `equiv_simple` removed points that weren't proved yet, so wrong netlists passed. `connect -set` without `-nounset` takes away drivers.
 - **To test the arrivals, force them.** The small designs in the netlist check rarely end up with a draft made with arrivals: 1 of 13 modules did. For the pull request, a changed copy of `refine` that always took such a draft was built and proved too. With it, 12 of the 13 used one.

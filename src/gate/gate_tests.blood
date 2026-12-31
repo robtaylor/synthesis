@@ -672,6 +672,43 @@ test "inputs that share a net have a load each" {
     assert bounds[0][0].at_load == 1.0 && bounds[3][0].at_load == 2.0
 }
 
+test "an output that goes straight back to its own module has the load and the limit of that input" {
+    let m = two_kinds()?
+    let (choices, quick) = inverters(m)
+    let around = Surroundings { driver: choices[quick].clone(), load: 1.0, period: 100.0, bounds: [] }
+    // Another input, `w`, goes through an inverter to another output, `v`.
+    let own = child(m)
+    own.nets = 6
+    own.ports[3] = NetPort { name: "w", is_input: true, node: 2, nets: [4] }
+    own.ports.push(NetPort { name: "v", is_input: false, node: 3, nets: [5] })
+    own.instances.push(Instance.unnamed(0, quick, [4], 5, [0]))
+    let cell = described(mut m, own, around)
+
+    // `y` is connected to `w`, and nothing else.
+    let top = parent(cell, 6, [[2, 3, 4, 3, 5]], 5)
+    let all = link([own.seen(), top.seen()], m)
+    let t = Timer.new(all.netlist, m, around.clone())
+    t.rebuild(all.netlist, m)
+    assert around.period - t.worst == 20.0
+    let bounds = all.bounds(t, m, 0)
+    assert bounds[1][0].load == 1.0
+    // `y` changes at 10 ps and has to by 90, so both sides meet halfway.
+    let returning = all.returning(t, 0)
+    assert bounds[1][0].rise_limit == 50.0 && bounds[3][0].wave.rise == 50.0
+    assert [k for k in returning if k].len() == 1
+
+    // The parent adds the load of `w` itself, so the output is described without it.
+    for c in mut m.library.cells { if !c.is_module() { for a in mut c.pins[1].arcs {
+        a.rise = .Some(synth.tech.Grid { rows: [0.0], columns: [0.0, 10.0], values: [10.0, 20.0] })
+        a.fall = .Some(synth.tech.Grid { rows: [0.0], columns: [0.0, 10.0], values: [10.0, 20.0] })
+    } } }
+    let grows = Timer.new(all.netlist, m, around.clone())
+    grows.rebuild(all.netlist, m)
+    let .Some(rise) = all.describe(grows, m, [1], own, [.None for _ in own.ports], []).pins[1].arcs[0].rise else { assert false }
+    // The input gets 1 ps later from its own load, and the inverter takes 10 with no load outside.
+    assert rise.values[0] == 11.0
+}
+
 test "a module needs its inputs earlier if they switch slowly" {
     let m = two_kinds()?
     // The delay of every inverter grows by 1 ps with each ps of slew.
