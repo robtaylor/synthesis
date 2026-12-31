@@ -316,6 +316,13 @@ priv struct Whole {
     price: f64
 }
 
+/// Weighs speed against price. Less is better.
+priv fn Whole.score(w: Whole) -> f64 {
+    let score = w.price
+    for _ in 0..EXCHANGE { score *= w.delay / 100.0 }
+    score
+}
+
 priv fn Kit.surroundings(kit: Kit, period: f64) -> Surroundings { Surroundings { driver: kit.driver.clone(), load: kit.load, period, bounds: [] } }
 
 /// Links the modules and times them, or gives `.None` if they form a loop. The last one is the top.
@@ -351,6 +358,8 @@ const AMBITION: f64 = 0.97
 /// How often to size a module that only just makes the design too slow, and how much too slow that is.
 const TRIES: u64 = 4
 const NEAR_MISS: f64 = 0.05
+/// How many percent more a design with several modules may cost to get one percent faster, without a period to meet.
+const EXCHANGE: u64 = 4
 
 /// What a module sees when the design has to meet `period`. The ports of the top only see the usual surroundings.
 /// The modules inside it get cells with their times in the design, and the second result says whether those are as before.
@@ -419,7 +428,13 @@ priv fn Kit.refine(mut kit: Kit, mut p: Parts, move first: Whole) -> Whole needs
     kit.draft_late(mut p, now)?
     // First, every module is sized for a little less time than the design takes, to make it faster. Most modules don't
     // need that, so then they're sized for just the time it takes.
+    // A costly change can pay off later, so all that make it faster are kept at first. Without a period, it then goes back to
+    // the best of all the designs that it tried.
+    let best_score = now.score()
+    let best_units: Vec<(Vec<Built>, u64)> = [(u.built.clone(), u.best) for u in p.units]
     for (ambition, rounds) in [(AMBITION, ROUNDS), (1.0, SPARE_ROUNDS)] {
+        // Without a period, the first time is for finding out what speed costs.
+        let explores = kit.options.period <= 0.0 && ambition < 1.0
         // How many changes were kept when each module last failed to get better. Nothing new comes out of trying one
         // again before something else changes.
         let failed: Vec<Option<u64>> = [.None for _ in p.units]
@@ -449,7 +464,14 @@ priv fn Kit.refine(mut kit: Kit, mut p: Parts, move first: Whole) -> Whole needs
                     for n in 1..TRIES + 1 {
                         let .Some(then) = kit.join(p.units, kit.options.period) else { break }
                         let (was, is) = (std.num.max(now.delay, kit.options.period), std.num.max(then.delay, kit.options.period))
-                        if is < was * 0.9999 || (is <= was && then.price < now.price) {
+                        // This includes designs that aren't kept because they're slower.
+                        if explores && then.score() < best_score {
+                            best_score = then.score()
+                            best_units = [(u.built.clone(), u.best) for u in p.units]
+                        }
+                        // The second time around, speed has to be worth its price.
+                        let is_faster = is < was * 0.9999 && (kit.options.period > 0.0 || explores || then.score() < now.score())
+                        if is_faster || (is <= was && then.price < now.price) {
                             now = move then
                             is_better = true
                             kept = choice
@@ -476,6 +498,16 @@ priv fn Kit.refine(mut kit: Kit, mut p: Parts, move first: Whole) -> Whole needs
         }
         // With time to spare, the period was what they were sized for already.
         if now.delay <= kit.options.period { break }
+        if explores && best_score < now.score() {
+            for k in 0..p.units.len() {
+                p.units[k].built = best_units[k].0.clone()
+                p.units[k].best = best_units[k].1
+                sized[k] = .None
+            }
+            // They were joined before, so they form no loop.
+            let .Some(then) = kit.join(p.units, kit.options.period) else { assert false }
+            now = move then
+        }
     }
     now
 }
@@ -734,7 +766,11 @@ pub fn map(mut d: synth.ir.Design, move model: synth.tech.Model, move options: O
     let load = model.library.cells[driver.cell].pins[driver.pins[0]].capacitance * 4.0
     let kit = Kit { model: move model, gates: move gates, driver, load, options: move options }
     let cells = kit.model.library.cells.len()
-    if kit.options.plan.wanted.any({ x => x }) { original.push_constants(hierarchy.children_first) }
+    if kit.options.plan.wanted.any({ x => x }) {
+        // First, because an output that's a constant doesn't come from an input any more.
+        original.see_through(hierarchy.children_first)
+        original.push_constants(hierarchy.children_first)
+    }
     let warnings: Vec<str> = []
     let notes: Vec<str> = []
     let found = kit.map_all(mut d, original, hierarchy, rams, mut notes)?

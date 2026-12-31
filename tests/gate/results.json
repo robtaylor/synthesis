@@ -30,8 +30,8 @@
     "area": 7.76
   },
   "macros --keep-levels 9": {
-    "delay": 320.74,
-    "area": 519.64
+    "delay": 321.21,
+    "area": 519.38
   },
   "ibex_core": {
     "delay": 796.73,
@@ -47,11 +47,11 @@
     "area": 1169.13
   },
   "ibex_core --keep-levels 1": {
-    "delay": 1054.47,
-    "area": 1378.44
+    "delay": 1060.91,
+    "area": 1370.77
   },
   "ibex_core --period 1300 --keep-levels 1": {
-    "delay": 1296.76,
-    "area": 1307.74
+    "delay": 1299.78,
+    "area": 1292.15
   }
 }

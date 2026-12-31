@@ -350,6 +350,12 @@ fn Timer.wave_at(t: Timer, n: Netlist, m: synth.tech.Model, net: u64, load: f64)
     t.drive(n, i).wave([t.waves[x] for x in n.instances[i].inputs], load)
 }
 
+/// The slew of the usual driver with the usual load.
+fn Timer.usual_slew(t: Timer) -> f64 {
+    let w = t.port_driver.wave([IDEAL], t.around.load)
+    std.num.max(w.rise_slew, w.fall_slew)
+}
+
 /// Recomputes everything for the current sizes.
 pub fn Timer.update(mut t: Timer, n: Netlist, m: synth.tech.Model) {
     assert !t.has_loop(n)
