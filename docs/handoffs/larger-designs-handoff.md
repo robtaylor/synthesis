@@ -8,7 +8,7 @@
 
 **Goal of this session:** map designs with many copies of a module without flattening them, at little cost in speed and area. This is WS3 of the [plan](../plans/larger-designs.md).
 
-**Next session should pick up:** faster runs after an edit (follow-up 10). The cache itself is there since #33. The user agreed on 2026-12-31 to stop polishing the mapper after `mac`. After caching come the rest of Gemmini (memories and controller), the proofs of WS6, and NVDLA.
+**Next session should pick up:** the rest of Gemmini, its memories and controller (WS5). After that come the proofs of WS6, and NVDLA. The user agreed to this order on 2026-12-31.
 
 **Verification command:**
 
@@ -54,6 +54,7 @@ A build that's refused leaves the old binary in place, so check for `ok: built`.
 | #32 | Size a module that's used several times in a row for its critical use too |
 | #33 | Keep the results of ABC for later runs |
 | #34 | Size the fastest drafts again for other periods |
+| #35 | Add `--effort quick` for runs after an edit |
 
 ## Open follow-ups (priority-ordered)
 
@@ -113,7 +114,7 @@ For `ibex_core`, about 90% of the CPU time is ABC. Our own code, sizing included
 
 `mac` got 431 ps with `--period 300`, and 441 ps when it should be as fast as possible. Both came from the same draft, and only the period that sizing aims for differed. `Kit.size_again` now tries five more of them, and `mac` gets 434 ps. The results are in the [mapping reference](../architecture/mapping.md#candidates). `large-tpu` gets 2.6% faster and 3.5% larger, for 10% more time.
 
-### 10. Faster runs after an edit (in progress)
+### 10. Faster runs after an edit (done, with ideas left)
 
 ABC takes 80 to 90% of the CPU time. `--cache DIR` keeps each result under a hash of all that ABC gets: the logic, the gates, the arrivals, the commands and the ABC program. So nothing ever has to be invalidated. The code is in `cache.blood` and `Abc.map`. ABC now runs with `-s`, because it would otherwise run the commands of any `abc.rc` that it finds.
 
@@ -132,7 +133,7 @@ These are single runs, partly with other jobs next to them.
 **Why an edit gains so little:** the drafts that `draft_late` makes depend on the exact arrival at each input. After an edit in one module, the arrivals shift a little in all of them. In the last run, all 56 late calls missed. Of the 70 early ones, only the 11 of the changed module did. Ideas:
 
 - **Tried and dropped: rounding the arrivals** to half, one or two fanout-of-4 delays. After an edit, all 56 late calls still missed, because a module has too many inputs for all of them to round the same way.
-- **Tried: no late drafts at all,** as a quick mode for edits. That halves the CPU time after an edit. With `--period 1300`, the area is 2 to 7% larger. Without a period, the delay is 2 to 7% longer. It could be an option.
+- **No late drafts at all** is what `--effort quick` does for kept modules. A full run needs them: in the reports from this work, one of them won for 57% of 2,914 modules, and no recipe stands out.
 - Keep the arrivals of the last run for a module whose logic is the same, if they're close to the new ones. That's faster, but then a result depends on what ran before. The exit criteria of WS4 rule that out.
 - Without ABC, 5 s of our own code are left, most of it sizing. `Kit.finish` depends only on the draft, the aim and the library, so it can be cached the same way.
 
