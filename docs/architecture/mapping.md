@@ -135,6 +135,8 @@ The search repeats until it finds no more, because leaving a bit out can show th
 
 `flow.blood` builds up to 15 netlists for a module, in parallel. It first tries eight arithmetic styles with one ABC recipe, leaving out those that give the same logic as another. It then tries seven more recipes with the best style. While `--keep-from` is still deciding what to inline, that second step waits, because most of those netlists would be thrown away. The recipes differ in how much they restructure and how much delay they trade for area.
 
+ABC takes about 90% of the CPU time for `ibex_core`, and in the first recipe, `&dch` and `&synch2` take about 80% of that. They look for other structures of the same logic with a SAT solver. So recipes that begin with the same rounds share them. `Recipe.first` ends with `halfway.xaig` in the candidate's directory, and `Recipe.from` says which recipe to go on from. The netlists are the same as with separate runs, for 22% less CPU time. The report has all commands of each recipe, to repeat it with `--recipe`. Cheaper versions of `&dch` don't pay off: with `-g` or `-x`, `ibex_core` got 6 or 9% slower.
+
 Each candidate is buffered and sized before they're compared. Of those that meet `--period`, the one with the lowest price wins. If none does, or no period was given, the winner has the lowest price of those within 2% of the fastest. The [price](#leakage) combines area and leakage. The report lists them all.
 
 ABC gets a generated library with one gate per function, with names of its own. Its delays come from the technology model.
