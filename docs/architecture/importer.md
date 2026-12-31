@@ -6,9 +6,9 @@
 
 ## Implementation status
 
-**Implemented:** one top-level module, with its instances flattened or [kept](#hierarchy), all synthesizable operators except division, registers with enables and one reset, structs, enums, arrays, memories, black boxes, functions and loops.
+**Implemented:** one top-level module, with its instances flattened or [kept](#hierarchy), all synthesizable operators, with division only for unsigned numbers by a constant power of two, registers with enables and one reset, structs, enums, arrays, memories, black boxes, functions and loops.
 
-**Rejected with an RTL location:** latches, combinational loops, arrays over 4,096 bits that can't be a memory, division, tristates, `inout` ports, black boxes with parameters, registers on both clock edges, registers with an asynchronous set and reset, and signals with several drivers that something reads.
+**Rejected with an RTL location:** latches, combinational loops, arrays over 4,096 bits that can't be a memory, other division, tristates, `inout` ports, black boxes with parameters, registers on both clock edges, registers with an asynchronous set and reset, and signals with several drivers that something reads.
 
 **Not done:**
 
