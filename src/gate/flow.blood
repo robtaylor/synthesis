@@ -454,12 +454,12 @@ priv fn score_of(price: f64, delay: f64) -> f64 {
 priv fn Kit.surroundings(kit: Kit, period: f64) -> Surroundings { Surroundings { driver: kit.driver.clone(), load: kit.load, period, bounds: [] } }
 
 /// Links the modules and times them, or gives `.None` if they form a loop. The last one is the top.
-priv fn Kit.join(kit: Kit, units: Vec<Unit>, period: f64, goal: Option<Goal>) -> Option<Whole> {
+priv fn Kit.join(kit: Kit, units: Vec<Unit>, period: f64, goal: Option<Goal>) -> Option<Whole> needs { std.tasks.Tasks } {
     let netlists: Vec<view Netlist> = [units[k].netlist() for k in 0..units.len()]
     let linked = link(netlists, kit.model)
     let timer = Timer.new(linked.netlist, kit.model, kit.surroundings(period))
     if timer.has_loop(linked.netlist) { return .None }
-    timer.update_waves(linked.netlist, kit.model)
+    timer.update_waves_together(linked.netlist, kit.model)
     let price = price(linked.netlist.area(kit.model), linked.netlist.leakage(kit.model), kit.options.leakage_weight)
     let about = period - timer.worst_end(linked.netlist, kit.model)
     let least = about - ROUNDING * std.num.max(about.abs(), 1.0)

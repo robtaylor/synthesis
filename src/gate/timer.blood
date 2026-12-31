@@ -364,6 +364,43 @@ pub fn Timer.update(mut t: Timer, n: Netlist, m: synth.tech.Model) {
 
 /// The first half of `update`, up to when everything arrives.
 pub fn Timer.update_waves(mut t: Timer, n: Netlist, m: synth.tech.Model) {
+    t.start_waves(n, m)
+    for i in t.order {
+        let net = n.instances[i].output
+        t.waves[net] = t.wave_at(n, m, net, t.loads[net])
+    }
+}
+
+/// How many instances are worth handing to another core.
+const BATCH: u64 = 1000
+
+/// The same as `update_waves`, on all cores. Instances only wait for those of earlier levels.
+pub fn Timer.update_waves_together(mut t: Timer, n: Netlist, m: synth.tech.Model) needs { std.tasks.Tasks } {
+    t.start_waves(n, m)
+    let level = Vec.filled(n.instances.len(), 0u64)
+    let levels: Vec<Vec<u64>> = []
+    for i in t.order {
+        if n.is_gate(i) {
+            for x in n.instances[i].inputs { if t.driver[x] != NOBODY { level[i] = std.num.max(level[i], level[t.driver[x]] + 1) } }
+        }
+        while levels.len() <= level[i] { levels.push([]) }
+        levels[level[i]].push(i)
+    }
+    for all in levels {
+        let shares = [(k * BATCH, std.num.min(all.len(), (k + 1) * BATCH)) for k in 0..(all.len() + BATCH - 1) / BATCH]
+        let done: Vec<Vec<Wave>> = std.tasks.par_map_dynamic(shares, 1, { s =>
+            [t.wave_at(n, m, n.instances[all[k]].output, t.loads[n.instances[all[k]].output]) for k in s.0..s.1]
+        })
+        let k: u64 = 0
+        for waves in done { for w in waves {
+            t.waves[n.instances[all[k]].output] = w
+            k += 1
+        } }
+    }
+}
+
+/// Loads, and the waves of nets that no instance drives.
+priv fn Timer.start_waves(mut t: Timer, n: Netlist, m: synth.tech.Model) {
     assert !t.has_loop(n)
     t.loads = t.fixed_loads.clone()
     for i in 0..n.instances.len() {
@@ -371,10 +408,6 @@ pub fn Timer.update_waves(mut t: Timer, n: Netlist, m: synth.tech.Model) {
         for k in 0..x.inputs.len() { t.loads[x.inputs[k]] += t.drives[x.family][x.size].loads[k] }
     }
     t.waves = [if t.driver[x] == NOBODY { t.wave_at(n, m, x, t.loads[x]) } else { IDEAL } for x in 0..n.nets]
-    for i in t.order {
-        let net = n.instances[i].output
-        t.waves[net] = t.wave_at(n, m, net, t.loads[net])
-    }
 }
 
 /// What `worst` will be, except for rounding, when only the waves are up to date.
