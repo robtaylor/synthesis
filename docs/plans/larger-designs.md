@@ -199,7 +199,7 @@ Compared with Yosys and ABC on the same day, with one run each, the same cells a
 | Of that, registers | 49,770 | 50,242 | 45,507 |
 | Register bits | 159,514 | 160,901 | 145,553 |
 
-- **Registers make up nearly all of the difference in area.** Yosys joins registers that are the same, and removes those that are constant.
+- **Registers make up nearly all of the difference in area.** Yosys joins registers that are the same, and removes those that are constant. Since #40 ours does too, inside each module. With `--period 1000` it now gets 998 ps with an area of 182,766 and 154,271 register bits. The proofs above are for the netlist from before that.
 - **Aiming for less speed didn't save area,** because fewer modules are on slow paths then, so fewer are inlined.
 - **Falling edges:** NVDLA models its clock gates with a register on the falling edge, so the paths to them only have half a period. Our timer gives them a full one. With real clock gates, they'd have that.
 - **Resets:** Yosys leaves three reset nets with up to 18,602 loads without buffers, because place and route adds them. Paths through them are left out for Yosys.

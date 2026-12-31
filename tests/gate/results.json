@@ -34,24 +34,24 @@
     "area": 519.57
   },
   "ibex_core": {
-    "delay": 793.86,
-    "area": 1514.29
+    "delay": 822.46,
+    "area": 1527.98
   },
   "ibex_core --period yosys": {
-    "delay": 1116.27,
-    "area": 1190.11,
+    "delay": 1120.84,
+    "area": 1198.99,
     "period": 1123.57
   },
   "ibex_core --period 1300": {
-    "delay": 1291.5,
-    "area": 1169.13
+    "delay": 1296.54,
+    "area": 1150.36
   },
   "ibex_core --keep-levels 1": {
-    "delay": 1065.1,
-    "area": 1376.54
+    "delay": 1106.24,
+    "area": 1365.5
   },
   "ibex_core --period 1300 --keep-levels 1": {
-    "delay": 1298.42,
-    "area": 1309.3
+    "delay": 1295.6,
+    "area": 1278.56
   }
 }
