@@ -529,6 +529,33 @@ priv fn parent(cell: u64, nets: u64, uses: Vec<Vec<u64>>, output: u64) -> Netlis
     }
 }
 
+test "timing on all cores gives exactly the same" {
+    let m = two_kinds()?
+    let (choices, quick) = inverters(m)
+    let driver = choices[quick].clone()
+    // Each inverter gets its input from any before it, so many have the same depth.
+    let random = std.rand.seeded(11)
+    let count: u64 = 12000
+    let n = Netlist {
+        name: "tree"
+        families: [Family { part: .Gate, choices, ties: [[], []] }]
+        instances: [Instance.unnamed(0, random.below(2), [2 + random.below(i + 1)], 3 + i, []) for i in 0..count]
+        macros: []
+        nets: count + 3
+        ports: [NetPort { name: "a", is_input: true, node: 0, nets: [2] }, NetPort { name: "y", is_input: false, node: 1, nets: [count + 3 - k for k in 1..500u64] }]
+    }
+    let one = Timer.new(n, m, Surroundings { driver: move driver, load: 1.0, period: 300.0, bounds: [] })
+    let all = one.clone()
+    assert [one.levels[k] - one.levels[k - 1] for k in 1..one.levels.len()].any({ x => x > BATCH })
+    one.update_waves(n, m)
+    one.update_limits(n, m)
+    provide { std.tasks.PoolTasks } { all.update_waves_together(n, m) }
+    let end = all.worst_end(n, m)
+    provide { std.tasks.PoolTasks } { all.update_limits_together(n, m) }
+    assert one.waves == all.waves && one.rise_limit == all.rise_limit && one.fall_limit == all.fall_limit
+    assert one.worst == all.worst && (end - one.worst).abs() < 0.000001
+}
+
 /// Adds a cell to the library that stands for a module with the ports of `child`, and returns its place.
 priv fn described(mut m: synth.tech.Model, own: Netlist, around: Surroundings) -> u64 {
     let alone = link([own.seen()], m)

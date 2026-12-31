@@ -108,6 +108,8 @@ pub struct Timer {
     is_input: Vec<bool>
     /// Instances with drivers first. Flops come before everything they drive.
     order: Vec<u64>
+    /// Where each level of `order` ends. Instances only depend on those of earlier levels.
+    levels: Vec<u64>
     /// The slack of the worst path.
     pub worst: f64
 }
@@ -212,6 +214,7 @@ pub fn Timer.new(n: Netlist, m: synth.tech.Model, move around: Surroundings) -> 
         is_clock: []
         is_input: []
         order: []
+        levels: []
         worst: 0.0
     }
     t.connect(n, m)
@@ -307,8 +310,11 @@ pub fn Timer.connect(mut t: Timer, n: Netlist, m: synth.tech.Model) {
         for x in n.instances[i].inputs { if t.driver[x] != NOBODY { waiting[i] += 1 } }
     }
     t.order = [i for i in 0..n.instances.len() if waiting[i] == 0]
+    // An instance joins right after its last driver, so the order goes level by level.
+    t.levels = [t.order.len()]
     let at: u64 = 0
     while at < t.order.len() {
+        if at == t.levels[t.levels.len() - 1] { t.levels.push(t.order.len()) }
         for s in t.sinks[n.instances[t.order[at]].output] {
             if !n.is_gate(s.0) { continue }
             waiting[s.0] -= 1
@@ -374,29 +380,50 @@ pub fn Timer.update_waves(mut t: Timer, n: Netlist, m: synth.tech.Model) {
 /// How many instances are worth handing to another core.
 const BATCH: u64 = 1000
 
-/// The same as `update_waves`, on all cores. Instances only wait for those of earlier levels.
+/// The nets that the instances of a level drive, in pieces for different cores.
+priv fn Timer.driven(t: Timer, n: Netlist, level: u64) -> Vec<Vec<u64>> {
+    let first = if level == 0 { 0 } else { t.levels[level - 1] }
+    let out: Vec<Vec<u64>> = []
+    for k in first..t.levels[level] {
+        if (k - first) % BATCH == 0 { out.push([]) }
+        out[out.len() - 1].push(n.instances[t.order[k]].output)
+    }
+    out
+}
+
+/// The same as `update_waves`, on all cores.
 pub fn Timer.update_waves_together(mut t: Timer, n: Netlist, m: synth.tech.Model) needs { std.tasks.Tasks } {
     t.start_waves(n, m)
-    let level = Vec.filled(n.instances.len(), 0u64)
-    let levels: Vec<Vec<u64>> = []
-    for i in t.order {
-        if n.is_gate(i) {
-            for x in n.instances[i].inputs { if t.driver[x] != NOBODY { level[i] = std.num.max(level[i], level[t.driver[x]] + 1) } }
-        }
-        while levels.len() <= level[i] { levels.push([]) }
-        levels[level[i]].push(i)
+    for level in 0..t.levels.len() {
+        let parts = t.driven(n, level)
+        let done: Vec<Vec<Wave>> = std.tasks.par_map_dynamic(parts, 1, { nets => [t.wave_at(n, m, x, t.loads[x]) for x in nets] })
+        for i in 0..parts.len() { for k in 0..parts[i].len() { t.waves[parts[i][k]] = done[i][k] } }
     }
-    for all in levels {
-        let shares = [(k * BATCH, std.num.min(all.len(), (k + 1) * BATCH)) for k in 0..(all.len() + BATCH - 1) / BATCH]
-        let done: Vec<Vec<Wave>> = std.tasks.par_map_dynamic(shares, 1, { s =>
-            [t.wave_at(n, m, n.instances[all[k]].output, t.loads[n.instances[all[k]].output]) for k in s.0..s.1]
-        })
-        let k: u64 = 0
-        for waves in done { for w in waves {
-            t.waves[n.instances[all[k]].output] = w
-            k += 1
-        } }
+}
+
+/// When a net has to arrive, once that's known for all that its sinks drive.
+priv fn Timer.limits_at(t: Timer, n: Netlist, m: synth.tech.Model, net: u64) -> (f64, f64) {
+    let (rise, fall) = if t.is_clock[net] { (ALWAYS, ALWAYS) } else { t.end_limits(m, net, t.waves[net]) }
+    for s in t.sinks[net] {
+        let (r, f) = t.sink_limits(n, m, s, t.waves[net])
+        rise = std.num.min(rise, r)
+        fall = std.num.min(fall, f)
     }
+    (rise, fall)
+}
+
+/// The same as `update_limits`, on all cores.
+pub fn Timer.update_limits_together(mut t: Timer, n: Netlist, m: synth.tech.Model) needs { std.tasks.Tasks } {
+    t.rise_limit = Vec.filled(n.nets, ALWAYS)
+    t.fall_limit = Vec.filled(n.nets, ALWAYS)
+    // Nets that no instance drives come last.
+    let others = [x for x in 0..n.nets if t.driver[x] == NOBODY]
+    for back in 0..t.levels.len() + 1 {
+        let parts: Vec<Vec<u64>> = if back < t.levels.len() { t.driven(n, t.levels.len() - 1 - back) } else { [others.clone()] }
+        let done: Vec<Vec<(f64, f64)>> = std.tasks.par_map_dynamic(parts, 1, { nets => [t.limits_at(n, m, x) for x in nets] })
+        for i in 0..parts.len() { for k in 0..parts[i].len() { t.lower_limit(parts[i][k], done[i][k].0, done[i][k].1) } }
+    }
+    t.find_worst(n)
 }
 
 /// Loads, and the waves of nets that no instance drives.
@@ -429,8 +456,7 @@ pub fn Timer.set_period(mut t: Timer, n: Netlist, m: synth.tech.Model, period: f
     t.update_limits(n, m)
 }
 
-/// Recomputes when each net has to be there, from how it switches.
-/// The second half of `update`, from the ends of all paths back.
+/// The second half of `update`: when each net has to be there, from the ends of all paths back.
 pub fn Timer.update_limits(mut t: Timer, n: Netlist, m: synth.tech.Model) {
     t.rise_limit = Vec.filled(n.nets, ALWAYS)
     t.fall_limit = Vec.filled(n.nets, ALWAYS)
@@ -454,6 +480,10 @@ pub fn Timer.update_limits(mut t: Timer, n: Netlist, m: synth.tech.Model) {
             t.lower_limit(x.inputs[p], rise, fall)
         }
     }
+    t.find_worst(n)
+}
+
+priv fn Timer.find_worst(mut t: Timer, n: Netlist) {
     t.worst = ALWAYS
     for x in 0..n.nets { t.worst = std.num.min(t.worst, t.slack(x)) }
 }
