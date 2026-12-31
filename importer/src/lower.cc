@@ -813,7 +813,19 @@ private:
             return shift("shr", number(a, true), true, b, width);
         }
         case BinOp::Divide:
-        case BinOp::Mod: throw Unsupported(op.source, "division isn't supported yet");
+        case BinOp::Mod: {
+            // Rounding down is only right without a sign, because division rounds towards zero.
+            size_t ones = std::count_if(b.begin(), b.end(), [](Bit x) { return x.is(1); });
+            if (is_signed || !is_known(b) || ones != 1)
+                throw Unsupported(op.source, "division is only supported without a sign, by a constant power of two");
+            size_t low = std::find_if(b.begin(), b.end(), [](Bit x) { return x.is(1); }) - b.begin();
+            // The high bits count for a quotient, even if the result is narrower.
+            extend(a, std::max(a.size(), width), op.a_signed);
+            low = std::min(low, a.size());
+            Bits out = op.binary == BinOp::Mod ? Bits(a.begin(), a.begin() + low) : Bits(a.begin() + low, a.end());
+            extend(out, width, false);
+            return out;
+        }
         case BinOp::Power: throw Unsupported(op.source, "powers of a variable aren't supported");
         default: throw Unsupported(op.source, "this operator isn't supported");
         }
