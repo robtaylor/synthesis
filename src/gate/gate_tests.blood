@@ -1043,7 +1043,11 @@ output "q" %17 !0
 priv fn gate_for(clock: str, enable: str) -> (bool, str) fails { synth.ir.SyntaxError, synth.ir.NotOne } {
     let d = synth.ir.read(MODELLED.replace("CLOCK", clock).replace("ENABLE", enable))?
     assert !synth.ir.has_errors(synth.ir.check(mut d))
-    let found = d.find_clock_gates()?
+    let trusting = d.clone()
+    assert trusting.find_clock_gates(true)?.notes.all({ n => n.contains("a clock gate is used") })
+    assert !synth.ir.has_errors(synth.ir.check(mut trusting))
+    assert !trusting.modules[0].nodes.any({ n => n.op is .Reg(reg) && (reg.name == "held" || reg.name == "outer") })
+    let found = d.find_clock_gates(false)?
     assert !synth.ir.has_errors(synth.ir.check(mut d))
     let note = found.notes.find { n => n.contains("held") } ?? "none"
     let stays = d.modules[0].nodes.any({ n => n.op is .Reg(reg) && reg.name == "held" })

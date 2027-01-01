@@ -99,7 +99,9 @@ priv fn synth.ir.Module.modelled_gates(m: synth.ir.Module) -> Vec<(u64, Modelled
 ///
 /// A real clock gate gives its enable a full period, and the register only half of one. A module that hands out such a
 /// clock is inlined, because one use of it can be safe and another not. It would be anyway, because it makes a clock.
-pub fn synth.ir.Design.find_clock_gates(mut d: synth.ir.Design) -> ClockGates fails { synth.ir.NotOne } {
+///
+/// With `trusts_all`, those that aren't safe are used too, and their notes say why the netlist can differ from the RTL.
+pub fn synth.ir.Design.find_clock_gates(mut d: synth.ir.Design, trusts_all: bool) -> ClockGates fails { synth.ir.NotOne } {
     let out = ClockGates { notes: [], is_gone: Vec.filled(d.modules.len(), false) }
     if d.modules.all({ m => m.modelled_gates().is_empty() }) { return out }
     let h = d.hierarchy() catch { synth.ir.Recursion { module } => fail synth.ir.NotOne { message: "module ${d.modules[module].name} contains itself" } }
@@ -130,20 +132,23 @@ pub fn synth.ir.Design.find_clock_gates(mut d: synth.ir.Design) -> ClockGates fa
     }
     for k in 0..d.modules.len() {
         let m = d.modules[k]
-        let safe: Vec<(u64, Modelled)> = []
+        let used: Vec<(u64, Modelled)> = []
         for x in m.modelled_gates() {
             let name = m.name_of(x.1.register)
             let at = d.place_of(m, x.0)
             // Only what was judged can be safe.
             let .Some(verdict) = judged.get_cloned((k, name.clone())) else { continue }
-            if verdict is .Some(why) {
+            if verdict is .Some(why) && trusts_all {
+                out.notes.push("$at: note: a clock gate is used for $name in ${m.name}, although the netlist can differ from the RTL, because $why")
+                used.push(x)
+            } else if verdict is .Some(why) {
                 out.notes.push("$at: note: $name in ${m.name} looks like it models a clock gate, but stays a register, because $why")
             } else {
                 out.notes.push("$at: note: a clock gate is used for $name in ${m.name}")
-                safe.push(x)
+                used.push(x)
             }
         }
-        if !safe.is_empty() { d.modules[k].use_gates(safe) }
+        if !used.is_empty() { d.modules[k].use_gates(used) }
     }
     out
 }

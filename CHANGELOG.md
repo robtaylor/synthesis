@@ -18,5 +18,5 @@ for how a release is cut.
 - Memories, built from flops or from RAM macros that the RTL instantiates or that are described with `--rams`.
 - `synth map --keep`, `--keep-levels` and `--keep-from`, which map modules separately and time them together.
 - CI, which proves netlists and compares delay, area and run time with earlier versions and Yosys.
-- Clock gating cells for clock gates that the RTL models with a register, where that's safe.
+- Clock gating cells for clock gates that the RTL models with a register, where that's safe, or everywhere with `--clock-gates trust`.
 - `synth map --cache`, which keeps results of ABC for later runs, and `--effort quick`, for faster runs after an edit.

@@ -22,6 +22,8 @@ pub struct Options {
     pub recipe: Option<str>
     /// Leaves out the drafts that take the most time after an edit, for a somewhat worse netlist.
     pub is_quick: bool
+    /// Whether to use a clock gate for everything that models one, even if its enable can change while the clock is low.
+    pub trusts_gates: bool
     /// How much a percent of leakage counts, next to a percent of area.
     pub leakage_weight: f64
     /// Which modules are mapped separately. The others are inlined.
@@ -957,7 +959,7 @@ priv fn Kit.map_all(mut kit: Kit, mut d: synth.ir.Design, original: synth.ir.Des
 pub fn map(mut d: synth.ir.Design, move model: synth.tech.Model, move options: Options, descriptions: Vec<synth.ir.Module>) -> Result needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { MapError, FormatError, synth.ir.Loop, std.sys.IoError } {
     let warnings: Vec<str> = []
     if clock_gates(model) is .Some(_) {
-        let found = d.find_clock_gates() catch { synth.ir.NotOne { message } => fail MapError { node: .None, message } }
+        let found = d.find_clock_gates(options.trusts_gates) catch { synth.ir.NotOne { message } => fail MapError { node: .None, message } }
         options.plan.wanted = [options.plan.wanted[k] for k in 0..found.is_gone.len() if !found.is_gone[k]]
         warnings.append_cloned(found.notes)
     }

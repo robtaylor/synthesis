@@ -24,6 +24,8 @@ const USAGE: str = """
            --work DIR       keep the files exchanged with ABC in this directory
            --cache DIR      keep results of ABC in this directory, and use those of earlier runs
            --effort LEVEL   'quick' for faster runs while editing, or 'full' for the best netlist (default)
+           --clock-gates WHICH  'trust' to use a clock gating cell for every clock gate that the RTL models, even if the
+                            netlist can differ from the RTL by a clock pulse, or 'safe' (default)
            --recipe TEXT    ABC commands to restructure and map the logic, such as '&dch; &nf' (default: try several)
     """
 
@@ -82,9 +84,9 @@ priv fn load_design(path: str) -> synth.ir.Design needs { std.sys.Fs, std.sys.St
     design
 }
 
-const OPTIONS: [str; 13] = [
+const OPTIONS: [str; 14] = [
     "--abc", "--period", "--dont-use", "--leakage-weight", "--rams", "--keep", "--keep-levels", "--keep-from"
-    "--write-keep", "--work", "--recipe", "--cache", "--effort"
+    "--write-keep", "--work", "--recipe", "--cache", "--effort", "--clock-gates"
 ]
 
 /// Words that aren't options, and the value of each option.
@@ -158,7 +160,9 @@ priv fn run_map(a: Arguments) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio
     } else { .None }
     let effort = a.options.lookup("--effort") ?? "full"
     if effort != "full" && effort != "quick" { fail Problem { text: "--effort needs quick or full" } }
-    let options = synth.gate.Options { abc: program, work: work.clone(), cache, period, recipe: a.options.lookup("--recipe"), leakage_weight, plan, is_quick: effort == "quick" }
+    let clock_gates = a.options.lookup("--clock-gates") ?? "safe"
+    if clock_gates != "safe" && clock_gates != "trust" { fail Problem { text: "--clock-gates needs safe or trust" } }
+    let options = synth.gate.Options { abc: program, work: work.clone(), cache, period, recipe: a.options.lookup("--recipe"), leakage_weight, plan, is_quick: effort == "quick", trusts_gates: clock_gates == "trust" }
     let out = try { synth.gate.map(mut design, move model, move options, descriptions)? } catch {
         synth.gate.MapError { node, message } => {
             let place = if node is .Some(n) { design.place_of(design.modules[0], n) } else { a.words[1].clone() }
