@@ -114,12 +114,18 @@ def route(options: argparse.Namespace, design: Path, summary: dict, tool: str, s
     netlists = summary["netlists"][tool]
     period = round(options.tightness * min(summary["delays"].values()), 1)
     utilization = min(options.utilization, SPARSE) if summary["area"] < platform.small else options.utilization
-    # The flow has the abstract views of its own macros, under the same name.
-    macros = [Path(f).stem for f in summary.get("macros", [])]
+    macros = [Path(f) for f in summary.get("macros", [])]
+    # Macros with a LEF file next to their library bring their own views. The flow has those of its own macros.
+    own = [f for f in macros if f.with_suffix(".lef").exists()]
     views = "".join(
-        f"export ADDITIONAL_{kind}S = {' '.join(f'$(PLATFORM_DIR)/{place}/{name}.{kind.lower()}' for name in macros)}\n"
-        for kind, place in (("LEF", "lef"), ("LIB", "lib/NLDM"))
+        f"export ADDITIONAL_{kind}S = "
+        + " ".join(f"{'/work' if f in own else place}/{f.stem}.{kind.lower()}" for f in macros)
+        + "\n"
+        for kind, place in (("LEF", "$(PLATFORM_DIR)/lef"), ("LIB", "$(PLATFORM_DIR)/lib/NLDM"))
     )
+    if own:
+        # They have no layout.
+        views += "export GDS_ALLOW_EMPTY = .*\n"
     # The default channel of 20 um between macros doesn't fit in a small core. The flow's own small designs use this.
     views += "export RTLMP_MIN_CHANNEL_SIZE = 8 8\n"
     inputs = {
@@ -141,6 +147,7 @@ export OR_SEED = {seed}
         "constraint.sdc": constraints(platform, summary, period, options.latency or platform.latency),
         "netlist.v": (design / netlists[seed % len(netlists)]).read_text(),
     }
+    inputs |= {view.name: view.read_text() for f in own for view in (f, f.with_suffix(".lef"))}
     same = work.exists() and all((work / n).exists() and (work / n).read_text() == t for n, t in inputs.items())
     if not same:
         # Only ever remove a directory that this script made.
