@@ -8,7 +8,7 @@
 
 **Goal of this session:** map designs with many copies of a module without flattening them, at little cost in speed and area. This is WS3 of the [plan](../plans/larger-designs.md).
 
-**Next session should pick up:** the option of follow-up 14 that trusts the clock gates in the RTL. Then route the small NVDLA (WS5). It's compared with Yosys and mostly proved, with results in the [plan](../plans/larger-designs.md). Follow-ups 11 and 13 are about its run time and the rest of the proof. The rest of Gemmini was dropped on 2026-12-31, because LogikBench has better designs with memories and controllers.
+**Next session should pick up:** the numbered steps in follow-up 14, which end with routing the small NVDLA (WS5). It's compared with Yosys and mostly proved, with results in the [plan](../plans/larger-designs.md). Follow-ups 11 and 13 are about its run time and the rest of the proof. The rest of Gemmini was dropped on 2026-12-31, because LogikBench has better designs with memories and controllers.
 
 **State on 2026-12-31:** #33 to #42 are merged.
 
@@ -186,7 +186,16 @@ Counting half a period would need a second clock edge in the timer, and `flow.bl
 
 **State:** done for the gates that are safe, in #42. The rules are in the [mapping reference](../architecture/mapping.md#clock-gates-in-the-rtl), and the effect on NVDLA in the [plan](../plans/larger-designs.md). The first review found a wrong netlist, when the design resets the enable itself, and clock gates that the proof skipped. Both are fixed.
 
-**What's left: an option that trusts the designer's gates,** for the 38 that stay registers in NVDLA. They're behind another clock gate, or their reset comes from another clock. In a chip, `CKLNQD12` would be a clock gating cell anyway. The option can't be the default, because the netlist can differ from the RTL by a clock pulse after a reset. Without it, routing NVDLA at 1000 ps makes no sense, because the slowest of these paths takes 799 ps and has half a period. Yosys needs the same cells, for example with a changed `CKLNQD12`.
+**The option is written,** on the branch `trust-gates`. `--clock-gates trust` uses a cell for the 38 that stay registers in NVDLA too. They're behind another clock gate, or their reset comes from another clock. In a chip, `CKLNQD12` would be a clock gating cell anyway. It isn't the default, because the netlist can differ from the RTL by a clock pulse after a reset. `check_netlists.py` skips the simulation then. Unit test, netlist checks, CI and docs are done.
+
+**Next, in this order:**
+
+1. Map NVDLA with `--clock-gates trust` (`zsh $S/mem/nvt.sh tg1` in the scratchpad, started on 2027-01-01, notes in `mem/nvtg1.err`). There should be no slow path to a falling edge any more.
+2. Put the numbers in the [plan](../plans/larger-designs.md), push, open #43 and merge it once CI is green.
+3. Run Yosys on NVDLA again with a clock gating cell inside `CKLNQD12`, and a black box for that cell (`$S/nvyosys/run.sh`, then `abc.py` and `sta.py`). Use the same cells for both tools, without `ICG*` in `--dont-use` or only for this cell.
+4. Route both. `route.py` has no support for the made-up RAMs yet: it needs a LEF for each of the three. Docker has 8 cores and 14.6 GB, and the Gemmini arrays took 54 to 97 minutes. One with 940,016 cells ran out of memory, and NVDLA has about 790,000.
+
+**The proof of NVDLA with the safe clock gates** (#42): 136 of 137 modules are proved and none is wrong, with one still running. The top and seven other slow modules were left out.
 
 ## Critical context
 
