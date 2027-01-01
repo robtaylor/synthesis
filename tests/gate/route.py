@@ -1,9 +1,9 @@
 """Place and route netlists from compare_yosys.py with OpenROAD-flow-scripts, and compare the results.
 
     python3 tests/gate/route.py DIRECTORY [--runs 5] [--jobs 3] [--platform asap7] [--utilization 50]
-        [--equal-speed]
+        [--equal-speed] [--flow DIR]
 
-DIRECTORY is what compare_yosys.py got as `--keep`. The flow runs in Docker. Each netlist is routed several
+DIRECTORY is what compare_yosys.py got as `--keep`. The flow runs in Docker, or without it with --flow. Each netlist is routed several
 times with different random seeds, because a single run is noisy. For Yosys, each run takes another of its
 netlists. Both tools get the same clock period, which
 is well below the delay of either netlist before placement. The flow stops working on timing once the clock is
@@ -15,14 +15,17 @@ as long as `--latency` says. The delay between registers doesn't depend on that.
 
 import argparse
 import json
+import os
 import re
 import shutil
+import signal
 import statistics
 import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TextIO
 
 
 @dataclass(frozen=True)
@@ -107,10 +110,33 @@ def constraints(platform: Platform, summary: dict, period: float, latency: float
     )
 
 
+def run_flow(options: argparse.Namespace, root: Path, work: Path, log: TextIO) -> None:
+    make = [f"DESIGN_CONFIG={root}/config.mk", f"WORK_HOME={root}/run", f"NUM_CORES={options.cores}", "finish"]
+    if options.flow:
+        command = ["make", "-C", str(options.flow), *make]
+        seconds = options.seconds
+    else:
+        command = ["docker", "run", "--rm", "--platform", "linux/amd64", "-v", f"{work.resolve()}:{root}"]
+        command += ["-w", "/OpenROAD-flow-scripts/flow", options.image, "timeout", str(options.seconds), "make", *make]
+        # The container stops by itself.
+        seconds = None
+    # Its own process group, so that the tools stop together with `make`.
+    flow = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    try:
+        flow.wait(seconds)
+    except BaseException as error:
+        os.killpg(flow.pid, signal.SIGTERM)
+        flow.wait()
+        if not isinstance(error, subprocess.TimeoutExpired):
+            raise
+
+
 def route(options: argparse.Namespace, design: Path, summary: dict, tool: str, seed: int) -> dict:
     """The metrics of one run, or its error."""
     platform = PLATFORMS[options.platform]
     work = design / summary.get("folder", "route") / f"{tool}-{seed}"
+    # Docker has the run in /work.
+    root = work.resolve() if options.flow else Path("/work")
     netlists = summary["netlists"][tool]
     period = round(options.tightness * min(summary["delays"].values()), 1)
     utilization = min(options.utilization, SPARSE) if summary["area"] < platform.small else options.utilization
@@ -119,7 +145,7 @@ def route(options: argparse.Namespace, design: Path, summary: dict, tool: str, s
     own = [f for f in macros if f.with_suffix(".lef").exists()]
     views = "".join(
         f"export ADDITIONAL_{kind}S = "
-        + " ".join(f"{'/work' if f in own else place}/{f.stem}.{kind.lower()}" for f in macros)
+        + " ".join(f"{root if f in own else place}/{f.stem}.{kind.lower()}" for f in macros)
         + "\n"
         for kind, place in (("LEF", "$(PLATFORM_DIR)/lef"), ("LIB", "$(PLATFORM_DIR)/lib/NLDM"))
     )
@@ -132,10 +158,10 @@ def route(options: argparse.Namespace, design: Path, summary: dict, tool: str, s
         "config.mk": f"""export PLATFORM = {options.platform}
 export DESIGN_NAME = {summary["top"]}
 export DESIGN_NICKNAME = d
-export VERILOG_FILES = /work/netlist.v
-export SYNTH_NETLIST_FILES = /work/netlist.v
+export VERILOG_FILES = {root}/netlist.v
+export SYNTH_NETLIST_FILES = {root}/netlist.v
 export CORNER = {options.corner}
-export SDC_FILE = /work/constraint.sdc
+export SDC_FILE = {root}/constraint.sdc
 export CORE_UTILIZATION = {utilization}
 export CORE_ASPECT_RATIO = 1
 export CORE_MARGIN = 1
@@ -159,15 +185,8 @@ export OR_SEED = {seed}
             (work / name).write_text(text)
     found = list(work.glob("run/logs/**/6_report.json"))
     if not found:
-        flow = f"make DESIGN_CONFIG=/work/config.mk WORK_HOME=/work/run NUM_CORES={options.cores} finish"
-        command = ["docker", "run", "--rm", "--platform", "linux/amd64", "-v", f"{work.resolve()}:/work", options.image]
         with (work / "log").open("w") as log:
-            subprocess.run(
-                [*command, "timeout", str(options.seconds), "bash", "-c", f"cd /OpenROAD-flow-scripts/flow && {flow}"],
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                check=False,
-            )
+            run_flow(options, root, work, log)
         found = list(work.glob("run/logs/**/6_report.json"))
     if not found:
         errors = re.findall(r"^\[ERROR.*", (work / "log").read_text(), re.MULTILINE)
@@ -210,6 +229,11 @@ def add_options(parser: argparse.ArgumentParser) -> None:
         help="how long the clock takes to the registers. Large designs need more than the default",
     )
     parser.add_argument("--image", default="openroad/orfs:latest")
+    parser.add_argument(
+        "--flow",
+        type=Path,
+        help="run the flow in this directory of OpenROAD-flow-scripts, without Docker. route.nix has the tools for it",
+    )
     parser.add_argument("--only", nargs="*", default=[], help="modules to route, instead of all of them")
 
 
