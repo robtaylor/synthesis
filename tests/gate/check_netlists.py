@@ -1047,13 +1047,15 @@ def check(options: argparse.Namespace, models: str, ir: str, rtl: Path | None) -
         parts = flattened(options.synth, ir, netlist.keys(), directory)
         boxes = ""
         # The registers that became clock gates, and the module that each one is in.
-        replaced = re.findall(r"note: a clock gate is used for (\S+) in (\S+)$", mapped.stderr, re.MULTILINE)
+        replaced = re.findall(r"note: a clock gate is used for (\S+) in ([^\s,]+)", mapped.stderr)
         # With those that stay registers.
         modelled = re.findall(r"note: (\S+) in (\S+) looks like it models a clock gate", mapped.stderr)
         modelled += replaced
         if rtl:
             boxes = black_boxes(rtl.read_text())
-            if problem := simulate_netlist(rtl, ir, parts, netlist, models, directory, modelled):
+            # With `--clock-gates trust`, the netlist may differ from the RTL.
+            is_exact = "although the netlist can differ from the RTL" not in mapped.stderr
+            if is_exact and (problem := simulate_netlist(rtl, ir, parts, netlist, models, directory, modelled)):
                 return problem
         claims = {name: claims_of(part, mapped.stderr) for name, part in parts.items()}
         gates = {}

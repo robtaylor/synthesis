@@ -52,6 +52,9 @@ jobs:
           # Registers that are the same are only joined with a period.
           python3 tests/gate/check_netlists.py build/importer/synth-import build/synth "$TOOLS/abc/abc" "$TOOLS"/asap7/*.lib* \
             --rtl importer/tests/rtl/same_registers.sv "--map=--period 500" --break 8 --seconds 300 --must-finish
+          # With all clock gates of the RTL replaced, the netlist is only proved, because it can differ in simulation.
+          python3 tests/gate/check_netlists.py build/importer/synth-import build/synth "$TOOLS/abc/abc" "$TOOLS"/asap7/*.lib* \
+            --rtl importer/tests/rtl/modelled_gates.sv "--map=--keep-levels 9 --clock-gates trust" --break 8 --seconds 300 --must-finish
       - name: Compare delay and area with results.json and yosys.json
         run: |
           source "$TOOLS/oss-cad-suite/environment"

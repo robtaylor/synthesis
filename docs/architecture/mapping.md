@@ -72,7 +72,7 @@ The register takes its value at the falling edge, but a real clock gate follows 
 - **If the design makes the clock,** such as with another clock gate, it can stay low for long. Then inputs and asynchronous resets aren't allowed in the enable either.
 - **If the clock is a port,** inputs and resets are allowed, but have to keep still while it's low. The proof and the simulation assume that.
 
-The mapper decides for each use, and prints a note with the reason if the register stays. It inlines the modules that hand out such a clock, which it would do anyway. Without a clock gating cell that has a latch, for example with `--dont-use 'ICG*'`, nothing changes.
+The mapper decides for each use, and prints a note with the reason if the register stays. `--clock-gates trust` uses the cell there too. That's for RTL whose clock gates are cells in the real chip anyway. The netlist can then differ from the RTL by a clock pulse, for example after a reset, and the notes say where. The proof treats the RTL as if it had real clock gates, so it still finds wrong enables. It inlines the modules that hand out such a clock, which it would do anyway. Without a clock gating cell that has a latch, for example with `--dont-use 'ICG*'`, nothing changes.
 
 ## Choosing RAM macros
 
@@ -359,7 +359,7 @@ The mean delay changed by at most 0.3% when going as fast as possible. With a pe
 ## Command
 
 ```sh
-synth map [--abc PROGRAM] [--period PS] [--dont-use NAMES] [--work DIR] [--cache DIR] [--effort quick|full] [--recipe TEXT] [--leakage-weight N] [--rams FILES] [--keep FILE] [--keep-levels N] [--keep-from N] [--write-keep FILE] FILE OUTPUT LIBERTY...
+synth map [--abc PROGRAM] [--period PS] [--dont-use NAMES] [--work DIR] [--cache DIR] [--effort quick|full] [--clock-gates safe|trust] [--recipe TEXT] [--leakage-weight N] [--rams FILES] [--keep FILE] [--keep-levels N] [--keep-from N] [--write-keep FILE] FILE OUTPUT LIBERTY...
 ```
 
 `--dont-use` takes a list with `*` wildcards. `--work` keeps the files exchanged with ABC.
