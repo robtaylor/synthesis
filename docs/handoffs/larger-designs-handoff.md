@@ -8,9 +8,9 @@
 
 **Goal of this session:** map designs with many copies of a module without flattening them, at little cost in speed and area. This is WS3 of the [plan](../plans/larger-designs.md).
 
-**Next session should pick up:** routing the small NVDLA (WS5), and follow-up 14 before that, because its clock gates need the right timing. It's compared with Yosys and mostly proved, with results in the [plan](../plans/larger-designs.md). Follow-ups 11 and 13 are about its run time and the rest of the proof. The rest of Gemmini was dropped on 2026-12-31, because LogikBench has better designs with memories and controllers.
+**Next session should pick up:** the option of follow-up 14 that trusts the clock gates in the RTL. Then route the small NVDLA (WS5). It's compared with Yosys and mostly proved, with results in the [plan](../plans/larger-designs.md). Follow-ups 11 and 13 are about its run time and the rest of the proof. The rest of Gemmini was dropped on 2026-12-31, because LogikBench has better designs with memories and controllers.
 
-**State on 2026-12-31:** #33 to #40 are merged. #41 is on the branch `idle-in-context` and does follow-up 12.
+**State on 2026-12-31:** #33 to #42 are merged.
 
 **Verification command:**
 
@@ -18,9 +18,9 @@
 ~/.blood/bin/blood test
 ~/.blood/bin/blood build synth.main -o build/synth
 python3 tests/gate/check_netlists.py SYNTH_IMPORT build/synth ABC LIBERTY... \
-  --rtl importer/tests/rtl/{boundaries,hierarchy,macros,kept_clocks,surroundings}.sv "--map=--keep-levels 9" --break 8
+  --rtl importer/tests/rtl/{boundaries,hierarchy,macros,kept_clocks,surroundings,modelled_gates}.sv "--map=--keep-levels 9" --break 8
 # The same with same_registers.sv and "--map=--period 500", because registers are only joined with a period.
-# Expect: 63 tests pass, "ok: built", "ok" for each of the six files, and all wrong netlists and claims found, or
+# Expect: 64 tests pass, "ok: built", "ok" for each of the seven files, and all wrong netlists and claims found, or
 # nearly all. An error on a clock can get past the proof.
 ```
 
@@ -65,6 +65,7 @@ A build that's refused leaves the old binary in place, so check for `ok: built`.
 | #39 | Give Yosys enough stack to prove large tables |
 | #40 | Leave out registers that are constant or the same as others |
 | #41 | Leave out registers that do nothing because of the rest of the design |
+| #42 | Use clock gating cells for clock gates that the RTL models with a register |
 
 ## Open follow-ups (priority-ordered)
 
@@ -173,9 +174,19 @@ The proof of the claims was first an induction in Yosys. That was slow, missed c
 
 122 of 129 kept modules are proved. The top and `NV_NVDLA_CSC_dl` ran out of time after 45 and 30 minutes, and the other six have a lot of arithmetic (WS6). The top needs to be split, for example by keeping more modules or by proving parts of its registers at a time.
 
-### 14. Half-cycle paths (small)
+### 14. Clock gates that are modelled with a register (safe ones done)
 
-The timer gives a path between opposite clock edges a full period. NVDLA's clock gates are modelled with a register on the falling edge, so its paths to them get twice the time that they have. Either count half a period, or map such a register and its AND to a clock gating cell.
+The timer gives a path between opposite clock edges a full period. NVDLA models its clock gates in `CKLNQD12`, with a register on the falling edge and an AND with the clock. So the paths to them get twice the time that they have. A real clock gate gives them a full period.
+
+Counting half a period would need a second clock edge in the timer, and `flow.blood` takes the delay as the period less the slack in many places. Finding the pattern is better, because the IR has `gate` and `lower.blood` maps it to a clock gating cell. It needs a pass over the whole design, before `see_through` in `map`:
+
+1. **Find it:** `and(clock_level(c), r)`, where `r` is a register on the falling edge of `c` without a reset or enable, `init any`, that nothing else reads.
+2. **Check that it's safe:** the register takes its value at the falling edge, and a clock gate just before the rising edge. So nothing in the enable may change in between. Refuse it if the enable depends on a register on the falling edge or on another clock. An input port can't be checked, so report it.
+3. **Replace the AND** by `clock_level(gate(c, next))`. No port has to change. A clock leaves a module as data, and `Module.inline` cancels an `as_clock` of a `clock_level`. The register then has no reader and goes away.
+
+**State:** done for the gates that are safe, in #42. The rules are in the [mapping reference](../architecture/mapping.md#clock-gates-in-the-rtl), and the effect on NVDLA in the [plan](../plans/larger-designs.md). The first review found a wrong netlist, when the design resets the enable itself, and clock gates that the proof skipped. Both are fixed.
+
+**What's left: an option that trusts the designer's gates,** for the 38 that stay registers in NVDLA. They're behind another clock gate, or their reset comes from another clock. In a chip, `CKLNQD12` would be a clock gating cell anyway. The option can't be the default, because the netlist can differ from the RTL by a clock pulse after a reset. Without it, routing NVDLA at 1000 ps makes no sense, because the slowest of these paths takes 799 ps and has half a period. Yosys needs the same cells, for example with a changed `CKLNQD12`.
 
 ## Critical context
 

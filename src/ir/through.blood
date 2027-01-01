@@ -27,7 +27,7 @@ pub fn Design.see_through(mut d: Design, children_first: Vec<u64>) {
 }
 
 /// Uses other values instead of some. Each of those can be replaced too.
-fn Module.redirect(mut m: Module, instead: Map<u64, u64>) {
+pub fn Module.redirect(mut m: Module, instead: Map<u64, u64>) {
     if instead.is_empty() { return }
     for n in mut m.nodes { n.args = [last_of(instead, a) for a in n.args] }
     for f in mut m.facts { f.args = [last_of(instead, a) for a in f.args] }

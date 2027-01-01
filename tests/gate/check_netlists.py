@@ -87,12 +87,57 @@ def map_report(options: argparse.Namespace, ir: Path, out: Path, *extra: str) ->
     return {line.split()[0]: line.split()[1:] for line in done.stdout.splitlines()}
 
 
+@cache
+def gating_cells(liberty: str) -> dict[str, dict[str, str]]:
+    """The clock gating cells of a library that rest low, with the pins for `clock`, `enable`, `out` and maybe `test`."""
+    out = {}
+    for cell in re.split(r"^\s*cell\s*\(", read(liberty), flags=re.MULTILINE)[1:]:
+        kind = re.search(r"clock_gating_integrated_cell\s*:\s*\"?(\w+)", cell)
+        if not kind or not kind[1].startswith("latch_posedge"):
+            continue
+        pins = {}
+        for pin in re.split(r"^\s*pin\s*\(", cell, flags=re.MULTILINE)[1:]:
+            if role := re.search(r"clock_gate_(clock|enable|test|out)_pin\s*:\s*\"?true", pin):
+                pins[role[1]] = re.match(r"\"?(\w+)", pin)[1]
+        out[re.match(r"\"?(\w+)", cell)[1]] = pins
+    return out
+
+
+@cache
+def flop_clocks(liberty: str) -> dict[str, str]:
+    """The clock pin of each flop in a library."""
+    out = {}
+    for cell in re.split(r"^\s*cell\s*\(", read(liberty), flags=re.MULTILINE)[1:]:
+        if clock := re.search(r"clocked_on\s*:\s*\"?[\s!(]*(\w+)", cell):
+            out[re.match(r"\"?(\w+)", cell)[1]] = clock[1]
+    return out
+
+
+def clock_gate_models(cells: dict[str, dict[str, str]]) -> str:
+    """Models of clock gating cells, which Yosys leaves out. The latch is open while the clock is low."""
+    out = ""
+    for name, pins in cells.items():
+        enables = [pins[role] for role in ("enable", "test") if role in pins]
+        ports = "".join(f"input {p}, " for p in [pins["clock"], *enables])
+        # `show_gates` connects the latch.
+        out += f"module {name}({ports}output {pins['out']}, output reg held);\n"
+        out += f"  always @* if (!{pins['clock']}) held = {' | '.join(enables)};\n"
+        out += f"  assign {pins['out']} = {pins['clock']} & held;\nendmodule\n"
+    return out
+
+
 def cell_models(liberty: list[str], directory: Path) -> str:
-    out = directory / "cells.v"
+    out, gates = directory / "cells.v", directory / "clock_gates.v"
+    gates.write_text("".join(clock_gate_models(gating_cells(f)) for f in liberty))
     # Yosys can't read the cells of macros this way, and they have no function to check.
     cells = [f for f in liberty if not has_macros(f)]
     reads = "; ".join(f"read_liberty -ignore_miss_func -ignore_miss_dir -overwrite {f}" for f in cells)
-    done = run("yosys", "-q", "-p", f"{reads}; write_rtlil {directory / 'cells.il'}; write_verilog -noattr {out}")
+    done = run(
+        "yosys",
+        "-q",
+        "-p",
+        f"{reads}; read_verilog -overwrite {gates}; proc; write_rtlil {directory / 'cells.il'}; write_verilog -noattr {out}",
+    )
     assert done.returncode == 0, done.stderr
     return out.read_text()
 
@@ -237,6 +282,178 @@ def force(verilog: str, claims: Claims) -> str:
     return f"{header}\n{body}"
 
 
+def nodes_of(ir: str) -> dict[str, str]:
+    """What makes each node of a module, by its number."""
+    return dict(re.findall(r"^\s*%(\d+) = (.*)$", ir, re.MULTILINE))
+
+
+def gate_ands(nodes: dict[str, str], gates: Collection[str]) -> dict[str, str]:
+    """The ANDs that model a clock gate with a register in `gates`, and that register, as nodes."""
+    held = {v for v, op in nodes.items() if (reg := re.match(r'reg "([^"]*)"', op)) and reg[1] in gates}
+
+    def source(node: str) -> str:
+        while made := re.match(r"(?:as_clock|clock_level) %(\d+)", nodes[node]):
+            node = made[1]
+        return node
+
+    out = {}
+    for v, op in nodes.items():
+        if not (both := re.match(r"and %(\d+), %(\d+)(?!,)", op)):
+            continue
+        for level, reg in (both.groups(), both.groups()[::-1]):
+            if reg in held and source(level) == source(re.search(r" clock negedge %(\d+)", nodes[reg])[1]):
+                out[v] = reg
+    return out
+
+
+def with_latches(verilog: str, nodes: dict[str, str], ands: dict[str, str]) -> str:
+    """The module that `convert` wrote, with a latch in front of each AND that the mapper replaced by a clock gate.
+
+    A real clock gate takes its enable while the clock is off, and not only at the falling edge. The mapper checks that
+    the enable can't change in between, and the simulation compares it with the RTL.
+    """
+    if not ands:
+        return verilog
+    names = {re.match(r'reg "([^"]*)"', nodes[r])[1]: r for r in ands.values()}
+    # The clock and the enable of each register.
+    parts = {
+        names[name]: (clock, enable)
+        for clock, name, enable in re.findall(r"always @\(negedge (\S+)\) \\(\S+)  <= ([^;]*);", verilog)
+        if name in names
+    }
+    lines = verilog.splitlines()
+    found = 0
+    for k, line in enumerate(lines):
+        made = re.match(r"wire \[0:0\] n\$(\d+)_b = ", line)
+        if not made or made[1] not in ands:
+            continue
+        reg = ands[made[1]]
+        clock, enable = parts[reg]
+        latch = f"\\held$gate{made[1]} "
+        assert line.count(f"n${reg}[0:0]") == 1, line
+        lines[k] = f"reg {latch}; always @* if (!{clock}) {latch} = {enable}; " + line.replace(f"n${reg}[0:0]", latch)
+        found += 1
+    assert found == len(ands), "a clock gate of the IR isn't in the Verilog"
+    return "\n".join(lines) + "\n"
+
+
+def show_gates(ir: str, netlist: str, gates: Collection[str], liberty: list[str]) -> tuple[str, str]:
+    """The netlist with a name for the latch of each clock gate, the same as in `with_latches`, and any problem.
+
+    The proof doesn't compare clocks. So this pairs the clock gates up, by the flops, instances and other clock gates
+    behind them. It finds those that have another clock gate than in `ir`, or that have one on one side only. Every
+    clock gate that's in use has to be paired, because the proof would ignore its enable otherwise.
+    """
+    cells = {cell: pins for f in liberty for cell, pins in gating_cells(f).items()}
+    clock_pins = {cell: pin for f in liberty for cell, pin in flop_clocks(f).items()}
+    nodes = nodes_of(ir)
+    ands = gate_ands(nodes, gates)
+
+    @cache
+    def gates_behind(node: str) -> frozenset[str]:
+        """The last clock gates that a clock of the IR goes through, also if there's logic after them."""
+        out, seen, waiting = set(), set(), [node]
+        while waiting:
+            if (v := waiting.pop()) in seen:
+                continue
+            seen.add(v)
+            if v in ands:
+                out.add(v)
+            elif not re.match(r"(?:reg|mem|inst|input|pin|const) ", nodes[v]):
+                waiting += re.findall(r"%(\d+)", nodes[v])
+        return frozenset(out)
+
+    registers, instances = {}, {}
+    for op in nodes.values():
+        if found := re.match(r'(?:reg|mem) "([^"]*)"', op):
+            clocks = re.findall(r"(?:pos|neg)edge %(\d+)", op)
+            registers[found[1]] = frozenset().union(*map(gates_behind, clocks))
+        elif found := re.match(r'inst "([^"]*)" of "[^"]*" \[(.*?)\]', op):
+            # Only what's a clock in this module, or a gated one that's passed on as data. The proof compares the rest.
+            ports = dict(re.findall(r'"([^"]*)": %(\d+)', found[2]))
+            instances[found[1]] = {
+                p: v for p, v in ports.items() if v in ands or re.match(r"as_clock|input .* clock ", nodes[v])
+            }
+
+    lines = {m[2]: m for m in re.finditer(r"^  (\w+|\\\S+ ) ?(\\\S+) \(.*\);$", netlist, re.MULTILINE)}
+    pins = {name: re.findall(r"\.\\(\S+) \((\\\S+ (?:\[\d+\])?)\)", m[0]) for name, m in lines.items()}
+    flops = {f["instance"]: f["register"] for f in FLOP.finditer(netlist)}
+    # The output of a cell comes last. Flops and instances of the IR end a clock.
+    driver = {p[-1][1]: name for name, p in pins.items() if p and name not in flops and name[1:] not in instances}
+
+    @cache
+    def cells_behind(net: str) -> frozenset[str]:
+        """The same for a net."""
+        out, seen, waiting = set(), set(), [net]
+        while waiting:
+            if (name := driver.get(waiting.pop())) is None or name in seen:
+                continue
+            seen.add(name)
+            if lines[name][1] in cells:
+                out.add(name)
+            else:
+                waiting += [n for _, n in pins[name][:-1]]
+        return frozenset(out)
+
+    def register_of(name: str) -> str:
+        """The register or memory that a flop belongs to. Flops are called `x`, `x[bit]`, `x[word][bit]` or `x[word].part`."""
+        while name not in registers:
+            shorter = re.sub(r"(\[\d+\]|\.\d+)$", "", name)
+            assert shorter != name, f"no register for {name}"
+            name = shorter
+        return name
+
+    # What has to be the same: a description, the clock gates in the netlist and those in the IR.
+    rules = []
+    for name, original in flops.items():
+        original = register_of(original)
+        clock = dict(pins[name])[clock_pins[lines[name][1]]]
+        rules.append((original, cells_behind(clock), registers[original]))
+    for name, ports in instances.items():
+        # It can be called something else if it's never used.
+        have = dict(pins.get(f"\\{name}", []))
+        rules += [(f"{p} of {name}", cells_behind(have[p]), gates_behind(v)) for p, v in ports.items() if p in have]
+    named: dict[str, str] = {}
+    waiting = list({(have, want): (what, have, want) for what, have, want in rules}.values())
+    while waiting:
+        later = []
+        for what, have, want in waiting:
+            if len(have) != len(want):
+                return netlist, f"{what} has {len(have)} clock gates and needs {len(want)}"
+            left = [g for g in have if g not in named]
+            free = want - {named[g] for g in have if g in named}
+            if len(free) != len(left):
+                return netlist, f"{what} has another clock gate"
+            if len(left) == 1:
+                [named[left[0]]] = free
+                clock = dict(pins[left[0]])[cells[lines[left[0]][1]]["clock"]]
+                reg = nodes[ands[named[left[0]]]]
+                before = gates_behind(re.search(r"negedge %(\d+)", reg)[1])
+                later.append((f"the clock gate of {what}", cells_behind(clock), before))
+            elif left:
+                later.append((what, have, want))
+        if len(later) == len(waiting) and later == waiting:
+            break
+        waiting = later
+    if len(set(named.values())) != len(named):
+        return netlist, "two clock gates are the same one in the IR"
+    used = {net for name, p in pins.items() for _, net in (p if name in flops or name[1:] in instances else p[:-1])}
+    for name, m in lines.items():
+        if m[1] in cells and name not in named and pins[name][-1][1] in used:
+            return netlist, f"nothing shows which clock gate {name[1:]} is"
+
+    # The braces keep `break_one` away from the pin.
+    shown, count = re.subn(
+        r"^(  \w+ )(\\\S+)( \()",
+        lambda m: f"{m[0]}.held ({{\\held$gate{named[m[2]]} }}), " if m[2] in named else m[0],
+        netlist,
+        flags=re.MULTILINE,
+    )
+    assert count >= len(named)
+    wires = "".join(f"wire \\held$gate{v} ;\n" for v in named.values())
+    return shown.replace("endmodule", wires + "endmodule"), ""
+
+
 def show_registers(ir: str, netlist: str, notes: str) -> str:
     """The netlist with a wire for each register bit, under the bit's own name, for the proof to match up.
 
@@ -294,12 +511,14 @@ def show_registers(ir: str, netlist: str, notes: str) -> str:
     return f"{header});\n{declared}{body}".replace("endmodule", wires + "endmodule")
 
 
-def power_up(ir: str, netlist: str, models: str) -> str:
-    """Statements that load the power-up values in the IR, which a real flop can't have."""
+def power_up(ir: str, netlist: str, models: str, zeros: Collection[str]) -> str:
+    """Statements that load the power-up values in the IR, which a real flop can't have, and 0 in the registers `zeros`."""
     out = ""
     flops = {f["register"]: f for f in FLOP.finditer(netlist)}
     outputs: dict[tuple[str, str], tuple[str, str]] = {}
-    for _, _, value, bits in states(ir, flops):
+    for name, _, value, bits in states(ir, flops):
+        if name in zeros:
+            value = 0
         for k, bit in enumerate(bits):
             if value is None or bit not in flops:
                 continue
@@ -324,15 +543,19 @@ def prove(
     unread: Iterable[str],
     given: dict[str, str],
     claims: Claims,
+    gates: Collection[str] = (),
 ) -> str:
     """Prove that a module of the netlist does what `ir` does, if `claims` holds.
+
+    The registers in `gates` model clock gates, and the netlist has real ones.
 
     Its outputs in `unread` don't count, and its inputs in `given` always have that value, in Verilog.
     """
     gold, gate = directory / "gold.v", directory / "gate.v"
     # The proof pairs signals by name, and both sides number their nets. An instance can be called `n0` too.
     netlist = re.sub(r"\\n(\d+) (?!\()", r"\\net\1 ", netlist)
-    wanted = convert(ir)
+    nodes = nodes_of(ir) if gates else {}
+    wanted = with_latches(convert(ir), nodes, gate_ands(nodes, gates))
     # The name of a register that's also an output is taken in the netlist, so both sides get another one for it.
     aliases = "".join(
         f"wire {bits} {name}$state = {name} ;\n"
@@ -344,6 +567,10 @@ def prove(
     drop += "".join(
         f"; delete -input {top}/w:{port}; cd {top}; connect -nounset -set {port} {v}; cd .."
         for port, v in given.items()
+    )
+    # The latches of clock gates may only lead to clocks, which the proof ignores. As outputs, they stay.
+    drop += "".join(
+        f"; expose {top}/w:{name}" for name in re.findall(r"^wire \\(held\$gate\d+) ;", netlist, re.MULTILINE)
     )
     # Yosys also matches wires that aren't ports, but only if they have the same name.
     hide = "".join(f"; cd {top}; rename {port} {port}$unread; cd .." for port in unread)
@@ -547,6 +774,12 @@ def paths_of(ir: str, kept: Collection[str], top: str) -> dict[str, list[str]]:
     return out
 
 
+def names_in(ir: str, registers: list[tuple[str, str]], top: str) -> list[str]:
+    """What registers are called in `top` once all is inlined into it, given each one's name and module."""
+    paths = paths_of(ir, {module for _, module in registers}, top)
+    return [path + name for name, module in registers for path in paths[module]]
+
+
 def split_modules(text: str) -> dict[str, str]:
     """The modules of an IR file or of a netlist, by name."""
     found = re.finditer(r'^module (?:"([^"]*)"|\\(\S+) ).*?^(?:}|endmodule)\n', text, re.MULTILINE | re.DOTALL)
@@ -681,6 +914,7 @@ def prove_modules(
     seconds: int,
     breaks: int,
     claims: dict[str, Claims],
+    gates: dict[str, set[str]],
 ) -> tuple[str, list[str]]:
     """Prove each module of the netlist by itself, with the other modules that it uses as black boxes.
 
@@ -702,9 +936,8 @@ def prove_modules(
         own = Path(tempfile.mkdtemp(dir=directory))
         used = "".join(stubs[c] for c in sorted(instance_cells(parts[name]) & stubs.keys()))
         shown = show_registers(parts[name], text, notes)
-        return prove(
-            boxes + used, parts[name], shown, models, name, own, seconds, unread[name], given[name], claims[name]
-        )
+        more = (unread[name], given[name], claims[name], gates[name])
+        return prove(boxes + used, parts[name], shown, models, name, own, seconds, *more)
 
     with ThreadPoolExecutor(4) as pool:
         problems = dict(zip(netlist, pool.map(one, netlist, netlist.values()), strict=True))
@@ -770,12 +1003,21 @@ def check_claims(
 
 
 def simulate_netlist(
-    rtl: Path, ir: str, parts: dict[str, str], netlist: dict[str, str], models: str, directory: Path
+    rtl: Path,
+    ir: str,
+    parts: dict[str, str],
+    netlist: dict[str, str],
+    models: str,
+    directory: Path,
+    modelled: list[tuple[str, str]],
 ) -> str:
     *children, top = netlist
     # The RTL has a model of each instance. The one from Liberty is empty.
     cells = used_models(models, "".join(netlist.values()), instance_cells(ir))
-    started = {n: t.replace("endmodule", power_up(parts[n], t, cells) + "endmodule") for n, t in netlist.items()}
+    started = {
+        n: t.replace("endmodule", power_up(parts[n], t, cells, names_in(ir, modelled, n)) + "endmodule")
+        for n, t in netlist.items()
+    }
     started[top] = started[top].replace(f"module \\{top} (", "module gate (", 1)
     renamed = "".join(started.values())
     # The RTL has modules with these names too.
@@ -786,7 +1028,7 @@ def simulate_netlist(
             renamed,
             flags=re.MULTILINE,
         )
-    return simulate(rtl, top, parts[top], directory, netlist=cells + renamed)
+    return simulate(rtl, top, parts[top], directory, netlist=cells + renamed, clock_gates=names_in(ir, modelled, top))
 
 
 def check(options: argparse.Namespace, models: str, ir: str, rtl: Path | None) -> str:
@@ -804,13 +1046,36 @@ def check(options: argparse.Namespace, models: str, ir: str, rtl: Path | None) -
             print(f"{', '.join(netlist)}: no modules kept", flush=True)
         parts = flattened(options.synth, ir, netlist.keys(), directory)
         boxes = ""
+        # The registers that became clock gates, and the module that each one is in.
+        replaced = re.findall(r"note: a clock gate is used for (\S+) in (\S+)$", mapped.stderr, re.MULTILINE)
+        # With those that stay registers.
+        modelled = re.findall(r"note: (\S+) in (\S+) looks like it models a clock gate", mapped.stderr)
+        modelled += replaced
         if rtl:
             boxes = black_boxes(rtl.read_text())
-            if problem := simulate_netlist(rtl, ir, parts, netlist, models, directory):
+            if problem := simulate_netlist(rtl, ir, parts, netlist, models, directory, modelled):
                 return problem
         claims = {name: claims_of(part, mapped.stderr) for name, part in parts.items()}
+        gates = {}
+        for name, part in parts.items():
+            # A register is in one kept module only, but the paths go into the others too.
+            gates[name] = set(re.findall(r'= reg "([^"]*)"', part)).intersection(names_in(ir, replaced, name))
+        for name in parts:
+            if gates[name]:
+                netlist[name], problem = show_gates(parts[name], netlist[name], gates[name], options.liberty)
+                if problem:
+                    return f"{name}: {problem}"
         wrong, slow = prove_modules(
-            boxes, parts, netlist, mapped.stderr, options.cells, directory, options.seconds, options.breaks, claims
+            boxes,
+            parts,
+            netlist,
+            mapped.stderr,
+            options.cells,
+            directory,
+            options.seconds,
+            options.breaks,
+            claims,
+            gates,
         )
         if any(claims.values()):
             more, more_slow = check_claims(options, boxes, ir, parts, netlist, claims, directory)

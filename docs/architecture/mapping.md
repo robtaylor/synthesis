@@ -59,7 +59,20 @@ An OR of two opposite shifts whose amounts add up to the width becomes one rotat
 
 Each AND records who asked for it only once something uses the result, because `Selects` tries conditions that it may not need.
 
-A register that needs a flop the library lacks can store its inverse, use the other clock edge through an inverter, or tie off controls it doesn't need. Enabled clocks become clock-gate cells. The edge of the registers behind a gate decides which kind, and a gate used on both edges is an error.
+A register that needs a flop the library lacks can store its inverse, use the other clock edge through an inverter, or tie off controls it doesn't need. Enabled clocks become clock-gate cells. A gated clock rests low, whichever edge is used behind it.
+
+## Clock gates in the RTL
+
+Some designs model a clock gate with a register on the falling edge and an AND with the clock. NVDLA does. `clock_gates.blood` uses a clock gating cell of the library instead, because that gives the enable a full period and the register only half of one. The timer doesn't know about the half.
+
+The register takes its value at the falling edge, but a real clock gate follows its enable for as long as the clock is low. So the enable may not change in that time:
+
+- **Registers in the enable** have to use the rising edge of the same clock, or of one that's gated from it.
+- **If a register in the enable has an asynchronous reset,** the same goes for what makes that reset.
+- **If the design makes the clock,** such as with another clock gate, it can stay low for long. Then inputs and asynchronous resets aren't allowed in the enable either.
+- **If the clock is a port,** inputs and resets are allowed, but have to keep still while it's low. The proof and the simulation assume that.
+
+The mapper decides for each use, and prints a note with the reason if the register stays. It inlines the modules that hand out such a clock, which it would do anyway. Without a clock gating cell that has a latch, for example with `--dont-use 'ICG*'`, nothing changes.
 
 ## Choosing RAM macros
 
@@ -353,12 +366,12 @@ synth map [--abc PROGRAM] [--period PS] [--dont-use NAMES] [--work DIR] [--cache
 
 ## Tests
 
-`src/gate/gate_tests.blood` checks adders and sums of products against integer arithmetic, nested selects against choosing one at a time, graph files, clock-gate edges, origin recovery on a small example, and that modules time the same linked as described to a parent. The scripts in `tests/gate/` need Liberty files, the importer, ABC and Yosys:
+`src/gate/gate_tests.blood` checks adders and sums of products against integer arithmetic, nested selects against choosing one at a time, graph files, clock gates, origin recovery on a small example, and that modules time the same linked as described to a parent. The scripts in `tests/gate/` need Liberty files, the importer, ABC and Yosys:
 
 - `check_netlists.py` simulates each netlist next to its RTL, and has Yosys prove it equivalent to the IR. Its cell models come from Yosys's own reading of the library. A proof that takes over 40 seconds counts as simulated only.
   With one of the `--keep` options in `--map`, it simulates the whole netlist, and proves each kept module by itself with the modules in it as black boxes. A module only has to be right in this design. An output that nothing connects doesn't count, and an input that gets the same constant in every use has that value. The proof of the parent shows that it does.
   Registers that are left out `as used here` take one more proof. The proof of their module assumes the values that the mapper claims. `prove_claims` then checks the claims on the flat design. Every register gets any value there, except for those that are claimed to be constant. A claim that contradicts a power-up value fails. After one clock, those have to be the same again, and the value of an unread one can't change an output, a clock, a reset or what another register loads. That's one combinational check for ABC, and nearly all of it is the same logic on both sides. For `ibex_core` it takes seconds, where an induction in Yosys didn't finish in 250.
-  Yosys ignores which clock a register has, so the proof of a module doesn't notice a wrong one. The simulation does.
+  Yosys ignores which clock a register has, so the proof of a module doesn't notice a wrong one. The simulation does. Clock gates that replace a register are an exception. `show_gates` pairs each one with its AND in the IR, by what it clocks, and the proof compares their latches. One that can't be paired is an error. The proof takes the mapper's word that the enable keeps still while the clock is low, so only the simulation tests that.
   `--ir` proves designs that come as IR, without a simulation, and `--seconds` gives each proof more time. With `--must-finish`, a proof that runs out of time is an error. CI uses that, with 300 seconds.
   `--break N` tests the proof itself. It inverts one input of a gate, N times for each module, and the proof has to fail. It also adds N wrong claims about registers. Run it after any change to how the proof is set up. While the proof of single modules was written, one such change let 6 of 11 wrong netlists pass, and every correct design still passed too.
   Yosys pairs registers by name. Most ASAP7 flops only have an inverted output, so `show_registers` leads the cells that read it through the paired signal. Before it did, `gemm_layer` couldn't be proved in 500 seconds, because nearly every point needed the induction over the whole module.

@@ -714,7 +714,7 @@ priv fn Kit.alone(kit: Kit, m: synth.ir.Module, controls: Set<str>) -> Alone {
     if !m.nodes.any({ n => n.op.is_input() }) || m.outputs.is_empty() { return .Not("it has no inputs or no outputs") }
     // One that can't be measured is inlined. If something is wrong with it, that shows later.
     let low = try { lower(build_memories(m, Map.new())?, kit.model, Style.plain(), Idle.new())? } catch { MapError { .. } | synth.ir.Loop { .. } => return .Not("it can't be mapped on its own") }
-    // The parent has to know which edge to gate a clock for.
+    // Its clock port is timed on one edge.
     if low.clock_edges.values().any({ x => x.0 && x.1 }) { return .Not("it uses a clock on both edges") }
     let ands: u64 = 0
     for v in 1..low.graph.len() { if low.graph.is_and(v) { ands += 1 } }
@@ -955,9 +955,15 @@ priv fn Kit.map_all(mut kit: Kit, mut d: synth.ir.Design, original: synth.ir.Des
 
 /// Maps a checked design. `MapError` names a node of the only module that `d` has left by then. Each description is a module that does what the RAM macro of its name does.
 pub fn map(mut d: synth.ir.Design, move model: synth.tech.Model, move options: Options, descriptions: Vec<synth.ir.Module>) -> Result needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { MapError, FormatError, synth.ir.Loop, std.sys.IoError } {
+    let warnings: Vec<str> = []
+    if clock_gates(model) is .Some(_) {
+        let found = d.find_clock_gates() catch { synth.ir.NotOne { message } => fail MapError { node: .None, message } }
+        options.plan.wanted = [options.plan.wanted[k] for k in 0..found.is_gone.len() if !found.is_gone[k]]
+        warnings.append_cloned(found.notes)
+    }
+    let hierarchy = d.hierarchy() catch { synth.ir.Recursion { module } => fail MapError { node: .None, message: "module ${d.modules[module].name} contains itself" } }
     let original = d.clone()
     d.flatten_top() catch { synth.ir.NotOne { message } => fail MapError { node: .None, message } }
-    let hierarchy = original.hierarchy() catch { synth.ir.Recursion { .. } => fail MapError { node: .None, message: "internal error: recursion" } }
     let rams: Vec<RamMacro> = []
     for x in descriptions { rams.push(describe(x, model)?) }
     let gates = Gates.new(model)?
@@ -975,7 +981,6 @@ pub fn map(mut d: synth.ir.Design, move model: synth.tech.Model, move options: O
         let chosen = use_rams(d.modules[0], kit.model, rams)
         kit.idle = find_idle_everywhere(build_memories(chosen.module, chosen.refused)?, kit.model, places)?
     }
-    let warnings: Vec<str> = []
     let notes: Vec<str> = []
     let found = kit.map_all(mut d, original, hierarchy, rams, mut notes)?
     if found is .None {

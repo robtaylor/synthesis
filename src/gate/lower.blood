@@ -39,8 +39,6 @@ pub struct Gated {
     pub node: u64
     pub clock: u64
     pub enable: u64
-    /// Whether it clocks falling-edge registers, so it has to rest high.
-    pub is_negedge: bool
 }
 
 pub struct PortOut {
@@ -643,7 +641,7 @@ priv fn Lowerer.lower_plain(mut l: Lowerer, i: u64, op: synth.ir.Plain) -> Vec<u
         }
         .Read => fail MapError { node: .Some(i), message: "internal error: a memory is left" }
         .Gate => {
-            l.out.gates.push(Gated { node: i, clock: args[0], enable: l.export(l.values[args[1]][0]), is_negedge: false })
+            l.out.gates.push(Gated { node: i, clock: args[0], enable: l.export(l.values[args[1]][0]) })
             []
         }
         .ClockMux => fail MapError { node: .Some(i), message: "choosing between clocks isn't supported yet" }
@@ -710,9 +708,8 @@ priv fn Lowerer.finish_register(mut l: Lowerer, first: u64, end: u64) {
     }
 }
 
-/// Works out which edge each clock gate is for, from the registers and instances behind it. Other gates can be in between.
-priv fn Lowerer.find_gate_edges(mut l: Lowerer, model: synth.tech.Model, instances: Vec<Matched>) fails { MapError } {
-    let edges: Map<u64, bool> = Map.new()
+/// Works out on which edges each clock is used, by registers and instances, also through clock gates.
+priv fn Lowerer.find_clock_edges(mut l: Lowerer, model: synth.tech.Model, instances: Vec<Matched>) {
     let uses: Vec<(u64, bool)> = []
     for r in l.out.registers { if l.module.nodes[r.node].op is .Reg(reg) { uses.push((r.clock, reg.negedge)) } }
     for x in instances {
@@ -726,15 +723,9 @@ priv fn Lowerer.find_gate_edges(mut l: Lowerer, model: synth.tech.Model, instanc
         let (clock, is_negedge) = uses[at]
         at += 1
         let (rises, falls) = l.out.clock_edges.lookup(clock) ?? (false, false)
+        if if is_negedge { falls } else { rises } { continue }
         l.out.clock_edges.insert(clock, (rises || !is_negedge, falls || is_negedge))
-        let .Some(k) = l.out.gates.find_index { g => g.node == clock } else { continue }
-        if edges.lookup(clock) is .Some(known) {
-            if known != is_negedge { fail MapError { node: .Some(clock), message: "this gated clock is used on both edges, and a clock gate only suits one" } }
-            continue
-        }
-        edges.insert(clock, is_negedge)
-        l.out.gates[k].is_negedge = is_negedge
-        uses.push((l.out.gates[k].clock, is_negedge))
+        if l.module.nodes[clock].op is .Plain(.Gate) { uses.push((l.module.nodes[clock].args[0], is_negedge)) }
     }
 }
 
@@ -806,7 +797,7 @@ pub fn lower(m: synth.ir.Module, model: synth.tech.Model, style: Style, idle: Id
         }
         l.values[i] = move value
     }
-    l.find_gate_edges(model, instances)?
+    l.find_clock_edges(model, instances)
     let k: u64 = 0
     while k < l.out.registers.len() {
         let node = l.out.registers[k].node

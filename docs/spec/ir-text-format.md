@@ -96,7 +96,7 @@ A clock isn't data. Arithmetic, bitwise and select operations reject it, so no o
 
 | Operation | Result | Meaning |
 |---|---|---|
-| `gate c, en` | `clock` | `c` passes while `en` is 1, without glitches. `en` is sampled while `c` is inactive |
+| `gate c, en` | `clock` | `c` passes while `en` is 1, without glitches. Otherwise the result is low. `en` is sampled while `c` is low |
 | `clkmux sel, c0, c1` | `clock` | Chooses between two clocks |
 | `as_clock x` | `clock` | Uses a data bit as a clock, such as the output of a divider register |
 | `clock_level c` | `u1` | Reads a clock as data. Always reported to the user |
