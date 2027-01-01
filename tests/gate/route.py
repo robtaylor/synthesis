@@ -1,7 +1,7 @@
 """Place and route netlists from compare_yosys.py with OpenROAD-flow-scripts, and compare the results.
 
     python3 tests/gate/route.py DIRECTORY [--runs 5] [--jobs 3] [--platform asap7] [--utilization 50]
-        [--equal-speed] [--flow DIR] [--global-only]
+        [--equal-speed] [--flow DIR] [--global-only] [--asynchronous]
 
 DIRECTORY is what compare_yosys.py got as `--keep`. The flow runs in Docker, or without it with --flow. Each netlist is routed several
 times with different random seeds, because a single run is noisy. For Yosys, each run takes another of its
@@ -89,19 +89,24 @@ def summarize(
     }
 
 
-def constraints(platform: Platform, summary: dict, period: float, latency: float) -> str:
-    clocks = summary["clocks"]
+def constraints(platform: Platform, summary: dict, period: float, latency: float, asynchronous: bool) -> str:
+    # Ports that share a clock are timed as synchronous, and the flow then repairs hold times between them.
+    ports = summary["clocks"]
+    clocks = [[port] for port in ports] if asynchronous else [ports] if ports else []
     load = summary["load"]
     if platform.capacitance != 1:
         load = f"{float(load) / platform.capacitance:.6g}"
     lines = [f"create_clock -name io -period {period}", f"set_clock_latency {latency} [get_clocks io]"]
     inputs = "[all_inputs]"
-    if clocks:
+    for number, group in enumerate(clocks):
         lines += [
-            f"create_clock -name c -period {period} [get_ports {{{' '.join(clocks)}}}]",
-            f"set_clock_latency {latency} [get_clocks c]",
+            f"create_clock -name c{number or ''} -period {period} [get_ports {{{' '.join(group)}}}]",
+            f"set_clock_latency {latency} [get_clocks c{number or ''}]",
         ]
         inputs = "[all_inputs -no_clocks]"
+    if len(clocks) > 1:
+        groups = " ".join(f"-group c{number or ''}" for number in range(len(clocks)))
+        lines.append(f"set_clock_groups -asynchronous {groups}")
     return "\n".join(
         [
             *lines,
@@ -191,7 +196,9 @@ export GPL_RANDOM_SEED = {seed}
 export GRT_SEED = {seed}
 export OR_SEED = {seed}
 {platform.settings}{views if macros else ""}{"export SKIP_DETAILED_ROUTE = 1" if options.global_only else ""}""",
-        "constraint.sdc": constraints(platform, summary, period, options.latency or platform.latency),
+        "constraint.sdc": constraints(
+            platform, summary, period, options.latency or platform.latency, options.asynchronous
+        ),
         "netlist.v": (design / netlists[seed % len(netlists)]).read_text(),
     }
     inputs |= {view.name: view.read_text() for f in own for view in (f, f.with_suffix(".lef"))}
@@ -222,7 +229,7 @@ export OR_SEED = {seed}
     if platform.counts_fill:
         area -= metrics["finish__design__instance__area__class:other"]
     # Between registers, the real clock tree counts at both ends, so the assumed latency makes no difference.
-    fastest = metrics.get("finish__timing__fmax__clock:c")
+    fastest = min((v for k, v in metrics.items() if re.fullmatch(r"finish__timing__fmax__clock:c\d*", k)), default=0)
     return {"delay": period - slack, "area": area, "inside": 1e12 / fastest if fastest else 0.0}
 
 
@@ -250,6 +257,11 @@ def add_options(parser: argparse.ArgumentParser) -> None:
         "--latency",
         type=float,
         help="how long the clock takes to the registers. Large designs need more than the default",
+    )
+    parser.add_argument(
+        "--asynchronous",
+        action="store_true",
+        help="the clock ports have nothing to do with each other, so don't time paths between them",
     )
     parser.add_argument(
         "--global-only",
