@@ -192,8 +192,8 @@ Counting half a period would need a second clock edge in the timer, and `flow.bl
 
 1. Map NVDLA with `--clock-gates trust` (`zsh $S/mem/nvt.sh tg1` in the scratchpad, started on 2027-01-01, notes in `mem/nvtg1.err`). There should be no slow path to a falling edge any more.
 2. Put the numbers in the [plan](../plans/larger-designs.md), push, open #43 and merge it once CI is green.
-3. Run Yosys on NVDLA again with a clock gating cell inside `CKLNQD12`, and a black box for that cell (`$S/nvyosys/run.sh`, then `abc.py` and `sta.py`). Use the same cells for both tools, without `ICG*` in `--dont-use` or only for this cell.
-4. Route both. `route.py` has no support for the made-up RAMs yet: it needs a LEF for each of the three. Docker has 8 cores and 14.6 GB, and the Gemmini arrays took 54 to 97 minutes. One with 940,016 cells ran out of memory, and NVDLA has about 790,000.
+3. Run Yosys on NVDLA again with a clock gating cell inside `CKLNQD12`. That's in `$S/nvyosys/gated` (`run.sh`, then `abc.py`), started on 2027-01-01. The old result without one is in `$S/nvyosys`.
+4. Route both. `route.py` now takes macros that bring a LEF, which has to be next to the Liberty file with the same name. `$S/nvdla/ram/lef.py` made `rams.lef` for the three made-up RAMs. Neither is tested yet: route a small design with one of those RAMs first. Docker has 8 cores and 14.6 GB, and the Gemmini arrays took 54 to 97 minutes. One with 940,016 cells ran out of memory, and NVDLA has about 790,000.
 
 **The proof of NVDLA with the safe clock gates** (#42): 136 of 137 modules are proved and none is wrong, with one still running. The top and seven other slow modules were left out.
 
