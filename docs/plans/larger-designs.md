@@ -212,6 +212,8 @@ Compared with Yosys and ABC on the same day, with one run each, the same cells a
   | Of that, logic | 46,264 | 49,384 |
   | Of that, registers and clock gates | 45,612 | 45,472 |
 
+  Routing uses fewer kinds of cells, because OpenROAD-flow-scripts avoids some. With those left out for both tools, ours gets 999 ps with an area of 193,104, and Yosys 1315 ps with 196,840. These are the netlists to route. Neither number changes when the two clocks of the design, which are asynchronous, are timed apart.
+
 - **The proof with the safe clock gates:** 136 of 137 modules are proved and none is wrong. `NV_NVDLA_CMAC_core` ran out of time after 25 minutes. The top and seven others that are slow weren't tried. With `--clock-gates trust`, every clock gate has been paired with the one in the RTL, but the modules haven't been proved again.
 - **Resets:** Yosys leaves three reset nets with up to 18,602 loads without buffers, because place and route adds them. Paths through them are left out for Yosys.
 
