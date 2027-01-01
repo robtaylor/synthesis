@@ -15,7 +15,7 @@ import signal
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from pathlib import Path
@@ -184,7 +184,8 @@ def whole_arrays(ir: str, descending: bool) -> str:
     return out
 
 
-def simulate(rtl: Path, top: str, ir: str, directory: Path, steps: int = 20000, netlist: str = "") -> str:
+def simulate(rtl: Path, top: str, ir: str, directory: Path, steps: int = 20000, netlist: str = "",
+             clock_gates: Collection[str] = ()) -> str:
     """Change one input at a time, clocks and resets included, and compare the outputs.
 
     Only bits that are known on both sides count, because RTL turns an X into a known value when it
@@ -192,11 +193,15 @@ def simulate(rtl: Path, top: str, ir: str, directory: Path, steps: int = 20000, 
     compared at least once.
 
     With `netlist`, that is what's compared with the RTL. It has the ports of the IR and is called `gate`.
+
+    The registers in `clock_gates` model clock gates. They start at 0, because Verilog takes a clock that becomes known
+    for an edge. And only clocks change while a clock is low, because a real clock gate would let that through.
     """
     gate = convert(ir, "gate")
     kinds = dict(re.findall(r'^\s*%\d+ = input "(\w+)" (clock|reset \w+)', ir, re.M))
     ports = re.findall(r"(input|output)(?: reg)? \[(\d+):0\] \\(\w+) ", gate.splitlines()[0])
     declare, change, compare, finish, pulse = [], [], [], [], []
+    clocks = [name for name, kind in kinds.items() if kind == "clock"]
     for direction, high, name in ports:
         if direction == "output":
             declare.append(f"wire [{high}:0] {name}, {name}_ir;")
@@ -219,7 +224,8 @@ def simulate(rtl: Path, top: str, ir: str, directory: Path, steps: int = 20000, 
             released = int(not kind.endswith("high"))
             pulse += [f"{name} = {released};", "#1;", f"{name} = {1 - released};", "#1;"]
             value = f"($urandom % 8 == 0) == {int(kind.endswith('high'))}"
-        change += [f"{name} = {value};"] * (4 if kind == "clock" else 1)
+        when = "" if kind == "clock" or not clock_gates else f"if ({' && '.join(clocks)}) "
+        change += [f"{when}{name} = {value};"] * (4 if kind == "clock" else 1)
     names = [(direction, name) for direction, _, name in ports]
     newline = "\n"
     bench = f"""module bench;
@@ -227,6 +233,7 @@ integer bench_step, bench_bit;
 {newline.join(declare)}
 {top} rtl({", ".join(f".{n}({n})" for _, n in names)});
 gate ir({", ".join(f".{n}({n}{'_ir' if d == 'output' else ''})" for d, n in names)});
+{newline.join(f"initial rtl.{name} = 0;" for name in clock_gates)}
 initial begin
   #1;
 {newline.join(pulse if netlist else [])}

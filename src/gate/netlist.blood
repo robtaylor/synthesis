@@ -257,12 +257,14 @@ pub fn assemble(module: synth.ir.Module, low: Lowered, gates: Gates, mapped: Map
             is_inverted: low.kinds[r.kind].is_inverted
         })
     }
+    let first_gate = out.families.len()
+    if !low.gates.is_empty() {
+        out.families.push(clock_gates(model) ?? (fail MapError { node: .Some(low.gates[0].node), message: "the library has no clock gate for this" }))
+    }
     for k in 0..low.gates.len() {
         let g = low.gates[k]
-        let family = clock_gates(model, g.is_negedge) ?? (fail MapError { node: .Some(g.node), message: "the library has no clock gate for this" })
         let inputs: Vec<u64> = [clock_for(clocks, g.clock)?, net_for(net_of, mapped.outputs[g.enable])?]
-        out.instances.push(Instance.unnamed(out.families.len(), 0, move inputs, gated[k], [g.node]))
-        out.families.push(move family)
+        out.instances.push(Instance.unnamed(first_gate, 0, move inputs, gated[k], [g.node]))
     }
     for x in low.instances {
         let nets: Vec<Option<u64>> = []
@@ -308,12 +310,12 @@ priv fn Mapped.sources(m: Mapped, x: MappedGate, mut marks: Vec<u64>, mark: u64)
     out
 }
 
-/// Clock gates for registers on one edge, smallest first.
-priv fn clock_gates(m: synth.tech.Model, is_negedge: bool) -> Option<Family> {
+/// Clock gates that rest low, smallest first.
+pub fn clock_gates(m: synth.tech.Model) -> Option<Family> {
     let ranked: Vec<(f64, u64)> = []
     for i in 0..m.library.cells.len() {
         let c = m.library.cells[i]
-        if c.role is .ClockGate(g) && g.is_negedge == is_negedge && !c.dont_use { ranked.push((c.area, i)) }
+        if c.role is .ClockGate(g) && !g.is_negedge && !c.dont_use { ranked.push((c.area, i)) }
     }
     if ranked.is_empty() { return .None }
     ranked.sort()

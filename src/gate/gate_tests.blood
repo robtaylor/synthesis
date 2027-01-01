@@ -184,27 +184,21 @@ const FLOPS: str = r#"library (tiny) {
     pin (D) { direction : input; } pin (C) { direction : input; } pin (R) { direction : input; } pin (Q) { direction : output; function : "IQ"; } }
 }"#
 
-/// Whether each clock gate is for falling edges, or the message if it's refused.
-priv fn gate_edges(first: str, second: str) -> str fails { synth.ir.SyntaxError, synth.tech.LibertyError, synth.ir.Loop } {
+/// Whether the clock in front of two gates is used on its rising edge and on its falling edge.
+priv fn edges_through_gates(first: str, second: str) -> (bool, bool) fails { synth.ir.SyntaxError, synth.tech.LibertyError, MapError, synth.ir.Loop } {
     let d = synth.ir.read(GATED.replace("FIRST", first).replace("SECOND", second))?
     assert !synth.ir.has_errors(synth.ir.check(mut d))
     let library = synth.tech.Library.new()
     library.add(FLOPS)?
-    try {
-        let low = lower(d.modules[0], synth.tech.Model.new(move library), Style.plain(), Idle.new())?
-        // The port is used on the same edges as what's behind the gates.
-        assert low.clock_edges.lookup(0) == .Some((first == "posedge", first == "negedge"))
-        std.text.join(["${g.is_negedge}" for g in low.gates], " ")
-    } catch {
-        MapError { message, .. } => message.clone()
-        synth.ir.Loop { nodes } => fail synth.ir.Loop { nodes }
-    }
+    let low = lower(d.modules[0], synth.tech.Model.new(move library), Style.plain(), Idle.new())?
+    assert low.gates.len() == 2
+    low.clock_edges.lookup(0) ?? (false, false)
 }
 
-test "a clock gate suits the edge of the registers behind it, through other gates too" {
-    assert gate_edges("posedge", "posedge")? == "false false"
-    assert gate_edges("negedge", "negedge")? == "true true"
-    assert gate_edges("negedge", "posedge")?.contains("both edges")
+test "a clock is used on the edges of what's behind its gates" {
+    assert edges_through_gates("posedge", "posedge")? == (true, false)
+    assert edges_through_gates("negedge", "negedge")? == (false, true)
+    assert edges_through_gates("negedge", "posedge")? == (true, true)
 }
 
 test "registers that are constant, or the same as others, are left out" {
@@ -398,7 +392,7 @@ const RAM: str = r#"library (macros) {
     PARTS }
 }"#
 
-/// How a RAM with the given parts lowers: whether the gate in front of it is for falling edges and any warnings, or the error.
+/// How a RAM with the given parts lowers: whether its clock is used on the falling edge and any warnings, or the error.
 priv fn use_ram(instance: str, library_edits: Vec<(str, str)>) -> str fails { synth.ir.SyntaxError, synth.tech.LibertyError, synth.ir.Loop } {
     let text = RAM.clone()
     for e in library_edits { text = text.replace(e.0, e.1) }
@@ -426,7 +420,7 @@ output "x" %6 !0
     let m = d.modules[0]
     try {
         let low = lower(m, model, Style.plain(), Idle.new())?
-        let out = ["${g.is_negedge}" for g in low.gates]
+        let out: Vec<str> = ["${(low.clock_edges.lookup(0) ?? (false, false)).1}"]
         for x in match_instances(m, model)? { for w in x.untimed(d, m, model) { out.push(w.clone()) } }
         std.text.join(out, " ")
     } catch {
@@ -1013,4 +1007,62 @@ test "a cache keeps a result for exactly what it was made from" {
         let other = Cache.open("$dir/results", "$dir/abc")?
         assert other.key([std.bytes.of_str("logic"), std.bytes.of_str("&nf")]) != key
     }
+}
+
+/// A register `held` on the falling edge of CLOCK and an AND, with ENABLE. A second one is in front of the clock `inner`.
+const MODELLED: str = r#"ir 0
+file 0 "a.sv"
+src 0 = 0:1.1-1.9
+module "m" {
+%0 = input "clk" clock !0
+%1 = input "en" u1 !0
+%2 = input "other" clock !0
+%3 = input "reset" reset low !0
+%4 = reg "outer" u1 clock negedge %0 next %1 init any !0
+%5 = clock_level %0 !0
+%6 = and %5, %4 !0
+%7 = as_clock %6 !0
+%8 = reg "same" u1 clock posedge %0 next %1 init any !0
+%9 = reg "inner" u1 clock posedge %7 next %1 init any !0
+%10 = reg "late" u1 clock negedge %0 next %1 init any !0
+%11 = reg "foreign" u1 clock posedge %2 next %1 init any !0
+%12 = reg "cleared" u1 clock posedge %7 next %1 reset async %3 to 0 init any !0
+%18 = reg "clear" u1 clock negedge %0 next %1 init any !0
+%19 = as_reset low %18 !0
+%20 = reg "self_cleared" u1 clock posedge %0 next %1 reset async %19 to 0 init any !0
+%13 = reg "held" u1 clock negedge CLOCK next ENABLE init any !0
+%14 = clock_level CLOCK !0
+%15 = and %13, %14 !0
+%16 = as_clock %15 !0
+%17 = reg "out" u1 clock posedge %16 next %1 init any !0
+output "q" %17 !0
+}
+"#
+
+/// Whether `held` becomes a clock gate, and the note about it.
+priv fn gate_for(clock: str, enable: str) -> (bool, str) fails { synth.ir.SyntaxError, synth.ir.NotOne } {
+    let d = synth.ir.read(MODELLED.replace("CLOCK", clock).replace("ENABLE", enable))?
+    assert !synth.ir.has_errors(synth.ir.check(mut d))
+    let found = d.find_clock_gates()?
+    assert !synth.ir.has_errors(synth.ir.check(mut d))
+    let note = found.notes.find { n => n.contains("held") } ?? "none"
+    let stays = d.modules[0].nodes.any({ n => n.op is .Reg(reg) && reg.name == "held" })
+    // The one in front is always safe, because its clock is a port.
+    assert !d.modules[0].nodes.any({ n => n.op is .Reg(reg) && reg.name == "outer" })
+    (!stays, note)
+}
+
+test "a register that models a clock gate is only replaced if its enable can't change while the clock is low" {
+    // The clock is a port. The register on the gated clock changes with it.
+    for enable in ["%1", "%8", "%9", "%12"] { assert gate_for("%0", enable)?.0 }
+    let late = gate_for("%0", "%10")?
+    assert !late.0 && late.1.contains("changes on the falling edge")
+    // Its reset comes from a register on the falling edge.
+    assert gate_for("%0", "%20")?.1.contains("it depends on clear")
+    let foreign = gate_for("%0", "%11")?
+    assert !foreign.0 && foreign.1.contains("it depends on foreign")
+
+    // The clock comes from another clock gate, so it can stay low for long.
+    assert gate_for("%7", "%9")?.0
+    for enable in ["%1", "%8", "%12"] { assert !gate_for("%7", enable)?.0 }
 }

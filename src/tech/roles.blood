@@ -226,6 +226,8 @@ priv fn Cell.storage(c: Cell, s: State) -> Role fails { LibertyError } {
 }
 
 priv fn Cell.clock_gate(c: Cell) -> Role {
+    // Without a latch, the enable would have to keep still while the clock is active too.
+    if !c.clock_gate.starts_with("latch_") { return .Unknown("it's a clock gate without a latch") }
     let pin_for = [c.pins.find_index { p => p.gate_use == u } for u in [GateUse.Clock, GateUse.Enable, GateUse.Output, GateUse.Test]]
     match (pin_for[0], pin_for[1], pin_for[2]) {
         (.Some(clock), .Some(enable), .Some(output)) => .ClockGate(ClockGate {

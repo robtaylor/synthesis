@@ -1,0 +1,179 @@
+/// Finds clock gates that are modelled with a register on the falling edge and an AND with the clock.
+namespace synth.gate
+
+/// An AND of a clock and a register on its falling edge.
+@derive(Copy)
+priv struct Modelled {
+    clock: u64
+    register: u64
+}
+
+/// The clock gate that node `i` models, if it does.
+priv fn synth.ir.Module.modelled_gate(m: synth.ir.Module, i: u64) -> Option<Modelled> {
+    if !(m.nodes[i].op is .Plain(.And)) || m.nodes[i].args.len() != 2 { return .None }
+    for k in 0..2u64 {
+        let (level, r) = (m.nodes[i].args[k], m.nodes[i].args[1 - k])
+        let .Reg(reg) = m.nodes[r].op else { continue }
+        if !reg.negedge || reg.is_sync || reg.reset is .Some(_) || reg.init is .Some(_) || m.nodes[r].enable() is .Some(_) { continue }
+        if m.nodes[r].ty.width() != 1 { continue }
+        let clock = m.nodes[r].clock()
+        // The level of a clock that's made from data can be used directly.
+        let is_level = m.nodes[level].op is .Plain(.ClockLevel) && m.nodes[level].args[0] == clock
+        let is_source = m.nodes[clock].op is .Plain(.AsClock) && m.nodes[clock].args[0] == level
+        if !is_level && !is_source { continue }
+        return .Some(Modelled { clock, register: r })
+    }
+    .None
+}
+
+/// The clock in front of the clock gate that makes this one, if one does.
+priv fn synth.ir.Module.outer_clock(m: synth.ir.Module, clock: u64) -> Option<u64> {
+    if m.nodes[clock].op is .Plain(.Gate) { return .Some(m.nodes[clock].args[0]) }
+    if m.nodes[clock].op is .Plain(.AsClock) && m.modelled_gate(m.nodes[clock].args[0]) is .Some(g) { return .Some(g.clock) }
+    .None
+}
+
+/// Whether `clock` only changes when `other` does, because it's the same or gated from it.
+priv fn synth.ir.Module.follows(m: synth.ir.Module, clock: u64, other: u64) -> bool {
+    let at = clock
+    // Clocks can't form a loop without a register, so this ends.
+    loop {
+        if at == other { break true }
+        at = m.outer_clock(at) ?? (break false)
+    }
+}
+
+/// Why a real clock gate could do something else than the one modelled with register `r`, in a flat module.
+///
+/// The register takes its value at the falling edge, and a real clock gate follows its enable for as long as the clock
+/// is low. So nothing that the enable depends on may change in that time. A clock that the design makes can stay low for
+/// long. One from a port is only low for half a period. Inputs have to keep still then, and so do resets.
+priv fn synth.ir.Module.changes_late(m: synth.ir.Module, r: u64) -> Option<str> {
+    let clock = m.nodes[r].clock()
+    let is_made = !m.nodes[clock].op.is_input()
+    let is_seen: Set<u64> = Set.new()
+    let waiting: Vec<u64> = [m.nodes[r].next()]
+    while !waiting.is_empty() {
+        let i = waiting.pop() ?? break
+        if is_seen.contains(i) { continue }
+        is_seen.insert(i)
+        match m.nodes[i].op {
+            .Reg(reg) => {
+                if reg.negedge { return .Some("it depends on ${reg.name}, which changes on the falling edge") }
+                if !m.follows(m.nodes[i].clock(), clock) { return .Some("it depends on ${reg.name}, which can change while the gate's clock is low") }
+                if m.nodes[i].async_reset() is .Some(reset) {
+                    if is_made { return .Some("it depends on ${reg.name}, whose reset can come while the gate's clock is low") }
+                    // The design can make the reset, so what that depends on may not change either.
+                    waiting.push(reset)
+                }
+            }
+            .Mem(_) => {
+                for w in m.nodes[i].write_ports() {
+                    if w.negedge || !m.follows(w.clock, clock) { return .Some("it depends on ${m.name_of(i)}, which can change while the gate's clock is low") }
+                }
+            }
+            .Input(name) => if is_made { return .Some("it depends on the input $name, which can change while the gate's clock is low") }
+            .Inst(_) => return .Some("it depends on the macro ${m.name_of(i)}")
+            .Plain(.ClockLevel) | .Plain(.ResetLevel) => return .Some("it depends on the level of a clock or a reset")
+            _ => for a in m.nodes[i].args { waiting.push(a) }
+        }
+    }
+    .None
+}
+
+/// What `find_clock_gates` did.
+pub struct ClockGates {
+    pub notes: Vec<str>
+    /// The modules that are inlined everywhere and gone now, by their old index.
+    pub is_gone: Vec<bool>
+}
+
+/// Every AND that models a clock gate, with its clock and register.
+priv fn synth.ir.Module.modelled_gates(m: synth.ir.Module) -> Vec<(u64, Modelled)> {
+    let out: Vec<(u64, Modelled)> = []
+    for i in 0..m.nodes.len() { if m.modelled_gate(i) is .Some(g) { out.push((i, g)) } }
+    out
+}
+
+/// Uses a clock gate wherever a register on the falling edge and an AND only model one.
+///
+/// A real clock gate gives its enable a full period, and the register only half of one. A module that hands out such a
+/// clock is inlined, because one use of it can be safe and another not. It would be anyway, because it makes a clock.
+pub fn synth.ir.Design.find_clock_gates(mut d: synth.ir.Design) -> ClockGates fails { synth.ir.NotOne } {
+    let out = ClockGates { notes: [], is_gone: Vec.filled(d.modules.len(), false) }
+    if d.modules.all({ m => m.modelled_gates().is_empty() }) { return out }
+    let h = d.hierarchy() catch { synth.ir.Recursion { module } => fail synth.ir.NotOne { message: "module ${d.modules[module].name} contains itself" } }
+    let handing_out: Map<str, synth.ir.Module> = Map.new()
+    for k in h.children_first {
+        if !handing_out.is_empty() {
+            d.modules[k] = d.modules[k].inline(handing_out) catch { synth.ir.Loop { .. } => fail synth.ir.NotOne { message: "module ${d.modules[k].name} has a combinational loop" } }
+        }
+        let m = d.modules[k]
+        if !h.tops.contains(k) && m.outputs.any({ o => m.modelled_gate(o.value) is .Some(_) }) {
+            out.is_gone[k] = true
+            handing_out.insert(m.name.clone(), m.clone())
+        }
+    }
+    if !handing_out.is_empty() { d.modules = [d.modules[k].clone() for k in 0..d.modules.len() if !out.is_gone[k]] }
+
+    let after = d.hierarchy() catch { synth.ir.Recursion { .. } => assert false }
+    let places = find_places(d, after.children_first, [true for _ in d.modules])
+    let whole = d.clone()
+    whole.flatten_top()?
+    let flat = whole.modules[0]
+    // By module and register, why not, or nothing if it's safe. It has to be safe in all uses of the module.
+    let judged: Map<(u64, str), Option<str>> = Map.new()
+    for x in flat.modelled_gates() {
+        let .Some(place) = places.registers.get_cloned(flat.name_of(x.1.register)) else { assert false }
+        if judged.get_cloned(place) is .Some(known) && known is .Some(_) { continue }
+        judged.insert(place, flat.changes_late(x.1.register))
+    }
+    for k in 0..d.modules.len() {
+        let m = d.modules[k]
+        let safe: Vec<(u64, Modelled)> = []
+        for x in m.modelled_gates() {
+            let name = m.name_of(x.1.register)
+            let at = d.place_of(m, x.0)
+            // Only what was judged can be safe.
+            let .Some(verdict) = judged.get_cloned((k, name.clone())) else { continue }
+            if verdict is .Some(why) {
+                out.notes.push("$at: note: $name in ${m.name} looks like it models a clock gate, but stays a register, because $why")
+            } else {
+                out.notes.push("$at: note: a clock gate is used for $name in ${m.name}")
+                safe.push(x)
+            }
+        }
+        if !safe.is_empty() { d.modules[k].use_gates(safe) }
+    }
+    out
+}
+
+/// Turns each AND into the level of a real gated clock.
+priv fn synth.ir.Module.use_gates(mut m: synth.ir.Module, gates: Vec<(u64, Modelled)>) {
+    let gate_for: Map<u64, u64> = Map.new()
+    for x in gates {
+        let (i, g) = x
+        gate_for.insert(i, m.nodes.len())
+        let node = synth.ir.Node { op: .Plain(.Gate), ty: .Clock, args: [g.clock, m.nodes[g.register].next()], from: m.nodes[i].from.clone() }
+        m.nodes[i].op = .Plain(.ClockLevel)
+        m.nodes[i].args = [m.nodes.len()]
+        m.nodes.push(node)
+    }
+    // What makes a clock of it again uses the gate.
+    let instead: Map<u64, u64> = Map.new()
+    for j in 0..m.nodes.len() {
+        if m.nodes[j].op is .Plain(.AsClock) && gate_for.lookup(m.nodes[j].args[0]) is .Some(gate) { instead.insert(j, gate) }
+    }
+    m.redirect(instead)
+    // The registers would still use the falling edge of their clock.
+    let is_read = Vec.filled(m.nodes.len(), false)
+    for n in m.nodes { for a in n.args { is_read[a] = true } }
+    for f in m.facts { for a in f.args { is_read[a] = true } }
+    for o in m.outputs { is_read[o.value] = true }
+    for x in gates {
+        let r = x.1.register
+        if is_read[r] { continue }
+        m.nodes[r].op = .Const { value: std.bigint.BigInt.zero() }
+        m.nodes[r].args = []
+    }
+}
