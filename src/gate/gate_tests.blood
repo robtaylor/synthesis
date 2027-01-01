@@ -580,12 +580,12 @@ priv fn leakage_after(period: f64, weight: f64) -> f64 fails { synth.tech.Libert
     let (choices, quick) = inverters(m)
     let driver = choices[quick].clone()
     let n = Netlist {
-        name: "two"
         families: [Family { part: .Gate, choices, ties: [[], []] }]
-        instances: [Instance.unnamed(0, quick, [2], 3, [0]), Instance.unnamed(0, quick, [3], 4, [0])]
+        instances: [Instance { family: 0, size: quick, inputs: [2], output: 3, from: NOWHERE }, Instance { family: 0, size: quick, inputs: [3], output: 4, from: NOWHERE }]
         macros: []
         nets: 5
         ports: [NetPort { name: "a", is_input: true, node: 0, nets: [2] }, NetPort { name: "y", is_input: false, node: 1, nets: [4] }]
+        ..Netlist.empty("two")
     }
     let t = Timer.new(n, m, Surroundings { driver: move driver, load: 1.0, period, bounds: [] })
     t.rebuild(n, m)
@@ -606,9 +606,8 @@ test "cells that leak less are used where there's time" {
 priv fn child(m: synth.tech.Model) -> Netlist {
     let (choices, quick) = inverters(m)
     Netlist {
-        name: "child"
         families: [Family { part: .Gate, choices, ties: [[], []] }]
-        instances: [Instance.unnamed(0, quick, [2], 3, [0])]
+        instances: [Instance { family: 0, size: quick, inputs: [2], output: 3, from: NOWHERE }]
         macros: []
         nets: 4
         ports: [
@@ -617,6 +616,7 @@ priv fn child(m: synth.tech.Model) -> Netlist {
             NetPort { name: "z", is_input: false, node: 0, nets: [2] }
             NetPort { name: "w", is_input: false, node: 2, nets: [ONE] }
         ]
+        ..Netlist.empty("child")
     }
 }
 
@@ -626,12 +626,12 @@ priv fn Netlist.seen(n: Netlist) -> view Netlist { n }
 /// Uses of the module that `cell` describes, each with the nets on its pins.
 priv fn parent(cell: u64, nets: u64, uses: Vec<Vec<u64>>, output: u64) -> Netlist {
     Netlist {
-        name: "parent"
         families: []
         instances: []
         macros: [Macro { cell, name: "", node: 0, nets: [.Some(x) for x in u] } for u in uses]
         nets
         ports: [NetPort { name: "in", is_input: true, node: 0, nets: [2] }, NetPort { name: "out", is_input: false, node: 1, nets: [output] }]
+        ..Netlist.empty("parent")
     }
 }
 
@@ -643,12 +643,12 @@ test "timing on all cores gives exactly the same" {
     let random = std.rand.seeded(11)
     let count: u64 = 12000
     let n = Netlist {
-        name: "tree"
         families: [Family { part: .Gate, choices, ties: [[], []] }]
-        instances: [Instance.unnamed(0, random.below(2), [2 + random.below(i + 1)], 3 + i, []) for i in 0..count]
+        instances: [Instance { family: 0, size: random.below(2), inputs: [2 + random.below(i + 1)], output: 3 + i, from: NOWHERE } for i in 0..count]
         macros: []
         nets: count + 3
         ports: [NetPort { name: "a", is_input: true, node: 0, nets: [2] }, NetPort { name: "y", is_input: false, node: 1, nets: [count + 3 - k for k in 1..500u64] }]
+        ..Netlist.empty("tree")
     }
     let one = Timer.new(n, m, Surroundings { driver: move driver, load: 1.0, period: 300.0, bounds: [] })
     let all = one.clone()
@@ -747,7 +747,7 @@ test "modules share the families that they have in common" {
     let top = parent(cell, 7, [[2, 3, 4, 5]], 6)
     // The second family is that of the child, and the first has only one of its cells.
     top.families = [Family { part: .Gate, choices: [choices[quick].clone()], ties: [[]] }, own.families[0].clone()]
-    top.instances = [Instance.unnamed(1, quick, [3], 6, [0])]
+    top.instances = [Instance { family: 1, size: quick, inputs: [3], output: 6, from: NOWHERE }]
     let n = link([own.seen(), top.seen()], m).netlist
     assert n.families.len() == 2 && n.instances.len() == 2
     for x in n.instances { assert n.families[x.family] == own.families[0] }
@@ -788,7 +788,7 @@ test "outputs that share a net get the load outside once" {
     // Another draft can have a net for each. Either of them could get all of the load.
     let split = own.clone()
     split.nets = 5
-    split.instances.push(Instance.unnamed(0, quick, [2], 4, [0]))
+    split.instances.push(Instance { family: 0, size: quick, inputs: [2], output: 4, from: NOWHERE })
     split.ports[3].nets = [4]
     let apart = Timer.new(split, m, around.clone())
     apart.rebuild(split, m)
@@ -820,8 +820,8 @@ test "inputs that share a net have a load each" {
     let own = child(m)
     own.nets = 7
     own.ports[3] = NetPort { name: "w", is_input: true, node: 2, nets: [4] }
-    own.instances.push(Instance.unnamed(0, quick, [4], 5, [0]))
-    own.instances.push(Instance.unnamed(0, quick, [4], 6, [0]))
+    own.instances.push(Instance { family: 0, size: quick, inputs: [4], output: 5, from: NOWHERE })
+    own.instances.push(Instance { family: 0, size: quick, inputs: [4], output: 6, from: NOWHERE })
     let cell = described(mut m, own, around)
 
     // The parent has one net on both of them, with a load of 3 fF.
@@ -844,7 +844,7 @@ test "an output that goes straight back to its own module has the load and the l
     own.nets = 6
     own.ports[3] = NetPort { name: "w", is_input: true, node: 2, nets: [4] }
     own.ports.push(NetPort { name: "v", is_input: false, node: 3, nets: [5] })
-    own.instances.push(Instance.unnamed(0, quick, [4], 5, [0]))
+    own.instances.push(Instance { family: 0, size: quick, inputs: [4], output: 5, from: NOWHERE })
     let cell = described(mut m, own, around)
 
     // `y` is connected to `w`, and nothing else.

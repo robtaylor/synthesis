@@ -89,7 +89,7 @@ pub fn link(netlists: Vec<view Netlist>, m: synth.tech.Model) -> Linked {
     let l = Linker {
         by_name
         families
-        out: Linked { netlist: Netlist { name: netlists[top].name.clone(), families: shared, instances: [], macros: [], nets: 2, ports: [] }, uses: [], ports: [n.ports.clone() for n in netlists], port_loads: port_loads(netlists, m, by_name) }
+        out: Linked { netlist: Netlist { families: shared, ..Netlist.empty(netlists[top].name) }, uses: [], ports: [n.ports.clone() for n in netlists], port_loads: port_loads(netlists, m, by_name) }
         instead: Map.new()
     }
     let given: Vec<Option<u64>> = []
@@ -140,7 +140,7 @@ priv fn Linker.add(mut l: Linker, netlists: Vec<view Netlist>, m: synth.tech.Mod
     let me = l.out.uses.len()
     let (first, first_macro) = (l.out.netlist.instances.len(), l.out.netlist.macros.len())
     for x in n.instances {
-        l.out.netlist.instances.push(Instance.unnamed(l.families[unit][x.family], x.size, [nets[k] for k in x.inputs], nets[x.output], []))
+        l.out.netlist.instances.push(Instance { family: l.families[unit][x.family], size: x.size, inputs: [nets[k] for k in x.inputs], output: nets[x.output], from: NOWHERE })
     }
     l.out.uses.push(Use { unit, parent, instances: (first, first), macros: (first_macro, first_macro), nets: nets.clone() })
     for k in 0..n.macros.len() {
@@ -467,11 +467,12 @@ pub fn Linked.describe(l: Linked, t: Timer, m: synth.tech.Model, uses: Vec<u64>,
                 }
             }
             if edges[k] is .None {
-                pin.arcs.push(if p.is_input {
+                // There's only one, and there are many such pins. `push` would make room for more.
+                pin.arcs = [if p.is_input {
                     synth.tech.Arc { from: 0, kind: .Setup { clock: .Rise }, sense: .Either, rise: row(slews, rise), fall: row(slews, fall), rise_slew: .None, fall_slew: .None }
                 } else {
                     synth.tech.Arc { from: 0, kind: .Launch { from: .Rise }, sense: .Either, rise: row(loads, [w.rise for w in waves]), fall: row(loads, [w.fall for w in waves]), rise_slew: row(loads, [w.rise_slew for w in waves]), fall_slew: row(loads, [w.fall_slew for w in waves]) }
-                })
+                }]
             }
             c.pins.push(pin)
         }

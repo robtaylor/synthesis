@@ -15,10 +15,11 @@ priv fn Netlist.net_names(n: Netlist, mut assigns: Vec<str>, mut taken: Set<str>
             if names[p.nets[b]] == "" { names[p.nets[b]] = bit } else { assigns.push("  assign $bit = ${names[p.nets[b]]};\n") }
         }
     }
-    for x in n.instances {
-        if x.name == "" || names[x.output] != "" { continue }
-        let name = if x.is_inverted { "${x.name}_n" } else { x.name.clone() }
-        if taken.insert(name.clone()) { names[x.output] = escaped(name) }
+    for r in n.registers {
+        let net = n.instances[r.at].output
+        if names[net] != "" { continue }
+        let name = if r.is_inverted { "${r.name}_n" } else { r.name.clone() }
+        if taken.insert(name.clone()) { names[net] = escaped(name) }
     }
     let next: u64 = 0
     for i in 0..n.nets {
@@ -71,20 +72,27 @@ pub fn Netlist.verilog(n: Netlist, d: synth.ir.Design, module: synth.ir.Module, 
     }
     for i in 2..n.nets { if !is_port[i] { out.push("  wire ${names[i]};\n") } }
     for a in assigns { out.push(a.clone()) }
+    // The netlist has to go through `tie_off` first.
+    assert n.tied.len() == n.instances.len()
+    let next: u64 = 0
     for i in 0..n.instances.len() {
         let x = n.instances[i]
         let f = n.families[x.family]
         let chosen = f.choices[x.size]
         let c = m.library.cells[chosen.cell]
         let connections: Vec<str> = [".${escaped(c.pins[chosen.pins[k]].name)}(${names[x.inputs[k]]})" for k in 0..x.inputs.len()]
-        // The netlist has to go through `tie_off` first.
-        assert x.tied.len() == f.ties[x.size].len()
-        for t in x.tied { connections.push(".${escaped(c.pins[t.0].name)}(${names[t.1]})") }
+        assert n.tied[i].len() == f.ties[x.size].len()
+        for t in n.tied[i] { connections.push(".${escaped(c.pins[t.0].name)}(${names[t.1]})") }
         connections.push(".${escaped(c.pins[chosen.output].name)}(${names[x.output]})")
-        let wanted = if x.name == "" { "u$i" } else { "${x.name}_reg" }
+        let (wanted, hint) = ("u$i", "")
+        if next < n.registers.len() && n.registers[next].at == i {
+            let r = n.registers[next]
+            wanted = "${r.name}_reg"
+            hint = ", register = \"${r.name}\", is_inverted = ${if r.is_inverted { "1" } else { "0" }}"
+            next += 1
+        }
         while !taken.insert(wanted.clone()) { wanted = "${wanted}_" }
-        let hint = if x.name == "" { "" } else { ", register = \"${x.name}\", is_inverted = ${if x.is_inverted { "1" } else { "0" }}" }
-        out.push("  (* src = \"${attribute(d, module, x.from)}\"$hint *)\n  ${c.name} ${escaped(wanted)}(${std.text.join(connections, ", ")});\n")
+        out.push("  (* src = \"${attribute(d, module, n.origins.list(x.from))}\"$hint *)\n  ${c.name} ${escaped(wanted)}(${std.text.join(connections, ", ")});\n")
     }
     for x in n.macros {
         let c = m.library.cells[x.cell]
@@ -99,6 +107,7 @@ pub fn Netlist.verilog(n: Netlist, d: synth.ir.Design, module: synth.ir.Module, 
         }
         out.push("  (* src = \"${attribute(d, module, [x.node])}\" *)\n  ${if c.is_module() { escaped(c.name) } else { c.name.clone() }} ${escaped(x.name)}(${std.text.join(connections, ", ")});\n")
     }
+    assert next == n.registers.len()
     out.push("endmodule\n")
     std.text.join(out, "")
 }
