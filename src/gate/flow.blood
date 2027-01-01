@@ -116,6 +116,9 @@ priv struct Built {
     leakage: f64
 }
 
+/// Whether only the figures are left.
+priv fn Built.is_dropped(b: Built) -> bool { b.netlist.name.is_empty() }
+
 /// Drops the netlists of all results but some. They take most of the memory, and the report only needs the rest.
 priv fn drop_netlists(mut built: Vec<Built>, keep: Vec<u64>) {
     for k in 0..built.len() {
@@ -199,10 +202,17 @@ priv struct Unit {
 }
 
 priv fn Unit.netlist(u: Unit) -> view Netlist {
-    let n = u.built[u.best].netlist
-    // It has the name of the module, unless it was dropped.
-    assert !n.name.is_empty()
-    n
+    assert !u.built[u.best].is_dropped()
+    u.built[u.best].netlist
+}
+
+/// What its drafts are sized for before anyone knows what's around it.
+priv fn Unit.usual(u: Unit) -> Aim { Aim { period: u.period, bounds: [] } }
+
+priv fn Unit.add(mut u: Unit, move more: More) {
+    let More { drafts, built } = move more
+    for d in move drafts { u.drafts.push(move d) }
+    for b in move built { u.built.push(move b) }
 }
 
 priv fn Kit.draft(kit: Kit, u: Unit, c: Candidate) -> Draft needs { std.sys.Fs, std.sys.Process } fails { MapError, FormatError, std.sys.IoError } {
@@ -279,16 +289,39 @@ priv fn Kit.draft_all(kit: Kit, units: Vec<Unit>, candidates: Vec<(u64, Candidat
     drafts
 }
 
-/// Drafts candidates, and sizes them as if nothing but the usual surroundings were around them.
+/// New drafts of a unit, buffered and sized.
+priv struct More {
+    drafts: Vec<Draft>
+    built: Vec<Built>
+}
+
+/// Drafts candidates for one of the units, and sizes them as if nothing but the usual surroundings were around them.
+priv fn Kit.build(kit: Kit, units: Vec<Unit>, k: u64, candidates: Vec<Candidate>) -> More needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { MapError, FormatError, synth.ir.Loop, std.sys.IoError } {
+    let drafts = kit.draft_all(units, [(k, c.clone()) for c in candidates])?
+    let built = kit.finish_all(drafts, units[k].usual())
+    More { drafts: move drafts, built: move built }
+}
+
+/// Builds candidates for a unit, and chooses again.
 priv fn Kit.build_all(kit: Kit, move given: Unit, candidates: Vec<Candidate>) -> Unit needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { MapError, FormatError, synth.ir.Loop, std.sys.IoError } {
     let units: Vec<Unit> = [move given]
-    let drafts = kit.draft_all(units, [(0, c.clone()) for c in candidates])?
+    let more = kit.build(units, 0, candidates)?
     let u = try { units.pop()? } catch { std.NotFound { .. } => { assert false } }
-    let built = kit.finish_all(drafts, Aim { period: u.period, bounds: [] })
-    for b in move built { u.built.push(move b) }
-    for d in move drafts { u.drafts.push(move d) }
-    u.best = best_of(u.built, u.period, kit.options.leakage_weight)
+    u.add(move more)
+    kit.choose(mut u)
     u
+}
+
+/// Chooses the draft to use. The netlists of the others take a lot of memory, so they go, unless `refine` starts from them.
+priv fn Kit.choose(kit: Kit, mut u: Unit) {
+    u.best = best_of(u.built, u.period, kit.options.leakage_weight)
+    if u.built[u.best].is_dropped() {
+        // It can be better than new ones without having been the best before. Sizing it again gives the same netlist.
+        let again = kit.finish(u.drafts[u.best], u.usual())
+        assert again.delay == u.built[u.best].delay
+        u.built[u.best] = move again
+    }
+    if u.period <= 0.0 { drop_netlists(mut u.built, [u.best]) }
 }
 
 /// The logic for each style, without repeats. Few modules have something for all styles.
@@ -432,21 +465,19 @@ priv fn Kit.size_again(kit: Kit, mut u: Unit) needs { std.tasks.Tasks } {
         let .Some((k, b)) = a else { continue }
         if b.delay < u.built[k].delay { u.built[k] = move b }
     }
-    u.best = best_of(u.built, u.period, kit.options.leakage_weight)
+    kit.choose(mut u)
 }
 
-/// Tries the other recipes too, with the arithmetic that did best.
-priv fn Kit.complete(kit: Kit, move given: Unit) -> Unit needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { MapError, FormatError, synth.ir.Loop, std.sys.IoError } {
+/// The other recipes, with the arithmetic of the draft `best`.
+priv fn Kit.others(kit: Kit, u: Unit, best: u64) -> Vec<Candidate> {
     // The draft of that arithmetic with the first recipe, which the others can start from. Those come first, one for each style.
-    let logic = given.drafts[given.best].way.logic
-    let first = given.drafts[logic].way.clone()
+    let logic = u.drafts[best].way.logic
+    let first = u.drafts[logic].way.clone()
     let ways = kit.ways()
     assert first.logic == logic && first.recipe.commands(ways) == ways[0].commands(ways)
-    let places = [if k == 0 { first.work.clone() } else { "${given.work}/recipe-$k" } for k in 0..ways.len()]
+    let places = [if k == 0 { first.work.clone() } else { "${u.work}/recipe-$k" } for k in 0..ways.len()]
     let all = kit.candidates(logic, places, [])
-    let u = kit.build_all(move given, [all[k].clone() for k in 1..all.len()])?
-    u.is_full = true
-    u
+    [all[k].clone() for k in 1..all.len()]
 }
 
 /// The modules of a design that are mapped separately, children first. The last one is the top.
@@ -764,6 +795,8 @@ priv enum Fate {
     /// It goes into the modules that use it. The note is for someone who asked to keep it.
     Inlined { note: Option<str>, is_unfit: bool }
     Kept(Unit)
+    /// It stays as it was in `Job.before`, with new drafts. If `rebuilt` isn't empty, it replaces what was built.
+    Again { rebuilt: Vec<Built>, more: More }
 }
 
 /// What's the same for all modules while they're mapped.
@@ -776,6 +809,11 @@ priv struct Job {
     before: Vec<Unit>
     /// Whether to try all recipes.
     is_full: bool
+}
+
+/// Where the unit for a module is in `before`, if it would be the same.
+priv fn Job.known(job: Job, x: Ready) -> Option<u64> {
+    job.before.find_index({ u => u.module.name == x.module.name && u.inlined == x.within && u.period == x.period })
 }
 
 /// Maps a module, or finds that it should be inlined.
@@ -791,24 +829,23 @@ priv fn Kit.map_part(kit: Kit, job: Job, d: synth.ir.Design, x: Ready) -> Fate n
             }
         }
     }
-    let u = if job.before.find_index({ u => u.module.name == m.name && u.inlined == x.within && u.period == period }) is .Some(at) {
-        let old = job.before[at].clone()
+    let completes = job.is_full && !(x.is_alone && kit.options.is_quick)
+    if job.known(x) is .Some(at) {
+        let old = job.before[at]
         // The modules inside may have changed.
-        if old.netlist().macros.any({ y => kit.model.library.cells[y.cell].is_module() }) {
-            old.built = kit.finish_all(old.drafts, Aim { period, bounds: [] })
-            old.best = best_of(old.built, period, kit.options.leakage_weight)
-        }
-        old
-    } else {
-        // Named after its place in the design, which stays the same when others are inlined.
-        let work = if x.is_top { kit.options.work.clone() } else { "${kit.options.work}/module-${x.place}" }
-        let new = kit.map_module(d, m, job.rams, work, period, x.is_alone)?
-        new.inlined = x.within.clone()
-        new
+        let is_stale = old.netlist().macros.any({ y => kit.model.library.cells[y.cell].is_module() })
+        let rebuilt = if is_stale { kit.finish_all(old.drafts, old.usual()) } else { [] }
+        let best = if is_stale { best_of(rebuilt, period, kit.options.leakage_weight) } else { old.best }
+        let others = if completes && !old.is_full { kit.others(old, best) } else { [] }
+        return .Again { rebuilt, more: kit.build(job.before, at, others)? }
     }
-    if job.is_full && !u.is_full {
-        if x.is_alone && kit.options.is_quick { u.is_full = true } else { u = kit.complete(move u)? }
-        if x.is_alone && period <= 0.0 { kit.size_again(mut u) }
+    // Named after its place in the design, which stays the same when others are inlined.
+    let work = if x.is_top { kit.options.work.clone() } else { "${kit.options.work}/module-${x.place}" }
+    let u = kit.map_module(d, m, job.rams, work, period, x.is_alone)?
+    u.inlined = x.within.clone()
+    if completes {
+        let others = kit.others(u, u.best)
+        u = kit.build_all(move u, others)?
     }
     .Kept(u)
 }
@@ -816,7 +853,7 @@ priv fn Kit.map_part(kit: Kit, job: Job, d: synth.ir.Design, x: Ready) -> Fate n
 /// Maps the modules of a design that are worth it, with the others inlined into them. Modules that don't use each other are
 /// mapped at the same time. If one fails, `d` has only that one, for messages.
 /// `.None` means that the modules only form a loop because they're apart.
-priv fn Kit.map_parts(mut kit: Kit, mut d: synth.ir.Design, job: Job, hierarchy: synth.ir.Hierarchy, mut notes: Vec<str>) -> Option<Parts> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { MapError, FormatError, synth.ir.Loop, std.sys.IoError } {
+priv fn Kit.map_parts(mut kit: Kit, mut d: synth.ir.Design, mut job: Job, hierarchy: synth.ir.Hierarchy, mut notes: Vec<str>) -> Option<Parts> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { MapError, FormatError, synth.ir.Loop, std.sys.IoError } {
     let order = hierarchy.children_first
     let inlined: Map<str, synth.ir.Module> = Map.new()
     // The modules inside each of those, itself included.
@@ -864,6 +901,7 @@ priv fn Kit.map_parts(mut kit: Kit, mut d: synth.ir.Design, job: Job, hierarchy:
         for r in move done {
             let x = ready[i]
             i += 1
+            let kept: Option<Unit> = .None
             match move r {
                 .Err(e) => {
                     d.modules = [x.module.clone()]
@@ -878,16 +916,28 @@ priv fn Kit.map_parts(mut kit: Kit, mut d: synth.ir.Design, job: Job, hierarchy:
                     inside.insert(name.clone(), move all)
                     inlined.insert(name.clone(), x.module.clone())
                 }
-                .Ok(.Kept(u)) => {
-                    out.units.push(move u)
-                    if x.is_top { break }
-                    let whole = kit.join(out.units, kit.options.period, .None) ?? (return .None)
-                    let last = out.units[out.units.len() - 1]
-                    let c = whole.linked.describe(whole.timer, kit.model, [0], last.netlist(), last.edges, [])
-                    // Netlists refer to a module by the place of its cell, so that never changes.
-                    if kit.model.library.cells.find_index({ y => y.is_module() && y.name == c.name }) is .Some(place) { kit.model.library.cells[place] = c } else { kit.model.library.cells.push(c) }
+                .Ok(.Kept(u)) => kept = .Some(move u)
+                .Ok(.Again { rebuilt, more }) => {
+                    let .Some(at) = job.known(x) else { assert false }
+                    let u = try { job.before.swap_remove(at)? } catch { std.NotFound { .. } => { assert false } }
+                    if !rebuilt.is_empty() { u.built = move rebuilt }
+                    u.add(move more)
+                    kit.choose(mut u)
+                    kept = .Some(move u)
                 }
             }
+            let .Some(u) = move kept else { continue }
+            if job.is_full && !u.is_full {
+                u.is_full = true
+                if x.is_alone && x.period <= 0.0 { kit.size_again(mut u) }
+            }
+            out.units.push(move u)
+            if x.is_top { break }
+            let whole = kit.join(out.units, kit.options.period, .None) ?? (return .None)
+            let last = out.units[out.units.len() - 1]
+            let c = whole.linked.describe(whole.timer, kit.model, [0], last.netlist(), last.edges, [])
+            // Netlists refer to a module by the place of its cell, so that never changes.
+            if kit.model.library.cells.find_index({ y => y.is_module() && y.name == c.name }) is .Some(place) { kit.model.library.cells[place] = c } else { kit.model.library.cells.push(c) }
         }
     }
     // The steps depend on what's kept, and where `refine` ends depends on the order. So the order is always the same.
@@ -911,7 +961,7 @@ priv fn Kit.map_all(mut kit: Kit, mut d: synth.ir.Design, original: synth.ir.Des
         is_full: !kit.options.plan.is_open || kit.ways().len() == 1
     }
     loop {
-        let parts = kit.map_parts(mut d, job, hierarchy, mut notes)? ?? (return .None)
+        let parts = kit.map_parts(mut d, mut job, hierarchy, mut notes)? ?? (return .None)
         let top = parts.units.len() - 1
         let whole = kit.join(parts.units, kit.options.period, .None) ?? (return .None)
         let crossed = whole.linked.crossed(whole.timer, kit.options.period)
