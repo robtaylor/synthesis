@@ -10,7 +10,7 @@
 
 **Next session should pick up:** the numbered steps in follow-up 14, which end with routing the small NVDLA (WS5). It's compared with Yosys and mostly proved, with results in the [plan](../plans/larger-designs.md). Follow-ups 11 and 13 are about its run time and the rest of the proof. The rest of Gemmini was dropped on 2026-12-31, because LogikBench has better designs with memories and controllers.
 
-**State on 2027-01-01:** #33 to #45 are merged. Work on the mapper's memory (follow-up 11) is on the branch `mapper-memory`. A file that describes the clocks is proposed (follow-up 15).
+**State on 2027-01-01:** #33 to #46 are merged. A file that describes the clocks is proposed (follow-up 15).
 
 **Verification command:**
 
@@ -69,6 +69,7 @@ A build that's refused leaves the old binary in place, so check for `ok: built`.
 | #43 | Add `--clock-gates trust`, and route designs with macros that bring their own views |
 | #44 | Route without Docker |
 | #45 | Compare after global routing, and time clocks apart |
+| #46 | Use less memory while mapping modules |
 
 ## Open follow-ups (priority-ordered)
 
@@ -158,7 +159,8 @@ The small NVDLA has 849,745 cells. It took 45 GB at first, because `recover.bloo
 - **Time:** 625 s in quick mode, from a filled cache. It was 990 s before #38, in single runs. `refine` takes 414 s of that, and took 725. Each try still links and times the whole design again. #38 drops a change as soon as its price, or when signals arrive, shows that it can't be kept, and works out the timing on all cores. What's left to try, with the same netlists: summing the loads, `Timer.worst_end` and `Timer.connect` on all cores, and keeping the waves of cells whose inputs and load didn't change. Take a new profile first.
 - **Memory:** NVDLA takes 2.9 GB since 2027-01-01, with the same netlist. That was 4.9 GB just before, in a run on a quiet computer. The run with 2.9 GB was on a very busy one, where fewer modules are mapped at once, so measure it again. The peak wasn't in `refine`, but where the modules are mapped. Modules that were used again were copied with all their drafts, every draft kept its sized netlist, and each instance had its own lists of sources, names and tied pins. Now only the best netlist stays, and `Kit.choose` sizes a dropped one again if it's needed after all.
 - **To measure it:** `$S/heap/watch.py OUT COMMAND...` logs the footprint. `trace.py OUT GB COMMAND...` stops at a size and lists who allocated what, with `MallocStackLogging`, and `who.py OUT.tree` sums that up. Blood keeps small lists in slabs, which show up under whatever asked for a slab first. Allocators keep some of the memory that was freed, so the footprint is larger than what's in use.
-- **What's left:** the drafts of all modules, which `refine` sizes again, and the linked design with its timer, twice.
+- **`gemm_layer` is the harder test.** With `--keep-from 300 --effort quick` and no period, it took 28.8 GB before #46 and 15 GB after it, with the same netlist of 959,335 cells. Both ran next to other jobs. Nobody has traced what those 15 GB are. Don't do that while NVDLA is being routed, because the routing stops when memory gets scarce.
+- **What's left on NVDLA:** the drafts of all modules, which `refine` sizes again, and the linked design with its timer, twice.
 - **CI** reports the peak memory of the mapper in the speed job, next to that of the version before.
 - **Tried and dropped: inlining only one module of a combinational loop,** instead of flattening the whole design. It works, but no design that we have forms such a loop. NVDLA was only thought to.
 - **Wrong macros are found late.** A clock pin that isn't marked in the RTL gave its error after 104 s of mapping. The checks in `macros.blood` could run on all modules first.
