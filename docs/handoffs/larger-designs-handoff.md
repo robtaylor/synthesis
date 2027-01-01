@@ -10,7 +10,7 @@
 
 **Next session should pick up:** the numbered steps in follow-up 14, which end with routing the small NVDLA (WS5). It's compared with Yosys and mostly proved, with results in the [plan](../plans/larger-designs.md). Follow-ups 11 and 13 are about its run time and the rest of the proof. The rest of Gemmini was dropped on 2026-12-31, because LogikBench has better designs with memories and controllers.
 
-**State on 2026-12-31:** #33 to #43 are merged.
+**State on 2027-01-01:** #33 to #44 are merged. `--global-only` and `--asynchronous` for `route.py` are on the branch `route-global`.
 
 **Verification command:**
 
@@ -67,6 +67,7 @@ A build that's refused leaves the old binary in place, so check for `ok: built`.
 | #41 | Leave out registers that do nothing because of the rest of the design |
 | #42 | Use clock gating cells for clock gates that the RTL models with a register |
 | #43 | Add `--clock-gates trust`, and route designs with macros that bring their own views |
+| #44 | Route without Docker |
 
 ## Open follow-ups (priority-ordered)
 
@@ -199,7 +200,9 @@ Counting half a period would need a second clock edge in the timer, and `flow.bl
 4. **Routing without Docker works.** The user asked for that on 2027-01-01, because Docker emulates an Intel CPU, which makes the computer very hot. `route.py --flow DIR` runs the flow directly, and `tests/gate/route.nix` has the tools for it, all prebuilt. A small design with a RAM gets 272.9 ps that way, and 274.9 in Docker with a smaller core (`$S/rtest`). OpenROAD is 26Q3 there, older than in the image, so route both netlists of NVDLA natively. Compiling the image's version failed, because a unit test of slang fails, which nixpkgs needs for Yosys.
 5. **Then route one tool at a time,** ours first: `python3 one_tool.py ours one --runs 1 --jobs 1 --cores 6 --seconds 28800 --latency 400 --flow $FLOW` in `$S/nvroute`, inside that `nix-shell`. The other tool is reported as "left out".
 6. **The run in Docker was stopped during global routing.** Everything up to the clock tree went through in about 40 minutes, with at most 7.7 GB. Native runs go to `route-native`, so it stays. OpenROAD 26Q3 is older than its databases, so don't count on continuing from them.
-7. **Check the free memory first.** On 2027-01-01 the computer had 28 of 30 GB of swap in use, mostly for other work and for Docker's virtual machine. That one keeps its 15 GB until Docker is restarted, which would stop a database of the user, so ask.
+7. **The first native run of ours failed in the clock tree step,** after 84 minutes on 2027-01-01. `dla_core_clk` and `dla_csb_clk` are asynchronous, with a FIFO between them in the CSB master, but `route.py` timed them as one clock. The flow put 13,298 of its 16,567 hold buffers there, and they didn't fit. `--asynchronous` times them apart. Run both tools with it: `nix-shell $S/loads/tests/gate/route.nix --run "python3 native.py ours"` in `$S/nvroute`, then `yosys`. Each uses 4 cores and writes `memory-TOOL.log`. The results go to WS5 of the plan.
+8. **For everyday comparisons, use `--global-only`.** The user agreed to keep full routing for milestones. On five Ibex modules it gives the same order of the tools in half the time. `ibex_id_stage` failed both ways, because its pins don't fit around the core. It needs a lower `--utilization`.
+9. **Check the free memory first.** On 2027-01-01 the computer had 28 of 30 GB of swap in use, mostly for other work and for Docker's virtual machine. That one keeps its 15 GB until Docker is restarted, which would stop a database of the user, so ask.
 
 ## Critical context
 
