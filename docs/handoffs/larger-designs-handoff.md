@@ -10,7 +10,7 @@
 
 **Next session should pick up:** the numbered steps in follow-up 14, which end with routing the small NVDLA (WS5). It's compared with Yosys and mostly proved, with results in the [plan](../plans/larger-designs.md). Follow-ups 11 and 13 are about its run time and the rest of the proof. The rest of Gemmini was dropped on 2026-12-31, because LogikBench has better designs with memories and controllers.
 
-**State on 2027-01-01:** #33 to #46 are merged. Reading the clocks from an SDC is proposed (follow-up 15).
+**State on 2027-01-01:** #33 to #46 are merged. `route.py` reads a file that describes the clocks (follow-up 15).
 
 **Verification command:**
 
@@ -205,20 +205,22 @@ Counting half a period would need a second clock edge in the timer, and `flow.bl
 4. **Routing without Docker works.** The user asked for that on 2027-01-01, because Docker emulates an Intel CPU, which makes the computer very hot. `route.py --flow DIR` runs the flow directly, and `tests/gate/route.nix` has the tools for it, all prebuilt. A small design with a RAM gets 272.9 ps that way, and 274.9 in Docker with a smaller core (`$S/rtest`). OpenROAD is 26Q3 there, older than in the image, so route both netlists of NVDLA natively. Compiling the image's version failed, because a unit test of slang fails, which nixpkgs needs for Yosys.
 5. **Then route one tool at a time,** ours first: `python3 one_tool.py ours one --runs 1 --jobs 1 --cores 6 --seconds 28800 --latency 400 --flow $FLOW` in `$S/nvroute`, inside that `nix-shell`. The other tool is reported as "left out".
 6. **The run in Docker was stopped during global routing.** Everything up to the clock tree went through in about 40 minutes, with at most 7.7 GB. Native runs go to `route-native`, so it stays. OpenROAD 26Q3 is older than its databases, so don't count on continuing from them.
-7. **The first native run of ours failed in the clock tree step,** after 84 minutes on 2027-01-01. `dla_core_clk` and `dla_csb_clk` are asynchronous, with a FIFO between them in the CSB master, but `route.py` timed them as one clock. The flow put 13,298 of its 16,567 hold buffers there, and they didn't fit. `--asynchronous` times them apart. **With it, ours is routed** without rule violations, in 8.7 hours with at most 11.1 GB. The slowest path between registers takes 1213 ps, and the slowest of all 1304 ps. The standard cells have an area of 118,551, and the RAMs 85,833. There are 376 hold violations, the worst 36 ps, and the clock skew is 475 ps. The last step ends with an error about a picture, after all results are written. **Yosys is next:** `nix-shell $S/loads/tests/gate/route.nix --run "python3 native.py yosys"` in `$S/nvroute`. It uses 4 cores and writes `memory-yosys.log`. Then put both results in WS5 of the plan.
+7. **The first native run of ours failed in the clock tree step,** after 84 minutes on 2027-01-01. `dla_core_clk` and `dla_csb_clk` are asynchronous, with a FIFO between them in the CSB master, but `route.py` timed them as one clock. The flow put 13,298 of its 16,567 hold buffers there, and they didn't fit. `--asynchronous`, now `--clocks`, times them apart. **With it, ours is routed** without rule violations, in 8.7 hours with at most 11.1 GB. The slowest path between registers takes 1213 ps, and the slowest of all 1304 ps. The standard cells have an area of 118,551, and the RAMs 85,833. There are 376 hold violations, the worst 36 ps, and the clock skew is 475 ps. The last step ends with an error about a picture, after all results are written. **Yosys is next:** `nix-shell $S/loads/tests/gate/route.nix --run "python3 native.py yosys"` in `$S/nvroute`. It uses 4 cores and writes `memory-yosys.log`. Then put both results in WS5 of the plan.
 8. **For everyday comparisons, use `--global-only`.** The user agreed to keep full routing for milestones. On five Ibex modules it gives the same order of the tools in half the time. `ibex_id_stage` failed both ways, because its pins don't fit around the core. It needs a lower `--utilization`.
 9. **Check the free memory first.** On 2027-01-01 the computer had 28 of 30 GB of swap in use, mostly for other work and for Docker's virtual machine. That one keeps its 15 GB until Docker is restarted, which would stop a database of the user, so ask.
 
-### 15. Clocks from the SDC (proposed, waiting for the user)
+### 15. A file that describes the clocks (first step done)
 
-On 2027-01-01 the user suggested a config file for the clocks of a design, and then to look at how Jacquard reads SDC. It doesn't parse SDC, because that's a Tcl script. OpenSTA runs it, and `dump_timing.tcl` writes each clock with its sources, period and edges. Its Decision 0037 takes the clocks from the design and the SDC, and stops if they disagree. So the proposal is now SDC as the input, instead of a format of our own.
+On 2027-01-01 the user suggested a config file for the clocks of a design, and chose a simple format of our own over SDC for now. `route.py --clocks FILE` reads it and replaces `--asynchronous`. The format is in the [mapping reference](../architecture/mapping.md#tests). `compare_yosys.py` still times all clock ports as one, because the stored results of Yosys depend on the source of its `time_netlist`.
 
-- **OpenSTA can read it before there's a netlist.** A Verilog module with only the ports of the design is enough, with any Liberty file. `write_sdc` then gives plain commands without variables or loops, which are easy to read. That was tried with OpenSTA 3.2.0 on a small SDC with a loop, a divided clock on a port, clock groups, port delays and path exceptions (`$S/sdc`).
-- **A misspelled port is only a warning there,** and the clock becomes a virtual one. We have to make that an error, and also a clock input that the SDC leaves out.
-- **Clocks on internal pins don't work that way.** A divided clock on `u_div/q_reg/Q` stops with an error, because the module has no such pin. Dividers need another solution, such as finding them in the IR, where each `as_clock` starts a domain.
-- **SDC and our IR have opposite defaults.** Clocks are related in SDC unless `set_clock_groups` or a false path says otherwise, and unknown in the IR. So reading an SDC has to write `sync` facts too.
-- **Step 1:** `--sdc FILE` for `route.py` and `compare_yosys.py`, and the `clocks` facts of the IR from it. That replaces `--asynchronous`.
-- **Step 2:** a period for each clock in the mapper's timer, and no timing between unrelated clocks. Now every path gets the one `--period`, so logic on a slow clock is sized for the fast one.
+**Next, when it's needed:** let the mapper read the same file, with a period for each clock, such as `clock NAME period PS`. Now every path gets the one `--period`, so logic on a slow clock is sized for the fast one. Related clocks can become `clocks sync` facts of the IR.
+
+**If we need SDC later,** let OpenSTA read it, as Jacquard does (its Decision 0037). SDC is a Tcl script, so don't parse it ourselves.
+
+- **OpenSTA can read it before there's a netlist.** A Verilog module with only the ports of the design is enough, with any Liberty file. `write_sdc` then gives plain commands without variables or loops. That was tried with OpenSTA 3.2.0 on a small SDC with a loop, a divided clock on a port, clock groups, port delays and path exceptions.
+- **A misspelled port is only a warning there,** and the clock becomes a virtual one. We'd have to make that an error.
+- **Clocks on internal pins don't work that way.** A divided clock on `u_div/q_reg/Q` stops with an error, because the module has no such pin. Dividers could be found in the IR, where each `as_clock` starts a domain.
+- **SDC and our IR have opposite defaults.** Clocks are related in SDC unless it says otherwise, and unknown in the IR.
 
 ## Critical context
 
