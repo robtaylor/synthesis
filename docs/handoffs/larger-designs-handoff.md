@@ -10,7 +10,7 @@
 
 **Next session should pick up:** the numbered steps in follow-up 14, which end with routing the small NVDLA (WS5). It's compared with Yosys and mostly proved, with results in the [plan](../plans/larger-designs.md). Follow-ups 11 and 13 are about its run time and the rest of the proof. The rest of Gemmini was dropped on 2026-12-31, because LogikBench has better designs with memories and controllers.
 
-**State on 2027-01-01:** #33 to #46 are merged. A file that describes the clocks is proposed (follow-up 15).
+**State on 2027-01-01:** #33 to #46 are merged. Reading the clocks from an SDC is proposed (follow-up 15).
 
 **Verification command:**
 
@@ -209,12 +209,15 @@ Counting half a period would need a second clock edge in the timer, and `flow.bl
 8. **For everyday comparisons, use `--global-only`.** The user agreed to keep full routing for milestones. On five Ibex modules it gives the same order of the tools in half the time. `ibex_id_stage` failed both ways, because its pins don't fit around the core. It needs a lower `--utilization`.
 9. **Check the free memory first.** On 2027-01-01 the computer had 28 of 30 GB of swap in use, mostly for other work and for Docker's virtual machine. That one keeps its 15 GB until Docker is restarted, which would stop a database of the user, so ask.
 
-### 15. A file that describes the clocks (proposed, waiting for the user)
+### 15. Clocks from the SDC (proposed, waiting for the user)
 
-On 2027-01-01 the user suggested a config file for the clocks of a design, like the one of [Jacquard](https://gpu-eda.github.io/Jacquard/timing-violations.html#clocks-that-differ-from-the-sdc). The answer was yes, with a question that's still open: a small format of our own in the style of the `--keep` files, or SDC as the input from the start.
+On 2027-01-01 the user suggested a config file for the clocks of a design, and then to look at how Jacquard reads SDC. It doesn't parse SDC, because that's a Tcl script. OpenSTA runs it, and `dump_timing.tcl` writes each clock with its sources, period and edges. Its Decision 0037 takes the clocks from the design and the SDC, and stops if they disagree. So the proposal is now SDC as the input, instead of a format of our own.
 
-- **Proposed format:** lines such as `clock dla_core_clk period 1000`, `clock div2 from dla_core_clk divide 2` and `sync clk_a clk_b`. Clocks are unrelated unless the file says otherwise, as in the [IR](../spec/ir-text-format.md). A clock that the design doesn't have, or that the file leaves out, is an error.
-- **Step 1:** read the file, turn it into the `clocks` facts of the IR, and write SDC from it in `route.py` and `compare_yosys.py`. That replaces `--asynchronous`.
+- **OpenSTA can read it before there's a netlist.** A Verilog module with only the ports of the design is enough, with any Liberty file. `write_sdc` then gives plain commands without variables or loops, which are easy to read. That was tried with OpenSTA 3.2.0 on a small SDC with a loop, a divided clock on a port, clock groups, port delays and path exceptions (`$S/sdc`).
+- **A misspelled port is only a warning there,** and the clock becomes a virtual one. We have to make that an error, and also a clock input that the SDC leaves out.
+- **Clocks on internal pins don't work that way.** A divided clock on `u_div/q_reg/Q` stops with an error, because the module has no such pin. Dividers need another solution, such as finding them in the IR, where each `as_clock` starts a domain.
+- **SDC and our IR have opposite defaults.** Clocks are related in SDC unless `set_clock_groups` or a false path says otherwise, and unknown in the IR. So reading an SDC has to write `sync` facts too.
+- **Step 1:** `--sdc FILE` for `route.py` and `compare_yosys.py`, and the `clocks` facts of the IR from it. That replaces `--asynchronous`.
 - **Step 2:** a period for each clock in the mapper's timer, and no timing between unrelated clocks. Now every path gets the one `--period`, so logic on a slow clock is sized for the fast one.
 
 ## Critical context
