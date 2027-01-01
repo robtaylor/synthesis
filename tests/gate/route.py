@@ -90,23 +90,25 @@ def summarize(
 
 
 def constraints(platform: Platform, summary: dict, period: float, latency: float, asynchronous: bool) -> str:
-    # Ports that share a clock are timed as synchronous, and the flow then repairs hold times between them.
     ports = summary["clocks"]
-    clocks = [[port] for port in ports] if asynchronous else [ports] if ports else []
+    # Ports that share a clock are timed as synchronous, and the flow then repairs hold times between them.
+    if asynchronous:
+        clocks = {f"c{number or ''}": port for number, port in enumerate(ports)}
+    else:
+        clocks = {"c": " ".join(ports)} if ports else {}
     load = summary["load"]
     if platform.capacitance != 1:
         load = f"{float(load) / platform.capacitance:.6g}"
     lines = [f"create_clock -name io -period {period}", f"set_clock_latency {latency} [get_clocks io]"]
-    inputs = "[all_inputs]"
-    for number, group in enumerate(clocks):
+    inputs = "[all_inputs -no_clocks]" if ports else "[all_inputs]"
+    for name, members in clocks.items():
         lines += [
-            f"create_clock -name c{number or ''} -period {period} [get_ports {{{' '.join(group)}}}]",
-            f"set_clock_latency {latency} [get_clocks c{number or ''}]",
+            f"create_clock -name {name} -period {period} [get_ports {{{members}}}]",
+            f"set_clock_latency {latency} [get_clocks {name}]",
         ]
-        inputs = "[all_inputs -no_clocks]"
+    # A single group would be cut off from `io` too.
     if len(clocks) > 1:
-        groups = " ".join(f"-group c{number or ''}" for number in range(len(clocks)))
-        lines.append(f"set_clock_groups -asynchronous {groups}")
+        lines.append("set_clock_groups -asynchronous " + " ".join(f"-group {name}" for name in clocks))
     return "\n".join(
         [
             *lines,
@@ -261,7 +263,8 @@ def add_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--asynchronous",
         action="store_true",
-        help="the clock ports have nothing to do with each other, so don't time paths between them",
+        help="the clock ports have nothing to do with each other, so don't time paths between them. "
+        "If such a path was the slowest before placement, lower --tightness",
     )
     parser.add_argument(
         "--global-only",
