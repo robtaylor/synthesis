@@ -43,7 +43,7 @@ priv struct Preparation {
 
 /// Adds buffers to a net until its driver can manage the load. The sinks nearest the end of their paths go
 /// behind the buffers. Returns the load and height that are left.
-priv fn Preparation.finish(mut p: Preparation, mut n: Netlist, m: synth.tech.Model, net: u64, from: Vec<u64>, limit: f64) -> (f64, u64) {
+priv fn Preparation.finish(mut p: Preparation, mut n: Netlist, m: synth.tech.Model, net: u64, from: u64, limit: f64) -> (f64, u64) {
     let sinks = p.sinks[net].clone()
     sinks.sort_by({ a, b => b.height.cmp(a.height) })
     let total = p.fixed[net]
@@ -68,7 +68,7 @@ priv fn Preparation.finish(mut p: Preparation, mut n: Netlist, m: synth.tech.Mod
             if s.is_macro { n.macros[s.index].nets[s.pin] = .Some(output) } else { n.instances[s.index].inputs[s.pin] = output }
             taken += 1
         }
-        n.instances.push(Instance.unnamed(p.buffer, size, [net], output, from.clone()))
+        n.instances.push(Instance { family: p.buffer, size, inputs: [net], output, from })
         total += buffer_load
         let added = Sink { index: instance, is_macro: false, pin: 0, load: buffer_load, height: height + 1 }
         let place = sinks.find_index { s => s.height < added.height } ?? sinks.len()
@@ -114,13 +114,15 @@ pub fn Netlist.prepare(mut n: Netlist, m: synth.tech.Model, t: Timer, buffer: u6
     for (net, node) in n.macro_outputs(m) {
         // They get twice the usual time, because nothing here can make the driver stronger, and a buffer takes time too.
         let own = load_limit(t.resistance(n, m, net), 2.0 * budget)
-        p.finish(mut n, m, net, [node], std.num.min(most, own))
+        let from = n.origins.add([node])
+        p.finish(mut n, m, net, from, std.num.min(most, own))
     }
     for port in 0..n.ports.len() {
         if !n.ports[port].is_input { continue }
+        let from = n.origins.add([n.ports[port].node])
         for x in n.ports[port].nets.clone() {
             if t.is_clock[x] { continue }
-            p.finish(mut n, m, x, [n.ports[port].node], load_limit(t.resistance(n, m, x), budget))
+            p.finish(mut n, m, x, from, load_limit(t.resistance(n, m, x), budget))
         }
     }
 }
@@ -318,8 +320,8 @@ priv fn Netlist.isolate(mut n: Netlist, t: Timer, m: synth.tech.Model, buffer: u
         if relaxed.is_empty() || load < 1.5 * t.drives[buffer][size].loads[0] { continue }
         let output = n.add_net()
         for s in relaxed { n.instances[s.0].inputs[s.1] = output }
-        let from: Vec<u64> = if t.driver[net] == NOBODY { [ports.lookup(net) ?? 0] } else { n.instances[t.driver[net]].from.clone() }
-        n.instances.push(Instance.unnamed(buffer, size, [net], output, move from))
+        let from = if t.driver[net] == NOBODY { n.origins.add([ports.lookup(net) ?? 0]) } else { n.instances[t.driver[net]].from }
+        n.instances.push(Instance { family: buffer, size, inputs: [net], output, from })
         added += 1
     }
     added

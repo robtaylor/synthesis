@@ -122,7 +122,7 @@ priv fn Built.is_dropped(b: Built) -> bool { b.netlist.name.is_empty() }
 /// Drops the netlists of all results but some. They take most of the memory, and the report only needs the rest.
 priv fn drop_netlists(mut built: Vec<Built>, keep: Vec<u64>) {
     for k in 0..built.len() {
-        if !keep.contains(k) { built[k].netlist = Netlist { name: "", families: [], instances: [], macros: [], nets: 0, ports: [] } }
+        if !keep.contains(k) { built[k].netlist = Netlist.empty("") }
     }
 }
 
@@ -222,7 +222,8 @@ priv fn Kit.draft(kit: Kit, u: Unit, c: Candidate) -> Draft needs { std.sys.Fs, 
     let mapped = abc.map(low, kit.gates, low.input_names(u.module), c.arrivals)?
     let recovery = mapped.recover(low.graph, low.outputs, low.owners)
     let (netlist, starts) = assemble(u.module, low, kit.gates, mapped, kit.model)?
-    Draft { way: c.clone(), netlist: move netlist, starts: move starts, recovery }
+    // Drafts stay until the end, and a copy has no room to spare.
+    Draft { way: c.clone(), netlist: netlist.clone(), starts: move starts, recovery }
 }
 
 /// Buffers and sizes a draft.
@@ -230,9 +231,10 @@ priv fn Kit.finish(kit: Kit, draft: Draft, aim: Aim) -> Built {
     let n = draft.netlist.clone()
     let around = Surroundings { driver: kit.driver.clone(), load: kit.load, period: aim.period, bounds: aim.bounds.clone() }
     let t = n.optimize(kit.model, move around, kit.gates.buffer, kit.gates.fo4.delay, kit.options.leakage_weight)
-    let tied = n.clone()
-    tied.tie_off(kit.model)
-    Built { delay: aim.period - t.worst, area: tied.area(kit.model), leakage: tied.leakage(kit.model), netlist: move n }
+    // The copy takes less memory, because `n` has room for more buffers.
+    let netlist = n.clone()
+    n.tie_off(kit.model)
+    Built { delay: aim.period - t.worst, area: n.area(kit.model), leakage: n.leakage(kit.model), netlist }
 }
 
 /// Buffers and sizes drafts at the same time.
@@ -299,6 +301,7 @@ priv struct More {
 priv fn Kit.build(kit: Kit, units: Vec<Unit>, k: u64, candidates: Vec<Candidate>) -> More needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { MapError, FormatError, synth.ir.Loop, std.sys.IoError } {
     let drafts = kit.draft_all(units, [(k, c.clone()) for c in candidates])?
     let built = kit.finish_all(drafts, units[k].usual())
+    kit.thin(units[k].period, drafts, mut built)
     More { drafts: move drafts, built: move built }
 }
 
@@ -312,16 +315,24 @@ priv fn Kit.build_all(kit: Kit, move given: Unit, candidates: Vec<Candidate>) ->
     u
 }
 
-/// Chooses the draft to use. The netlists of the others take a lot of memory, so they go, unless `refine` starts from them.
+/// Drops the netlists that lose against others here, because they take a lot of memory. `refine` starts from all of them if
+/// there's a period, but it only runs for a design that has other modules or macros.
+priv fn Kit.thin(kit: Kit, period: f64, drafts: Vec<Draft>, mut built: Vec<Built>) {
+    if built.is_empty() || (period > 0.0 && !drafts[0].netlist.macros.is_empty()) { return }
+    let best = best_of(built, period, kit.options.leakage_weight)
+    drop_netlists(mut built, [best])
+}
+
+/// Chooses the draft to use.
 priv fn Kit.choose(kit: Kit, mut u: Unit) {
     u.best = best_of(u.built, u.period, kit.options.leakage_weight)
     if u.built[u.best].is_dropped() {
-        // It can be better than new ones without having been the best before. Sizing it again gives the same netlist.
+        // It can be the best of all without having been the best of those that it came with. Sizing it again gives the same netlist.
         let again = kit.finish(u.drafts[u.best], u.usual())
         assert again.delay == u.built[u.best].delay
         u.built[u.best] = move again
     }
-    if u.period <= 0.0 { drop_netlists(mut u.built, [u.best]) }
+    kit.thin(u.period, u.drafts, mut u.built)
 }
 
 /// The logic for each style, without repeats. Few modules have something for all styles.
@@ -836,6 +847,7 @@ priv fn Kit.map_part(kit: Kit, job: Job, d: synth.ir.Design, x: Ready) -> Fate n
         let is_stale = old.netlist().macros.any({ y => kit.model.library.cells[y.cell].is_module() })
         let rebuilt = if is_stale { kit.finish_all(old.drafts, old.usual()) } else { [] }
         let best = if is_stale { best_of(rebuilt, period, kit.options.leakage_weight) } else { old.best }
+        kit.thin(period, old.drafts, mut rebuilt)
         let others = if completes && !old.is_full { kit.others(old, best) } else { [] }
         return .Again { rebuilt, more: kit.build(job.before, at, others)? }
     }
