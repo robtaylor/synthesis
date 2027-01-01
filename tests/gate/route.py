@@ -22,6 +22,7 @@ import signal
 import statistics
 import subprocess
 import sys
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
@@ -65,6 +66,10 @@ export MAX_ROUTING_LAYER = M7
 TOOLS = ("ours", "yosys")
 # The utilization of small designs, in percent.
 SPARSE = 20
+# The runs that haven't finished.
+RUNNING: set[subprocess.Popen] = set()
+STARTING = threading.Lock()
+STOPPING = threading.Event()
 
 
 def summarize(
@@ -120,21 +125,36 @@ def run_flow(options: argparse.Namespace, root: Path, work: Path, log: TextIO) -
         command += ["-w", "/OpenROAD-flow-scripts/flow", options.image, "timeout", str(options.seconds), "make", *make]
         # The container stops by itself.
         seconds = None
-    # Its own process group, so that the tools stop together with `make`.
-    flow = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    with STARTING:
+        if STOPPING.is_set():
+            return
+        # Its own process group, so that the tools stop together with `make`.
+        flow = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        RUNNING.add(flow)
     try:
         flow.wait(seconds)
-    except BaseException as error:
+    except subprocess.TimeoutExpired:
         os.killpg(flow.pid, signal.SIGTERM)
         flow.wait()
-        if not isinstance(error, subprocess.TimeoutExpired):
-            raise
+    finally:
+        RUNNING.discard(flow)
+
+
+def stop_all() -> None:
+    """Stops all runs and lets no other start. Only the main thread gets a Ctrl-C."""
+    with STARTING:
+        STOPPING.set()
+        for flow in list(RUNNING):
+            if flow.poll() is None:
+                os.killpg(flow.pid, signal.SIGTERM)
 
 
 def route(options: argparse.Namespace, design: Path, summary: dict, tool: str, seed: int) -> dict:
     """The metrics of one run, or its error."""
     platform = PLATFORMS[options.platform]
-    work = design / summary.get("folder", "route") / f"{tool}-{seed}"
+    # Runs without Docker are kept apart, because their tools have other versions.
+    folder = summary.get("folder", "route") + ("-native" if options.flow else "")
+    work = design / folder / f"{tool}-{seed}"
     # Docker has the run in /work.
     root = work.resolve() if options.flow else Path("/work")
     netlists = summary["netlists"][tool]
@@ -174,6 +194,8 @@ export OR_SEED = {seed}
         "netlist.v": (design / netlists[seed % len(netlists)]).read_text(),
     }
     inputs |= {view.name: view.read_text() for f in own for view in (f, f.with_suffix(".lef"))}
+    if options.flow:
+        inputs["flow"] = f"{options.flow.resolve()}\n{os.environ.get('OPENROAD_EXE')}\n"
     same = work.exists() and all((work / n).exists() and (work / n).read_text() == t for n, t in inputs.items())
     if not same:
         # Only ever remove a directory that this script made.
@@ -232,7 +254,7 @@ def add_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--flow",
         type=Path,
-        help="run the flow in this directory of OpenROAD-flow-scripts, without Docker. route.nix has the tools for it",
+        help="run without Docker, with this `flow` directory of OpenROAD-flow-scripts. route.nix has it and the tools",
     )
     parser.add_argument("--only", nargs="*", default=[], help="modules to route, instead of all of them")
 
@@ -243,6 +265,9 @@ def main() -> int:
     add_options(parser)
     parser.add_argument("--equal-speed", action="store_true")
     options = parser.parse_args()
+    if options.flow:
+        assert (options.flow / "Makefile").exists(), f"{options.flow} isn't the flow directory"
+        assert not re.search(r"\s", str(options.directory.resolve())), "make can't handle spaces in paths"
     designs = {}
     for path in sorted(options.directory.glob("*/summary.json")):
         summary = json.loads(path.read_text())
@@ -257,33 +282,38 @@ def main() -> int:
     seeds = range(1, options.runs + 1)
     failed = False
     with ThreadPoolExecutor(options.jobs) as pool:
-        runs = {
-            (top, tool, seed): pool.submit(route, options, *designs[top], tool, seed)
-            for top in designs
-            for seed in seeds
-            for tool in TOOLS
-        }
-        for top in designs:
-            results = {}
-            for tool in TOOLS:
-                done = [runs[top, tool, seed].result() for seed in seeds]
-                results[tool] = [r for r in done if "error" not in r]
-                for error in sorted({r["error"] for r in done if "error" in r}):
-                    failed = True
-                    print(f"{top} {tool}: {error}")
-            if not all(results.values()):
-                continue
-            delays, areas, inside = (
-                {t: [r[k] for r in rs] for t, rs in results.items()} for k in ("delay", "area", "inside")
-            )
-            ratios = [statistics.median(x["ours"]) / statistics.median(x["yosys"]) for x in (delays, areas)]
-            is_clear = any(clearly_faster(delays[x], delays[y]) for x, y in (TOOLS, TOOLS[::-1]))
-            print(
-                f"{top:24} delay {spread(delays['ours'])} | {spread(delays['yosys'])} | {ratios[0]:.3f}"
-                f"{' ' if is_clear else '~'} area {spread(areas['ours'])} | {spread(areas['yosys'])} | {ratios[1]:.3f}"
-                f" between registers {spread(inside['ours'])} | {spread(inside['yosys'])}",
-                flush=True,
-            )
+        try:
+            runs = {
+                (top, tool, seed): pool.submit(route, options, *designs[top], tool, seed)
+                for top in designs
+                for seed in seeds
+                for tool in TOOLS
+            }
+            for top in designs:
+                results = {}
+                for tool in TOOLS:
+                    done = [runs[top, tool, seed].result() for seed in seeds]
+                    results[tool] = [r for r in done if "error" not in r]
+                    for error in sorted({r["error"] for r in done if "error" in r}):
+                        failed = True
+                        print(f"{top} {tool}: {error}")
+                if not all(results.values()):
+                    continue
+                delays, areas, inside = (
+                    {t: [r[k] for r in rs] for t, rs in results.items()} for k in ("delay", "area", "inside")
+                )
+                ratios = [statistics.median(x["ours"]) / statistics.median(x["yosys"]) for x in (delays, areas)]
+                is_clear = any(clearly_faster(delays[x], delays[y]) for x, y in (TOOLS, TOOLS[::-1]))
+                print(
+                    f"{top:24} delay {spread(delays['ours'])} | {spread(delays['yosys'])} | {ratios[0]:.3f}"
+                    f"{' ' if is_clear else '~'} area {spread(areas['ours'])} | {spread(areas['yosys'])} | {ratios[1]:.3f}"
+                    f" between registers {spread(inside['ours'])} | {spread(inside['yosys'])}",
+                    flush=True,
+                )
+        except BaseException:
+            pool.shutdown(wait=False, cancel_futures=True)
+            stop_all()
+            raise
     return int(failed)
 
 
