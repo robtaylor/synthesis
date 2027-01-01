@@ -202,7 +202,17 @@ Compared with Yosys and ABC on the same day, with one run each, the same cells a
 - **Registers make up nearly all of the difference in area.** Yosys joins registers that are the same, and removes those that are constant. Ours does too since #40, inside each module. Since #41 it also leaves out what does nothing because of the rest of the design. With `--period 1000` it now gets 997 ps with an area of 177,696 and 146,052 register bits, in 9 minutes from a cache that was partly filled. That's 23% faster than Yosys with 2% less area.
 - **The proof of that newer netlist:** 122 of its 129 modules are proved, and none is wrong. The other seven weren't: six had run out of time before and were left out, and `NV_NVDLA_CDP_DP_cvtin` hadn't finished after 25 minutes. The 10,792 register bits that are left out because of the rest of the design are proved in one step, in about 80 seconds. It rejects all of 20 wrong claims. The top module isn't proved.
 - **Aiming for less speed didn't save area,** because fewer modules are on slow paths then, so fewer are inlined.
-- **Falling edges:** NVDLA models its clock gates with a register on the falling edge, so the paths to them only have half a period. Our timer gives them a full one. On 2027-01-01, the mapper replaced 64 of these registers with real clock gates, see [Clock gates in the RTL](../architecture/mapping.md#clock-gates-in-the-rtl). Another 38 stay, nearly all because a reset could change their enable while their clock is off. The slowest path between registers still takes 997 ps, and the area is 177,775. But the slowest path to one of the 38 takes 799 ps, so it would need a period of 1,600. Before routing, those need clock gates too, and so do the ones in the netlist of Yosys.
+- **Falling edges:** NVDLA models its clock gates with a register on the falling edge, so the paths to them only have half a period. Our timer gives them a full one. On 2027-01-01, the mapper replaced 64 of these registers with real clock gates, see [Clock gates in the RTL](../architecture/mapping.md#clock-gates-in-the-rtl). Another 38 stay, nearly all because a reset could change their enable while their clock is off. The slowest path between registers still takes 997 ps, and the area is 177,775. But the slowest path to one of the 38 takes 799 ps, so it would need a period of 1,600.
+- **With `--clock-gates trust`,** all of them become clock gates, and no path ends at a falling edge any more. Yosys got a clock gating cell inside `CKLNQD12` too. That's the fair comparison, and ours is 17% faster with 1.6% less area. Without clock gates it was 23%, but those netlists had half-period paths that don't fit. Both results are single runs before placement, with all cells of the library:
+
+  | 2027-01-01 | Ours, `--period 1000` | Yosys |
+  |---|---|---|
+  | Slowest path, ps | 997 | 1203 |
+  | Cell area | 177,841 | 180,821 |
+  | Of that, logic | 46,264 | 49,384 |
+  | Of that, registers and clock gates | 45,612 | 45,472 |
+
+- **The proof with the safe clock gates:** 136 of 137 modules are proved and none is wrong. `NV_NVDLA_CMAC_core` ran out of time after 25 minutes. The top and seven others that are slow weren't tried. With `--clock-gates trust`, every clock gate has been paired with the one in the RTL, but the modules haven't been proved again.
 - **Resets:** Yosys leaves three reset nets with up to 18,602 loads without buffers, because place and route adds them. Paths through them are left out for Yosys.
 
 **Exit criteria:**
