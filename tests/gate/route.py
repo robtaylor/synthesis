@@ -1,7 +1,7 @@
 """Place and route netlists from compare_yosys.py with OpenROAD-flow-scripts, and compare the results.
 
     python3 tests/gate/route.py DIRECTORY [--runs 5] [--jobs 3] [--platform asap7] [--utilization 50]
-        [--equal-speed] [--flow DIR] [--global-only] [--asynchronous]
+        [--equal-speed] [--flow DIR] [--global-only] [--clocks FILE]
 
 DIRECTORY is what compare_yosys.py got as `--keep`. The flow runs in Docker, or without it with --flow. Each netlist is routed several
 times with different random seeds, because a single run is noisy. For Yosys, each run takes another of its
@@ -89,18 +89,45 @@ def summarize(
     }
 
 
-def constraints(platform: Platform, summary: dict, period: float, latency: float, asynchronous: bool) -> str:
-    ports = summary["clocks"]
+def read_clocks(path: Path, ports: list[str]) -> list[list[str]]:
+    """The clock ports in groups that have nothing to do with each other.
+
+    The file has a line `clock NAME` for each clock port of the design, and `sync NAME NAME...` for clocks whose
+    paths to each other count. A comment starts with a `#` at the start of a word.
+    """
+    groups: list[list[str]] = []
+    for number, line in enumerate(path.read_text().splitlines(), 1):
+        place = f"{path}:{number}: error:"
+        words = re.sub(r"(^|\s)#.*", "", line).split()
+        if not words:
+            continue
+        kind, *names = words
+        known = [name for group in groups for name in group]
+        if kind == "clock" and len(names) == 1:
+            assert names[0] in ports, f"{place} the design has no clock port {names[0]}, only {' '.join(ports)}"
+            assert names[0] not in known, f"{place} {names[0]} is there twice"
+            groups.append(names)
+        elif kind == "sync" and len(set(names)) > 1:
+            for name in names:
+                assert name in known, f"{place} no line before this one says 'clock {name}'"
+            apart = [group for group in groups if not set(group) & set(names)]
+            groups = [*apart, [name for group in groups if group not in apart for name in group]]
+        else:
+            raise AssertionError(f"{place} expected 'clock NAME' or 'sync NAME NAME...'")
+    missing = set(ports) - {name for group in groups for name in group}
+    assert not missing, f"{path}: error: clock ports without a line: {' '.join(sorted(missing))}"
+    # The order of the lines doesn't change the constraints, so that finished runs are used again.
+    return sorted((sorted(group, key=ports.index) for group in groups), key=lambda group: ports.index(group[0]))
+
+
+def constraints(platform: Platform, summary: dict, period: float, latency: float, groups: list[list[str]]) -> str:
     # Ports that share a clock are timed as synchronous, and the flow then repairs hold times between them.
-    if asynchronous:
-        clocks = {f"c{number or ''}": port for number, port in enumerate(ports)}
-    else:
-        clocks = {"c": " ".join(ports)} if ports else {}
+    clocks = {f"c{number or ''}": " ".join(group) for number, group in enumerate(groups)}
     load = summary["load"]
     if platform.capacitance != 1:
         load = f"{float(load) / platform.capacitance:.6g}"
     lines = [f"create_clock -name io -period {period}", f"set_clock_latency {latency} [get_clocks io]"]
-    inputs = "[all_inputs -no_clocks]" if ports else "[all_inputs]"
+    inputs = "[all_inputs -no_clocks]" if clocks else "[all_inputs]"
     for name, members in clocks.items():
         lines += [
             f"create_clock -name {name} -period {period} [get_ports {{{members}}}]",
@@ -166,6 +193,8 @@ def route(options: argparse.Namespace, design: Path, summary: dict, tool: str, s
     # Docker has the run in /work.
     root = work.resolve() if options.flow else Path("/work")
     netlists = summary["netlists"][tool]
+    ports = summary["clocks"]
+    groups = summary.get("groups", [ports] if ports else [])
     period = round(options.tightness * min(summary["delays"].values()), 1)
     utilization = min(options.utilization, SPARSE) if summary["area"] < platform.small else options.utilization
     macros = [Path(f) for f in summary.get("macros", [])]
@@ -198,9 +227,7 @@ export GPL_RANDOM_SEED = {seed}
 export GRT_SEED = {seed}
 export OR_SEED = {seed}
 {platform.settings}{views if macros else ""}{"export SKIP_DETAILED_ROUTE = 1" if options.global_only else ""}""",
-        "constraint.sdc": constraints(
-            platform, summary, period, options.latency or platform.latency, options.asynchronous
-        ),
+        "constraint.sdc": constraints(platform, summary, period, options.latency or platform.latency, groups),
         "netlist.v": (design / netlists[seed % len(netlists)]).read_text(),
     }
     inputs |= {view.name: view.read_text() for f in own for view in (f, f.with_suffix(".lef"))}
@@ -261,12 +288,6 @@ def add_options(parser: argparse.ArgumentParser) -> None:
         help="how long the clock takes to the registers. Large designs need more than the default",
     )
     parser.add_argument(
-        "--asynchronous",
-        action="store_true",
-        help="the clock ports have nothing to do with each other, so don't time paths between them. "
-        "If such a path was the slowest before placement, lower --tightness",
-    )
-    parser.add_argument(
         "--global-only",
         action="store_true",
         help="leave out detailed routing, which takes the most time and memory, and time the wires of the global router",
@@ -285,6 +306,13 @@ def main() -> int:
     parser.add_argument("directory", type=Path)
     add_options(parser)
     parser.add_argument("--equal-speed", action="store_true")
+    parser.add_argument(
+        "--clocks",
+        type=Path,
+        help="a file with a line 'clock NAME' for each clock port, and then 'sync NAME NAME...' for related ones. "
+        "Paths between others aren't timed. If such a path was the slowest before placement, lower --tightness. "
+        "Without the file, all clock ports are one clock. Use --only if the designs have different clock ports",
+    )
     options = parser.parse_args()
     if options.flow:
         assert (options.flow / "Makefile").exists(), f"{options.flow} isn't the flow directory"
@@ -298,6 +326,8 @@ def main() -> int:
             summary["delays"] = {"yosys": summary["delays"]["yosys"]}
             summary["folder"] = "route-equal"
         if not options.only or summary["top"] in options.only:
+            if options.clocks:
+                summary["groups"] = read_clocks(options.clocks, summary["clocks"])
             designs[summary["top"]] = (path.parent, summary)
     assert designs, "nothing to route"
     seeds = range(1, options.runs + 1)
