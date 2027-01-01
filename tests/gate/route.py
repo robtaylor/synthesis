@@ -1,7 +1,7 @@
 """Place and route netlists from compare_yosys.py with OpenROAD-flow-scripts, and compare the results.
 
     python3 tests/gate/route.py DIRECTORY [--runs 5] [--jobs 3] [--platform asap7] [--utilization 50]
-        [--equal-speed] [--flow DIR]
+        [--equal-speed] [--flow DIR] [--global-only]
 
 DIRECTORY is what compare_yosys.py got as `--keep`. The flow runs in Docker, or without it with --flow. Each netlist is routed several
 times with different random seeds, because a single run is noisy. For Yosys, each run takes another of its
@@ -154,6 +154,7 @@ def route(options: argparse.Namespace, design: Path, summary: dict, tool: str, s
     platform = PLATFORMS[options.platform]
     # Runs without Docker are kept apart, because their tools have other versions.
     folder = summary.get("folder", "route") + ("-native" if options.flow else "")
+    folder += "-global" if options.global_only else ""
     work = design / folder / f"{tool}-{seed}"
     # Docker has the run in /work.
     root = work.resolve() if options.flow else Path("/work")
@@ -189,7 +190,7 @@ export PLACE_DENSITY_LB_ADDON = 0.20
 export GPL_RANDOM_SEED = {seed}
 export GRT_SEED = {seed}
 export OR_SEED = {seed}
-{platform.settings}{views if macros else ""}""",
+{platform.settings}{views if macros else ""}{"export SKIP_DETAILED_ROUTE = 1" if options.global_only else ""}""",
         "constraint.sdc": constraints(platform, summary, period, options.latency or platform.latency),
         "netlist.v": (design / netlists[seed % len(netlists)]).read_text(),
     }
@@ -249,6 +250,11 @@ def add_options(parser: argparse.ArgumentParser) -> None:
         "--latency",
         type=float,
         help="how long the clock takes to the registers. Large designs need more than the default",
+    )
+    parser.add_argument(
+        "--global-only",
+        action="store_true",
+        help="leave out detailed routing, which takes the most time and memory, and time the wires of the global router",
     )
     parser.add_argument("--image", default="openroad/orfs:latest")
     parser.add_argument(
