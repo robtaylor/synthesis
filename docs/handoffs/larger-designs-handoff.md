@@ -191,9 +191,12 @@ Counting half a period would need a second clock edge in the timer, and `flow.bl
 
 **Next: route NVDLA with both tools.**
 
-1. Map it again without the cells that the flow avoids: `--dont-use '*x1p*_ASAP7*,*xp*_ASAP7*,SDF*'`. The `ICG*` have to stay allowed here. Yosys needs the same cells in `$S/nvyosys/gated/abc.py`, which starts from `generic.il`.
-2. Write a `summary.json` with `$S/nvdla/ram/rams.lib` as a macro. `route.py` takes the LEF next to it. A small design with one RAM went through the whole flow that way (`$S/rtest` in the scratchpad).
-3. Use `--latency`, as for the Gemmini arrays. Docker has 8 cores and 14.6 GB. An array with 940,016 cells ran out of memory and one with 762,976 didn't. NVDLA has about 794,000.
+`$S` is the scratchpad of the session, `/private/tmp/claude-501/s/723884178134/scratchpad`.
+
+1. **Both netlists without the cells that the flow avoids are made** (2027-01-01). Ours is `$S/mem/nvroute.v`, mapped with `--dont-use '*x1p*_ASAP7*,*xp*_ASAP7*,SDF*'`, because the `ICG*` have to stay allowed here. It gets 999 ps before placement, with an area of 193,104 and 790,815 cells. That of Yosys is `$S/nvyosys/gated/yosys_route.v`, made by `abc_route.py`, with 1315 ps, an area of 196,840 and 834,445 cells.
+2. **The delay of Yosys has to leave out its reset nets,** which it doesn't buffer. `sta.py` reads them from `resets.txt`, and `resets.py` writes that for one netlist. With the list of another netlist, the slowest path is a reset with 33 ns, which means nothing.
+3. **Run `$S/nvroute/setup.py OURS YOSYS`** with both delays in ps. It writes the `summary.json`, with `$S/nvdla/ram/rams.lib` as a macro. `route.py` takes the LEF next to it. A small design with one RAM went through the whole flow that way (`$S/rtest`). `one/NV_nvdla/` also needs the netlist of Yosys as `yosys.v`.
+4. **Route one tool at a time,** ours first: `python3 one_tool.py ours one --runs 1 --jobs 1 --cores 6 --seconds 28800 --latency 400` in `$S/nvroute`. The other tool is reported as "left out". Ours was started on 2027-01-01. Docker has 8 cores and 14.6 GB. An array with 940,016 cells ran out of memory and one with 762,976 didn't, so both netlists could fail.
 
 ## Critical context
 
