@@ -84,7 +84,7 @@ pub fn Netlist.prepare(mut n: Netlist, m: synth.tech.Model, t: Timer, buffer: u6
     let count = n.instances.len()
     let p = Preparation { buffer, budget, sinks: [[] for _ in 0..n.nets], fixed: t.fixed_loads.clone() }
     for net in 0..n.nets {
-        for x in t.captures[net] {
+        for x in t.boundary(net).captures {
             let pin = m.library.cells[x.1].pins[x.2]
             p.fixed[net] -= pin.capacitance
             // A kept module can have a lot of logic behind a pin. Its setup time says how much.
@@ -154,9 +154,9 @@ priv fn Netlist.lock_around(n: Netlist, t: Timer, i: u64, mut locked: Vec<bool>)
     for x in n.instances[i].inputs {
         if t.is_clock[x] { continue }
         if t.driver[x] != NOBODY { locked[t.driver[x]] = true }
-        for s in t.sinks[x] { locked[s.0] = true }
+        for s in t.sinks_of(x) { locked[s.0] = true }
     }
-    for s in t.sinks[n.instances[i].output] { locked[s.0] = true }
+    for s in t.sinks_of(n.instances[i].output) { locked[s.0] = true }
 }
 
 priv fn Netlist.sizes(n: Netlist) -> Vec<u64> { [x.size for x in n.instances] }
@@ -306,11 +306,11 @@ priv fn Netlist.isolate(mut n: Netlist, t: Timer, m: synth.tech.Model, buffer: u
     let ports: Map<u64, u64> = Map.new()
     for p in n.ports { if p.is_input { for x in p.nets { ports.insert(x, p.node) } } }
     for (net, node) in n.macro_outputs(m) { ports.insert(net, node) }
-    for net in 0..t.sinks.len() {
-        if t.is_clock[net] || t.slack(net) > limit || t.sinks[net].len() < 3 { continue }
+    for net in 0..t.driver.len() {
+        if t.is_clock[net] || t.slack(net) > limit || t.sinks_of(net).len() < 3 { continue }
         let relaxed: Vec<(u64, u64)> = []
         let load: f64 = 0.0
-        for s in t.sinks[net] {
+        for s in t.sinks_of(net) {
             let slack = t.sink_slack(n, m, s, t.waves[net])
             if slack < t.worst + wait * 1.5 { continue }
             relaxed.push(s)
