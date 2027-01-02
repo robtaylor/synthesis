@@ -15,7 +15,7 @@ With `--ir`, designs come as IR, and are only proved. That suits designs that ta
 is how long each proof can take, and `--must-finish` makes a proof that takes longer an error.
 
 `--break` tests the proof itself. It inverts one input of a gate, N times for each module, and puts one register on the
-other edge of its clock, N times too. The proof has to fail each time.
+other edge of its clock or on another clock, N times too. The proof has to fail each time.
 """
 
 import argparse
@@ -346,8 +346,8 @@ def with_latches(verilog: str, nodes: dict[str, str], ands: dict[str, str]) -> s
 def show_gates(ir: str, netlist: str, gates: Collection[str], liberty: list[str]) -> tuple[str, str]:
     """The netlist with a name for the latch of each clock gate, the same as in `with_latches`, and any problem.
 
-    The proof compares the latches by name. So this pairs the clock gates up, by the flops, instances and other clock gates
-    behind them. It finds those that have another clock gate than in `ir`, or that have one on one side only. Every
+    The proof compares the latches by name. So this pairs the clock gates up, by the flops, instances and other clock
+    gates behind them. It finds those that have another clock gate than in `ir`, or that have one on one side only. Every
     clock gate that's in use has to be paired, because the proof would ignore its enable otherwise.
     """
     cells = {cell: pins for f in liberty for cell, pins in gating_cells(f).items()}
@@ -605,7 +605,7 @@ def prove(
         f"; delete -input {top}/w:{port}; cd {top}; connect -nounset -set {port} {v}; cd .."
         for port, v in given.items()
     )
-    # The latches of clock gates may only lead to clocks, which the proof ignores. As outputs, they stay.
+    # The latches of clock gates are compared as outputs.
     drop += "".join(
         f"; expose {top}/w:{name}" for name in re.findall(r"^wire \\(held\$gate\d+) ;", netlist, re.MULTILINE)
     )
@@ -849,13 +849,16 @@ def break_one(netlist: str, choose: random.Random) -> str:
 
 
 def break_clock(netlist: str, clock_pins: dict[str, str], choose: random.Random) -> str:
-    """The netlist with one register on the other edge of its clock."""
+    """The netlist with one register on the other edge of its clock, or on another clock of the module."""
     flops = [(f.start(), f.end(), clock_pins[f["cell"]]) for f in FLOP.finditer(netlist)]
     if not flops:
         return netlist
     start, end, pin = choose.choice(flops)
     at = netlist.index(f".\\{pin} (", start, end) + len(f".\\{pin} (")
-    return f"{netlist[:at]}~{netlist[at:]}"
+    own = netlist[at : netlist.index(")", at)]
+    nets = {re.search(rf"\.\\{re.escape(p)} \(([^)]*)\)", netlist[a:b])[1] for a, b, p in flops}
+    new = choose.choice([f"~{own}", *sorted(nets - {own})])
+    return netlist[:at] + new + netlist[at + len(own) :]
 
 
 def see_through(parts: dict[str, str]) -> dict[str, str]:
@@ -937,16 +940,25 @@ def prove_modules(
         levels = dict(zip(netlist, pool.map(lambda name: levels_of(parts[name]), netlist), strict=True))
         problems = dict(zip(netlist, pool.map(one, netlist, netlist.values()), strict=True))
         choose = random.Random(1)
-        broken = [(n, break_one(netlist[n], choose)) for n, p in problems.items() if not p for _ in range(breaks)]
-        good = [n for n, p in problems.items() if not p]
-        broken += [(n, break_clock(netlist[n], clock_pins, choose)) for n in good for _ in range(breaks)]
-        broken = [(n, text) for n, text in broken if text != netlist[n]]
-        missed = [n for (n, _), p in zip(broken, pool.map(lambda b: one(*b), broken), strict=True) if not p]
+        good = [n for n, p in problems.items() if not p for _ in range(breaks)]
+        faults = {
+            "netlists": [(n, break_one(netlist[n], choose)) for n in good],
+            "clocks": [(n, break_clock(netlist[n], clock_pins, choose)) for n in good],
+        }
+        faults = {kind: [(n, text) for n, text in made if text != netlist[n]] for kind, made in faults.items()}
+        # Running out of time doesn't count as finding one.
+        missed = {
+            kind: [n for (n, _), p in zip(made, pool.map(lambda b: one(*b), made), strict=True) if p in ("", TOO_SLOW)]
+            for kind, made in faults.items()
+        }
     wrong = "\n".join(f"{name}: {p}" for name, p in problems.items() if p not in ("", TOO_SLOW))
-    if broken:
-        print(f"{list(netlist)[-1]}: {len(broken) - len(missed)} of {len(broken)} wrong netlists found", flush=True)
-        if len(missed) * 4 > len(broken):
-            wrong += f"\nthe proof accepts wrong versions of {', '.join(sorted(set(missed)))}"
+    for kind, made in faults.items():
+        if made:
+            found = len(made) - len(missed[kind])
+            print(f"{list(netlist)[-1]}: {found} of {len(made)} wrong {kind} found", flush=True)
+        # An inverted input can make no difference, but a wrong clock always does.
+        if len(missed[kind]) * 4 > (len(made) if kind == "netlists" else 0):
+            wrong += f"\nthe proof accepts wrong {kind} in {', '.join(sorted(set(missed[kind])))}"
     return wrong, [name for name, p in problems.items() if p == TOO_SLOW]
 
 
