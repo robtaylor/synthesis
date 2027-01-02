@@ -8,7 +8,7 @@
 
 **Goal of this session:** map designs with many copies of a module without flattening them, at little cost in speed and area. This is WS3 of the [plan](../plans/larger-designs.md).
 
-**Next session should pick up:** follow-up 13, the rest of the proof of NVDLA. It has a working prototype of a much faster proof. The rest of Gemmini was dropped on 2026-12-31, because LogikBench has better designs with memories and controllers.
+**Next session should pick up:** follow-up 13, the rest of the proof of NVDLA. A much faster proof is on the branch `nvdla-proof`. Merge it once NVDLA and the run with planted faults are checked. The rest of Gemmini was dropped on 2026-12-31, because LogikBench has better designs with memories and controllers.
 
 **State on 2027-01-02:** #33 to #50 are merged, and the small NVDLA is routed with both tools. `route.py` reads a file that describes the clocks (follow-up 15).
 
@@ -188,15 +188,12 @@ The proof of the claims was first an induction in Yosys. That was slow, missed c
 
 122 of 129 kept modules were proved with Yosys by 2026-12-31. The top and `NV_NVDLA_CSC_dl` ran out of time after 45 and 30 minutes, and the other six have a lot of arithmetic (WS6).
 
-**A much faster proof works as a prototype** (2027-01-02, `$S/cec/cec.py`, on the branch `nvdla-proof`, not in the repository yet). Every register in the netlist has a known counterpart in the IR. So both sides are cut at their registers, and ABC compares the logic in between once, with `&cec`, as `prove_claims` does for the whole design. Of the 136 modules that were proved before, including those without the modules that stay slow, 127 took 98 s in all. The others needed the fixes below and then passed too. `NV_NVDLA_cbuf` takes 5 s instead of 63.
+**A much faster proof replaces that of Yosys** since 2027-01-02, on the branch `nvdla-proof`. Both sides are cut at their registers, and ABC compares the logic in between once. How it works is in the [mapping reference](../architecture/mapping.md#tests). In a prototype, 127 modules took 98 s in all, and `NV_NVDLA_CSC_dl` and six multiplier modules passed in 0 to 6 s each.
 
-- **Pairing the registers can't make a wrong proof pass.** It's a guess from the names, and the check then shows that equal registers load equal values. Constant and joined registers are pairs too. As before, the power-up values and the clocks aren't compared.
-- **Names:** `show_registers` already gives each bit a wire with its name. Those become outputs on both sides, and the register is the only one in the cone of its output. If a reset comes from another register, pair in rounds, and leave out those of earlier rounds. Latches of clock gates are paired by what they store.
-- **If one check for the whole module is too slow, split its outputs** into groups (`split.py`). In `NV_nvdla`, 19,869 of 19,979 groups pass within 10 s each, about 4 minutes in all. The other 110 are single bits of multiplications. `NV_NVDLA_CSC_dl` has 3 such groups of 196, and `NV_NVDLA_CMAC_core` has 4 of 152.
-- **Multiplications need a reference that adds like the mapper.** `tests/gate/sums.py` builds the sums with products like `arith.blood`, and `convert(..., sums=...)` uses it. Each step is exact, and 600 random sums agree with Python's integers (`$S/cec/rand.py`, which should become a test). The mapper chooses plain or Booth partial products for each module, so try both. `NV_NVDLA_SDP_HLS_C_int`, `NV_NVDLA_CDP_DP_MUL_unit`, `HLS_cdp_ocvt` and the `prelu` module pass with plain ones, and `HLS_cdp_icvt`, `NV_NVDLA_CDMA_CVT_cell` and `NV_NVDLA_CSC_dl` with Booth, all in 0 to 6 s. Before, none of them finished.
-- **The top** has 19 open groups with plain ones, instead of 110. The run with Booth is in `$S/cec/topsplit1.log`.
-- **Still open: four sums of eight masked products** in `NV_NVDLA_CMAC_core`. Bits 0 to 4 pass. The order of the additions probably differs from the mapper's. Compare with the graph that ABC gets, from a run with `--work`.
-- **Next:** move all of it into `prove` in `check_netlists.py`, test it with `--break`, and drop the Yosys induction there if nothing needs it. That could also compare the clocks of the registers.
+- **To repeat it:** `$S/cec/nvdla.py SECONDS JOBS all` proves all kept modules with the code in the repository, and with `BREAK=1` it plants a fault in each first. The logs are `$S/cec/nvall.log` and `nvbreak.log`. `$S/cec/suite.py SYNTH` runs all small designs in three ways, which takes a minute.
+- **Holes that were found and closed:** Yosys leaves constant outputs out of its list of names, so they're read from its JSON. Two bits with the same name are an error. Results from the plain and the Booth reference are only put together if both pair the registers in the same way.
+- **Still open: four sums of eight masked products** in `NV_NVDLA_CMAC_core`, where bits 0 to 4 pass, and about six bits of one sum in the top. The order of the additions probably differs from the mapper's. Compare with the graph that ABC gets, from a run with `--work`. `mac`, `sums` and `widths` of the small designs don't finish either, and didn't before.
+- **Clocks aren't compared.** With the graphs that's possible now: make the clock of each register an output on both sides.
 
 ### 14. Clock gates that are modelled with a register (done), and routing NVDLA
 

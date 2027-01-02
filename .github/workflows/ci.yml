@@ -45,6 +45,7 @@ jobs:
           grep -q "^ok: built" build/log
       - name: Prove netlists, and check that wrong ones are found
         run: |
+          python3 tests/gate/check_sums.py
           # These take seconds. The limit is for slow runners, and a proof that hits it shouldn't pass unnoticed.
           source "$TOOLS/oss-cad-suite/environment"
           python3 tests/gate/check_netlists.py build/importer/synth-import build/synth "$TOOLS/abc/abc" "$TOOLS"/asap7/*.lib* \
