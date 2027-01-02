@@ -108,10 +108,11 @@ pub struct Recovery {
     pub inherited: u64
 }
 
-/// Replaces the origins from ABC. A variable that computes the same function as some gate in `g` gets that
-/// gate's origins. Any other only exists to compute the matched ones it feeds, so it gets theirs. `owners`
-/// has the word-level node behind each of the `outputs` of `g`, for the few that nothing else explains.
-pub fn Mapped.recover(mut m: Mapped, g: Aig, outputs: Vec<u64>, owners: Vec<u64>) -> Recovery {
+/// The origins of each function that a graph computes, by its signature.
+pub struct Functions { known: Map<(u64, u64), Vec<u64>> }
+
+/// What `Mapped.recover` needs to know about the graph that ABC gets. It's the same for all recipes, and large.
+pub fn Aig.functions(g: Aig, outputs: Vec<u64>) -> Functions {
     let before = signatures(g.inputs, g.left, g.right)
     let is_used = g.reached(outputs)
     let known: Map<(u64, u64), Vec<u64>> = Map.new()
@@ -123,6 +124,13 @@ pub fn Mapped.recover(mut m: Mapped, g: Aig, outputs: Vec<u64>, owners: Vec<u64>
         add_origins(mut origins, g.origins(v))
         known.insert(key, origins)
     }
+    Functions { known: move known }
+}
+
+/// Replaces the origins from ABC. A variable that computes the same function as some gate in `g` gets that
+/// gate's origins, which `functions` has. Any other only exists to compute the matched ones it feeds, so it gets
+/// theirs. `owners` has the word-level node behind each output of `g`, for the few that nothing else explains.
+pub fn Mapped.recover(mut m: Mapped, g: Aig, functions: Functions, owners: Vec<u64>) -> Recovery {
     let inputs = [v for v in 1..m.inputs + 1]
     let after = signatures(inputs, m.left, m.right)
     for k in 0..m.inputs { m.origins[k + 1] = [g.from[g.inputs[k]]] }
@@ -130,15 +138,15 @@ pub fn Mapped.recover(mut m: Mapped, g: Aig, outputs: Vec<u64>, owners: Vec<u64>
     for k in 0..m.outputs.len() { add_origins(mut start[m.outputs[k] >> 1], [owners[k]]) }
     // ABC can keep a second way to build a signal, which nothing in the graph refers to. A first pass
     // finds the origins of the signal it stands for.
-    let (first, _) = m.inherit(after, known, start)
-    let stand_ins = known.clone()
+    let (first, _) = m.inherit(after, functions.known, start)
+    let stand_ins = functions.known.clone()
     for v in 1..m.left.len() {
         if after[v] is .Some(key) && !first[v].is_empty() && !stand_ins.contains(key) { stand_ins.insert(key, first[v].clone()) }
     }
     for v in m.inputs + 1..m.left.len() {
         if first[v].is_empty() && after[v] is .Some(key) { start[v] = stand_ins.get_cloned(key) ?? [] }
     }
-    let (origins, counts) = m.inherit(after, known, start)
+    let (origins, counts) = m.inherit(after, functions.known, start)
     for v in m.inputs + 1..m.left.len() { m.origins[v] = origins[v].clone() }
     counts
 }

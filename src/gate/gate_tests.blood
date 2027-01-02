@@ -152,7 +152,7 @@ test "restructured logic gets the origins of the same function, and new logic th
         instances: []
     }
     assert second & 1 == 1
-    let counts = m.recover(g, [second], [12])
+    let counts = m.recover(g, g.functions([second]), [12])
     assert m.origins[7] == [11]
     assert m.origins[6] == [10]
     assert m.origins[5] == [10]

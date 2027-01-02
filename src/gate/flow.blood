@@ -215,12 +215,12 @@ priv fn Unit.add(mut u: Unit, move more: More) {
     for b in move built { u.built.push(move b) }
 }
 
-priv fn Kit.draft(kit: Kit, u: Unit, c: Candidate) -> Draft needs { std.sys.Fs, std.sys.Process } fails { MapError, FormatError, std.sys.IoError } {
+priv fn Kit.draft(kit: Kit, u: Unit, c: Candidate, functions: Functions) -> Draft needs { std.sys.Fs, std.sys.Process } fails { MapError, FormatError, std.sys.IoError } {
     let low = u.logics[c.logic].low
     std.sys.Fs.make_dir_all(c.work)?
     let abc = Abc { program: kit.options.abc.clone(), work: c.work.clone(), from: c.from.clone(), recipe: c.recipe.clone(), cache: kit.options.cache.clone() }
     let mapped = abc.map(low, kit.gates, low.input_names(u.module), c.arrivals)?
-    let recovery = mapped.recover(low.graph, low.outputs, low.owners)
+    let recovery = mapped.recover(low.graph, functions, low.owners)
     let (netlist, starts) = assemble(u.module, low, kit.gates, mapped, kit.model)?
     // Drafts stay until the end, and a copy has no room to spare.
     Draft { way: c.clone(), netlist: netlist.clone(), starts: move starts, recovery }
@@ -243,21 +243,23 @@ priv fn Kit.finish_all(kit: Kit, drafts: Vec<Draft>, aim: Aim) -> Vec<Built> nee
     std.tasks.par_map_dynamic(drafts, 1, { x => kit.finish(x, aim) })
 }
 
-priv fn Kit.attempt(kit: Kit, u: Unit, c: Candidate) -> std.Result<Draft, Failure> needs { std.sys.Fs, std.sys.Process } {
-    try { .Ok(kit.draft(u, c)?) } catch {
+priv fn Kit.attempt(kit: Kit, u: Unit, c: Candidate, functions: Functions) -> std.Result<Draft, Failure> needs { std.sys.Fs, std.sys.Process } {
+    try { .Ok(kit.draft(u, c, functions)?) } catch {
         MapError { node, message } => .Err(.Map(MapError { node, message }))
         FormatError { message } => .Err(.Format(FormatError { message }))
         std.sys.IoError { path, kind } => .Err(.Io(std.sys.IoError { path, kind }))
     }
 }
 
-/// Drafts a candidate, and then those that start from it, all at the same time. Each comes with its place.
-priv fn Kit.draft_from(kit: Kit, units: Vec<Unit>, candidates: Vec<(u64, Candidate)>, i: u64) -> Vec<(u64, std.Result<Draft, Failure>)> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
-    let c = candidates[i].1
-    let draft = kit.attempt(units[candidates[i].0], c)
+/// Drafts a candidate, and then those that start from it, all at the same time. Each comes with its place. `functions` are by
+/// unit and logic.
+priv fn Kit.draft_from(kit: Kit, units: Vec<Unit>, candidates: Vec<(u64, Candidate)>, functions: Map<(u64, u64), Functions>, i: u64) -> Vec<(u64, std.Result<Draft, Failure>)> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let (k, c) = candidates[i]
+    let .Some(known) = functions.get_view((k, c.logic)) else { assert false }
+    let draft = kit.attempt(units[k], c, known)
     let next: Vec<u64> = if draft is .Ok(_) { [j for j in 0..candidates.len() if candidates[j].1.from == .Some(c.work.clone())] } else { [] }
     let out: Vec<(u64, std.Result<Draft, Failure>)> = [(i, move draft)]
-    let more = std.tasks.par_map_dynamic(next, 1, { j => kit.draft_from(units, candidates, j) })
+    let more = std.tasks.par_map_dynamic(next, 1, { j => kit.draft_from(units, candidates, functions, j) })
     for x in move more { for y in move x { out.push(move y) } }
     out
 }
@@ -273,8 +275,21 @@ priv fn Kit.draft_all(kit: Kit, units: Vec<Unit>, candidates: Vec<(u64, Candidat
         let waits = if candidates[i].1.from is .Some(x) { places.contains(x) } else { false }
         if !waits { first.push(i) }
     }
+    // The drafts of one logic share these. They go away again afterwards, because they take a lot of memory.
+    let logics: Vec<(u64, u64)> = []
+    for (k, c) in candidates { if !logics.contains((k, c.logic)) { logics.push((k, c.logic)) } }
+    let found = std.tasks.par_map_dynamic(logics, 1, { x =>
+        let low = units[x.0].logics[x.1].low
+        low.graph.functions(low.outputs)
+    })
+    let functions: Map<(u64, u64), Functions> = Map.new()
+    let at: u64 = 0
+    for f in move found {
+        functions.insert(logics[at], move f)
+        at += 1
+    }
     // Some take much longer than others, so threads take one at a time.
-    let done = std.tasks.par_map_dynamic(first, 1, { i => kit.draft_from(units, candidates, i) })
+    let done = std.tasks.par_map_dynamic(first, 1, { i => kit.draft_from(units, candidates, functions, i) })
     let out: Vec<Option<Draft>> = [.None for _ in candidates]
     for x in move done {
         for y in move x {
