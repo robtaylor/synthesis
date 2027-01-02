@@ -50,6 +50,8 @@ build/importer/synth-import design.sv --top my_module --ir-output my_module.ir
 build/synth check my_module.ir
 ```
 
+It takes slang's options, so the files and options of a design can also come from a `.f` file. With `-F design.f`, paths in the file are relative to the file itself, and with `-f design.f` to the current directory.
+
 Its tests need Yosys and Icarus Verilog:
 
 ```sh

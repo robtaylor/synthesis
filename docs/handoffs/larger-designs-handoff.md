@@ -200,7 +200,7 @@ The proof of the claims was first an induction in Yosys. That was slow, missed c
 - **Still open: `widths`,** with 53 bits of a product of two 61-bit numbers.
 - **The mapper says when bits arrive** since #53, with `synth levels`. Estimating it in Python wasn't exact enough for the multiplier of Ibex.
 - **If another proof runs out of time,** these are the known differences from the mapper's sums. It merges sums by the bits that are needed, and `sums.py` by the whole width. It leaves constant bits out of the heap. `count` takes a value times a constant as one number, but the mapper adds several. The styles with `slack`, `fanout` and `repeats` aren't tried.
-- **Clocks are compared** since #54. All 145 modules pass. With one register in each of 133 modules on the other edge, all are rejected, and with the comparison switched off, 132 of 132 pass (the top was left out).
+- **Clocks are compared** since #54. All 145 modules pass, in 9 minutes with three at a time. With one register in each of 133 modules on another clock or edge, all are rejected. With the comparison switched off, such faults get through. Runs on a sleeping laptop take hours, so compare CPU times.
 
 ### 14. Clock gates that are modelled with a register (done), and routing NVDLA
 
