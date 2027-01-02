@@ -160,23 +160,23 @@ priv fn is_within(k: u64, range: (u64, u64)) -> bool { k >= range.0 && k < range
 
 /// The load on a net from outside a use of a module.
 priv fn Timer.load_outside(t: Timer, n: Netlist, m: synth.tech.Model, u: Use, net: u64) -> f64 {
-    let out = t.ports[net].to_f64() * t.around.load
-    for (i, pin) in t.sinks[net] { if !is_within(i, u.instances) { out += t.drive(n, i).loads[pin] } }
-    for (k, cell, pin) in t.captures[net] { if !is_within(k, u.macros) { out += m.library.cells[cell].pins[pin].capacitance } }
+    let out = t.boundary(net).ports.to_f64() * t.around.load
+    for (i, pin) in t.sinks_of(net) { if !is_within(i, u.instances) { out += t.drive(n, i).loads[pin] } }
+    for (k, cell, pin) in t.boundary(net).captures { if !is_within(k, u.macros) { out += m.library.cells[cell].pins[pin].capacitance } }
     out
 }
 
 /// When each edge of a net has to be there for what's inside a use of a module, or for the rest of the design, if the
 /// net had the slews of `w`.
 priv fn Timer.limits_from(t: Timer, n: Netlist, m: synth.tech.Model, u: Use, net: u64, w: Wave, inside: bool) -> (f64, f64) {
-    let (rise, fall) = if inside { (ALWAYS, ALWAYS) } else { t.port_limits[net] }
-    for x in t.sinks[net] {
+    let (rise, fall) = if inside { (ALWAYS, ALWAYS) } else { t.boundary(net).limits }
+    for x in t.sinks_of(net) {
         if is_within(x.0, u.instances) != inside { continue }
         let (r, f) = t.sink_limits(n, m, x, w)
         rise = std.num.min(rise, r)
         fall = std.num.min(fall, f)
     }
-    for x in t.captures[net] {
+    for x in t.boundary(net).captures {
         if is_within(x.0, u.macros) != inside { continue }
         let (r, f) = t.capture_limits(m, x, w)
         rise = std.num.min(rise, r)
@@ -188,7 +188,7 @@ priv fn Timer.limits_from(t: Timer, n: Netlist, m: synth.tech.Model, u: Use, net
 /// Whether what drives a net is inside a use of a module.
 priv fn Timer.is_made_in(t: Timer, u: Use, net: u64) -> bool {
     if t.driver[net] != NOBODY { return is_within(t.driver[net], u.instances) }
-    if t.launches[net] is .Some(from) { is_within(from.0, u.macros) } else { false }
+    if t.boundary(net).launch is .Some(from) { is_within(from.0, u.macros) } else { false }
 }
 
 /// Where a net on a path that comes back is taken to switch, between its arrival at 0 and its limit at 1. If each part of a
@@ -266,13 +266,13 @@ pub fn Linked.returning(l: Linked, t: Timer, unit: u64) -> Vec<bool> {
         for i in u.instances.0..u.instances.1 { instance_in[i] = own }
         for i in u.macros.0..u.macros.1 { macro_in[i] = own }
     }
-    let made_in: Vec<u64> = [if t.driver[x] != NOBODY { instance_in[t.driver[x]] } else if t.launches[x] is .Some(from) { macro_in[from.0] } else { NOBODY } for x in 0..n.nets]
+    let made_in: Vec<u64> = [if t.driver[x] != NOBODY { instance_in[t.driver[x]] } else if t.boundary(x).launch is .Some(from) { macro_in[from.0] } else { NOBODY } for x in 0..n.nets]
     let outside = [i for i in t.order if instance_in[i] == NOBODY && n.is_gate(i)]
     let after = [k != NOBODY for k in made_in]
     for i in outside {
         if n.instances[i].inputs.any({ x => after[x] }) { after[n.instances[i].output] = true }
     }
-    let before = [t.sinks[x].any({ s => enters(instance_in[s.0], made_in[x]) }) || t.captures[x].any({ s => enters(macro_in[s.0], made_in[x]) }) for x in 0..n.nets]
+    let before = [t.sinks_of(x).any({ s => enters(instance_in[s.0], made_in[x]) }) || t.boundary(x).captures.any({ s => enters(macro_in[s.0], made_in[x]) }) for x in 0..n.nets]
     for k in 0..outside.len() {
         let x = n.instances[outside[outside.len() - 1 - k]]
         if before[x.output] { for net in x.inputs { before[net] = true } }
