@@ -111,7 +111,7 @@ pub struct Recovery {
 /// The origins of each function that a graph computes, by its signature.
 pub struct Functions { known: Map<(u64, u64), Vec<u64>> }
 
-/// What `Mapped.recover` needs to know about the graph that ABC gets. It's the same for all recipes, and large.
+/// The functions of the graph that ABC gets, for `Mapped.recover`. They're the same for all recipes, and take a lot of memory.
 pub fn Aig.functions(g: Aig, outputs: Vec<u64>) -> Functions {
     let before = signatures(g.inputs, g.left, g.right)
     let is_used = g.reached(outputs)
@@ -139,12 +139,12 @@ pub fn Mapped.recover(mut m: Mapped, g: Aig, functions: Functions, owners: Vec<u
     // ABC can keep a second way to build a signal, which nothing in the graph refers to. A first pass
     // finds the origins of the signal it stands for.
     let (first, _) = m.inherit(after, functions.known, start)
-    let stand_ins = functions.known.clone()
+    let stand_ins: Map<(u64, u64), Vec<u64>> = Map.new()
     for v in 1..m.left.len() {
-        if after[v] is .Some(key) && !first[v].is_empty() && !stand_ins.contains(key) { stand_ins.insert(key, first[v].clone()) }
+        if after[v] is .Some(key) && !first[v].is_empty() && !functions.known.contains(key) && !stand_ins.contains(key) { stand_ins.insert(key, first[v].clone()) }
     }
     for v in m.inputs + 1..m.left.len() {
-        if first[v].is_empty() && after[v] is .Some(key) { start[v] = stand_ins.get_cloned(key) ?? [] }
+        if first[v].is_empty() && after[v] is .Some(key) { start[v] = functions.known.get_cloned(key) ?? stand_ins.get_cloned(key) ?? [] }
     }
     let (origins, counts) = m.inherit(after, functions.known, start)
     for v in m.inputs + 1..m.left.len() { m.origins[v] = origins[v].clone() }

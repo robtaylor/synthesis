@@ -299,16 +299,16 @@ pub fn Netlist.shrink(mut n: Netlist, mut t: Timer, m: synth.tech.Model, floor: 
 }
 
 /// What a netlist was before `isolate` and new sizes. A copy of the netlist would take much more memory.
-priv struct Before {
+struct Before {
     sizes: Vec<u64>
     nets: u64
     origins: u64
 }
 
-priv fn Netlist.before(n: Netlist) -> Before { Before { sizes: n.sizes(), nets: n.nets, origins: n.origins.count() } }
+fn Netlist.before(n: Netlist) -> Before { Before { sizes: n.sizes(), nets: n.nets, origins: n.origins.count() } }
 
 /// Undoes `isolate`, which returned `moved`, and new sizes.
-priv fn Netlist.go_back(mut n: Netlist, before: Before, moved: Vec<(u64, u64, u64)>) {
+fn Netlist.go_back(mut n: Netlist, before: Before, moved: Vec<(u64, u64, u64)>) {
     for (i, pin, net) in moved { n.instances[i].inputs[pin] = net }
     n.instances.truncate(before.sizes.len())
     n.nets = before.nets
@@ -317,7 +317,7 @@ priv fn Netlist.go_back(mut n: Netlist, before: Before, moved: Vec<(u64, u64, u6
 }
 
 /// Puts the relaxed sinks of critical nets behind a buffer. Returns the instance and pin of each one, with the net that it was on.
-priv fn Netlist.isolate(mut n: Netlist, t: Timer, m: synth.tech.Model, buffer: u64, wait: f64) -> Vec<(u64, u64, u64)> {
+fn Netlist.isolate(mut n: Netlist, t: Timer, m: synth.tech.Model, buffer: u64, wait: f64) -> Vec<(u64, u64, u64)> {
     let limit = t.worst + 0.01 * (t.around.period - t.worst)
     let moved: Vec<(u64, u64, u64)> = []
     // The word-level node of each net that comes from a port or a macro.
