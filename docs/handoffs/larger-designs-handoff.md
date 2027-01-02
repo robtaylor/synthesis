@@ -8,9 +8,9 @@
 
 **Goal of this session:** map designs with many copies of a module without flattening them, at little cost in speed and area. This is WS3 of the [plan](../plans/larger-designs.md).
 
-**Next session should pick up:** follow-up 13, the rest of the proof of NVDLA. With the new proof, only some bits of a few large sums are left. The rest of Gemmini was dropped on 2026-12-31, because LogikBench has better designs with memories and controllers.
+**Next session should pick up:** follow-up 5, the designs with multipliers that Yosys couldn't prove (WS6), now with the new proof. NVDLA is proved completely (follow-up 13). The rest of Gemmini was dropped on 2026-12-31, because LogikBench has better designs with memories and controllers.
 
-**State on 2027-01-02:** #33 to #51 are merged, and the small NVDLA is routed with both tools. `route.py` reads a file that describes the clocks (follow-up 15).
+**State on 2027-01-02:** #33 to #52 are merged, and the small NVDLA is routed with both tools. `route.py` reads a file that describes the clocks (follow-up 15).
 
 **Verification command:**
 
@@ -75,6 +75,7 @@ A build that's refused leaves the old binary in place, so check for `ok: built`.
 | #49 | Keep the timer's connections in one list |
 | #50 | Undo changes to a netlist without a copy of it |
 | #51 | Prove modules with one comparison between their registers |
+| #52 | Add in the same order as the mapper in all large sums of the reference |
 
 ## Open follow-ups (priority-ordered)
 
@@ -185,15 +186,17 @@ How it works is in the [mapping reference](../architecture/mapping.md#registers-
 
 The proof of the claims was first an induction in Yosys. That was slow, missed clocks and accepted some wrong start values. Now it's one combinational check on an AND graph.
 
-### 13. Finish the proof of NVDLA (in progress)
+### 13. Finish the proof of NVDLA (done, except for clocks)
 
 122 of 129 kept modules were proved with Yosys by 2026-12-31. The top and `NV_NVDLA_CSC_dl` ran out of time after 45 and 30 minutes, and the other six have a lot of arithmetic (WS6).
 
-**A much faster proof replaces that of Yosys** since 2027-01-02 (#51). With it, 143 of 145 modules are proved in 31 minutes, with three at a time. With one fault planted in each module, all 145 are rejected. Both sides are cut at their registers, and ABC compares the logic in between once. How it works is in the [mapping reference](../architecture/mapping.md#tests). In a prototype, 127 modules took 98 s in all, and `NV_NVDLA_CSC_dl` and six multiplier modules passed in 0 to 6 s each.
+**A much faster proof replaces that of Yosys** since 2027-01-02 (#51). Since #52, all 145 modules are proved in 8 minutes, with three at a time. With one fault planted in each module, 144 are rejected. The other one only reaches an output that nothing reads, and `$S/cec/fault.py` shows that. Both sides are cut at their registers, and ABC compares the logic in between once. How it works is in the [mapping reference](../architecture/mapping.md#tests). In a prototype, 127 modules took 98 s in all, and `NV_NVDLA_CSC_dl` and six multiplier modules passed in 0 to 6 s each.
 
 - **To repeat it:** `$S/cec/nvdla.py SECONDS JOBS all` proves all kept modules with the code in the repository, and with `BREAK=1` it plants a fault in each first. The logs are `$S/cec/nvall.log` and `nvbreak.log`. `$S/cec/suite.py SYNTH` runs all small designs in three ways, which takes a minute.
 - **Holes that were found and closed:** Yosys leaves constant outputs out of its list of names, so they're read from its JSON. Two bits with the same name are an error. Results from the plain and the Booth reference are only put together if both pair the registers in the same way.
-- **Still open: four sums of eight masked products** in `NV_NVDLA_CMAC_core`, where bits 0 to 4 pass, and 19 bits in the top, such as `u_cdma.u_dc.grain_addr`. In the prototype, 13 of those passed with Booth's digits, so more time may be enough for them. The order of the additions probably differs from the mapper's. Compare with the graph that ABC gets, from a run with `--work`. `mac`, `sums` and `widths` of the small designs don't finish either, and didn't before.
+- **The last two modules needed the right order of additions.** In `NV_NVDLA_CMAC_core`, sums of products that were computed earlier weren't built like the mapper's. In the top, the estimate of when the bits arrive was too rough for products behind selects. `mac` and `sums` are proved now too.
+- **Still open: `widths`,** with 53 bits of a product of two 61-bit numbers.
+- **If another proof runs out of time,** these are the known differences from the mapper's sums. It merges sums by the bits that are needed, and `sums.py` by the whole width. It leaves constant bits out of the heap. `count` takes a value times a constant as one number, but the mapper adds several. Comparisons add no time in the estimate. With `repeats`, the mapper copies shared sums.
 - **Clocks aren't compared.** With the graphs that's possible now: make the clock of each register an output on both sides.
 
 ### 14. Clock gates that are modelled with a register (done), and routing NVDLA

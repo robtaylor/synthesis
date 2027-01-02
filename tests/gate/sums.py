@@ -217,7 +217,7 @@ def add(gates: Gates, x: list[str], y: list[str]) -> list[str]:
 
 
 def build_sums(lines: list[list[str]], values: dict, booth: bool) -> dict[str, str]:
-    """Verilog for each sum that has a product in it, for `convert`.
+    """Verilog for each sum of more than two numbers, for `convert`. There's only one order to add two.
 
     `lines` has the tokens of each line of the IR, and `values` the type of each value.
     """
@@ -246,12 +246,13 @@ def build_sums(lines: list[list[str]], values: dict, booth: bool) -> dict[str, s
             a = nodes[a][2]
         return ""
 
-    def has_product(target: str) -> bool:
-        width = values[target].width
-        return any(
-            a[0] == b[0] == "%" if b else bool(inner := inner_sum(a, width)) and has_product(inner)
-            for _, a, b in terms(target)
-        )
+    def count(target: str) -> int:
+        """How many numbers this adds, where a product is many."""
+        width, total = values[target].width, 0
+        for _, a, b in terms(target):
+            inner = "" if b else inner_sum(a, width)
+            total += count(inner) if inner else 3 if a[0] == b[:1] == "%" else 1
+        return total
 
     def build(target: str) -> str:
         width, name = values[target].width, target[1:]
@@ -291,20 +292,32 @@ def build_sums(lines: list[list[str]], values: dict, booth: bool) -> dict[str, s
         if op in ("mem", "inst"):
             continue
         width = values[target].width
-        if op == "sum" and has_product(target):
-            out[target] = build(target)
-            continue
-        inputs = [levels[a] for a in args if a in levels and op != "reg"]
+        known = (a in levels or nodes[a][0] in ("mem", "inst") for a in args if a[0] == "%")
+        assert op == "reg" or all(known), f"{target} uses a value that comes after it"
         if op == "sum":
-            levels[target] = adder_levels([max([0, *(x[min(k, len(x) - 1)] for x in inputs)]) for k in range(width)])
-        elif op in ("wrap", "and", "or", "xor", "not", "mux"):
-            cost = {"wrap": 0, "not": 0, "and": 1, "or": 1}.get(op, 2)
-            levels[target] = [max([0, *(x[min(k, len(x) - 1)] for x in inputs)]) + cost for k in range(width)]
+            verilog = build(target)
+            if count(target) > 2:
+                out[target] = verilog
+            continue
+        operands = [a for a in args if a in levels and op != "reg"]
+
+        def latest(k: int, operands: list[str] = operands) -> int:
+            return max((levels[a][min(k, len(levels[a]) - 1)] for a in operands), default=0)
+
+        if op == "mux":
+            control, *sides = operands
+            # A side that's constant needs fewer gates, and two of them none.
+            varied = [a for a in sides if nodes[a][0] != "const"]
+            levels[target] = [max(levels[control][0], latest(k, varied)) + len(varied) for k in range(width)]
+        elif op in ("wrap", "and", "or", "xor", "not"):
+            cost = {"and": 1, "or": 1, "xor": 2}.get(op, 0)
+            levels[target] = [latest(k) + cost for k in range(width)]
+        elif op == "slice":
+            low = int(args[-1])
+            levels[target] = [latest(low + k) for k in range(width)]
+        elif op == "concat":
+            levels[target] = [x for a in reversed(operands) for x in levels[a]]
+            assert len(levels[target]) == width
         else:
-            levels[target] = [max([0, *(y for x in inputs for y in x)])] * width
+            levels[target] = [max((x for a in operands for x in levels[a]), default=0)] * width
     return out
-
-
-def adder_levels(arrival: list[int]) -> list[int]:
-    """About when the bits of a sum of two numbers arrive, with a prefix adder."""
-    return [max(arrival[: k + 1]) + 2 * k.bit_length() + 2 for k in range(len(arrival))]

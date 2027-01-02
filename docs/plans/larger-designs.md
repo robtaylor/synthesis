@@ -233,7 +233,7 @@ Compared with Yosys and ABC on the same day, with one run each, the same cells a
   - **Power can't be compared yet.** Without a simulation, the tools assume how often signals change. OpenROAD 26Q3 gets 629 mW for ours and 402 for Yosys, and OpenSTA 3.2.0 gets 418 and 397 from the same wires. Nearly all of the difference is in the logic and registers of ours. It needs the activity of a real workload.
 
 - **The proof with the safe clock gates:** 136 of 137 modules are proved and none is wrong. `NV_NVDLA_CMAC_core` ran out of time after 25 minutes. The top and seven others that are slow weren't tried. With `--clock-gates trust`, every clock gate has been paired with the one in the RTL, but the modules haven't been proved again.
-- **The same netlist with the new proof** (#51, 2027-01-02): 143 of 145 modules are proved in 31 minutes, now with the top and the slow ones tried too. What's left are 52 bits of four sums of products in `NV_NVDLA_CMAC_core`, and 19 bits in the top. With one fault planted in each module, all 145 are rejected. How it works is in the [mapping reference](../architecture/mapping.md#tests).
+- **The same netlist with the new proof** (#51 and #52, 2027-01-02): all 145 modules are proved in 8 minutes, with three at a time, and the top takes four of them. With one fault planted in each module, 144 are rejected. The other fault only changes `reg2dp_cya` of `NV_NVDLA_CDP_reg`, which nothing in NVDLA reads, so the proof is right to ignore it. How it works is in the [mapping reference](../architecture/mapping.md#tests).
 - **Resets:** Yosys leaves three reset nets with up to 18,602 loads without buffers, because place and route adds them. Paths through them are left out for Yosys.
 
 **Exit criteria:**

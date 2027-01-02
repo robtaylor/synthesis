@@ -3,7 +3,7 @@
     python3 tests/gate/check_sums.py
 
 `sums.py` builds them like the mapper does, so a mistake in both would make a wrong netlist pass. This makes up modules
-with products, constants, and sums inside of sums, and compares their bits for a few inputs each.
+with products, constants, selects, and sums inside of sums, and compares their bits for a few inputs each.
 """
 
 import random
@@ -40,13 +40,36 @@ class Made:
                 width, signed = choose.randint(1, 20), choose.random() < 0.5
                 last = len(self.lines) - 1
                 self.add("wrap", width, signed, ("wrap", width, signed, last), f" %{last}")
+            if choose.random() < 0.3:
+                self.add_choice()
         last = len(self.lines) - 1
         self.text = "\n".join(['module "t" {', *self.lines, f'  output "o" %{last}', "}"])
 
-    def add(self, op: str, width: int, signed: bool, step: tuple, rest: str = "") -> None:
-        self.lines.append(f"  %{len(self.lines)} = {op} {'s' if signed else 'u'}{width}{rest}")
+    def add(self, op: str, width: int, signed: bool, step: tuple, rest: str = "", typed: bool = True) -> None:
+        kind = f" {'s' if signed else 'u'}{width}" if typed else ""
+        self.lines.append(f"  %{len(self.lines)} = {op}{kind}{rest}")
         self.ranges.append((-(1 << width - 1), (1 << width - 1) - 1) if signed else (0, (1 << width) - 1))
         self.steps.append(step)
+
+    def add_choice(self) -> None:
+        """Some bits of a choice between the last value and another, with one more in front."""
+        last, other = len(self.lines) - 1, self.choose.randrange(len(self.lines))
+        width, signed = self.choose.randint(2, 12), self.choose.random() < 0.5
+        self.add("slice", 1, False, ("slice", 1, False, other, 0), f" %{other}, 0")
+        for k in (last, other):
+            if self.choose.random() < 0.3:
+                low = -(1 << width - 1) if signed else 0
+                n = self.choose.randrange(low, low + (1 << width))
+                self.add("const", width, signed, ("const", width, signed, n), f" {n}")
+            else:
+                self.add("wrap", width, signed, ("wrap", width, signed, k), f" %{k}")
+        self.add(
+            "mux", width, signed, ("mux", width, signed, last + 1), f" %{last + 1}, %{last + 2}, %{last + 3}", False
+        )
+        low = self.choose.randrange(width)
+        self.add("slice", width - low, False, ("slice", width - low, False, last + 4, low), f" %{last + 4}, {low}")
+        rest = f" %{last + 1}, %{last + 5}"
+        self.add("concat", width - low + 1, False, ("concat", width - low + 1, False, last + 1, last + 5), rest, False)
 
     def factor(self) -> tuple[str, int]:
         """A value, mostly one of the last, or a constant."""
@@ -81,6 +104,14 @@ class Made:
                 value = inputs[len(out)]
             elif kind == "wrap":
                 value = out[rest[0]]
+            elif kind == "const":
+                value = rest[0]
+            elif kind == "slice":
+                value = out[rest[0]] >> rest[1]
+            elif kind == "mux":
+                value = out[rest[0] + (1 if out[rest[0]] else 2)]
+            elif kind == "concat":
+                value = out[rest[0]] << (width - 1) | out[rest[1]]
             else:
                 value = 0
                 for minus, factors in rest[0]:
