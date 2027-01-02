@@ -602,6 +602,35 @@ test "cells that leak less are used where there's time" {
     assert leakage_after(100.0, 0.0)? == 200.0
 }
 
+test "buffers and sizes that didn't help are undone" {
+    let m = two_kinds()?
+    let (choices, quick) = inverters(m)
+    let driver = choices[quick].clone()
+    // A chain of inverters, with others on the input and on its first net that have time to spare.
+    let origins = Netlist.empty("").origins
+    let from = origins.add([7])
+    let inputs: Vec<u64> = [if i < 20 { 2 + i } else { 2 + i % 2 } for i in 0..40u64]
+    let n = Netlist {
+        families: [Family { part: .Gate, choices, ties: [[], []] }]
+        instances: [Instance { family: 0, size: i % 2, inputs: [inputs[i]], output: 3 + i, from } for i in 0..40u64]
+        origins
+        nets: 43
+        ports: [NetPort { name: "a", is_input: true, node: 5, nets: [2] }, NetPort { name: "y", is_input: false, node: 1, nets: [22 + k for k in 0..21u64] }]
+        ..Netlist.empty("chain")
+    }
+    let old = n.clone()
+    let t = Timer.new(n, m, Surroundings { driver: move driver, load: 1.0, period: 10.0, bounds: [] })
+    t.rebuild(n, m)
+    let before = n.before()
+    let moved = n.isolate(t, m, 0, 1.0)
+    // One of the buffers is on the input, so it has an origin of its own.
+    assert n.instances.len() == 42 && n.nets == 45 && n.origins.count() == old.origins.count() + 1 && moved.len() == 20
+    for x in mut n.instances { x.size = 1 - x.size }
+    n.go_back(before, moved)
+    assert n.nets == old.nets && n.origins.count() == old.origins.count() && n.origins.list(from) == [7]
+    assert [x.inputs[0] for x in n.instances] == inputs && [x.size for x in n.instances] == [x.size for x in old.instances]
+}
+
 /// A module that inverts `a` to `y`, and also passes it on to `z` as it is. `w` is always 1.
 priv fn child(m: synth.tech.Model) -> Netlist {
     let (choices, quick) = inverters(m)
