@@ -731,8 +731,20 @@ priv fn Lowerer.find_clock_edges(mut l: Lowerer, model: synth.tech.Model, instan
 
 /// Lowers a checked module. Its nodes must have types. The register bits in `idle` become constants.
 pub fn lower(m: synth.ir.Module, model: synth.tech.Model, style: Style, idle: Idle) -> Lowered fails { MapError, synth.ir.Loop } {
-    let count = m.nodes.len()
     let instances = match_instances(m, model)?
+    let l = build_logic(m, model, style, idle)?
+    finish(move l, m, model, instances)
+}
+
+/// How many gates come before each bit of each node, where the node has a value of its own.
+pub fn levels(m: synth.ir.Module, model: synth.tech.Model, style: Style) -> Vec<Vec<u64>> fails { MapError, synth.ir.Loop } {
+    let l = build_logic(m, model, style, Idle.new())?
+    // Anything larger isn't a gate, but a select that nothing has built.
+    [[if x >> 32 == 0 { l.out.graph.level[x >> 1] } else { 0 } for x in bits] for bits in l.values]
+}
+
+priv fn build_logic(m: synth.ir.Module, model: synth.tech.Model, style: Style, idle: Idle) -> Lowerer fails { MapError, synth.ir.Loop } {
+    let count = m.nodes.len()
     let l = Lowerer {
         module: m.clone()
         style
@@ -797,6 +809,10 @@ pub fn lower(m: synth.ir.Module, model: synth.tech.Model, style: Style, idle: Id
         }
         l.values[i] = move value
     }
+    l
+}
+
+priv fn finish(move l: Lowerer, m: synth.ir.Module, model: synth.tech.Model, instances: Vec<Matched>) -> Lowered {
     l.find_clock_edges(model, instances)
     let k: u64 = 0
     while k < l.out.registers.len() {

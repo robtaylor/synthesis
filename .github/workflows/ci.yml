@@ -53,6 +53,9 @@ jobs:
           # Their large sums can only be proved if the reference adds in the same order as the mapper.
           python3 tests/gate/check_netlists.py build/importer/synth-import build/synth "$TOOLS/abc/abc" "$TOOLS"/asap7/*.lib* \
             --rtl importer/tests/rtl/{mac,sums}.sv --break 8 --seconds 300 --must-finish
+          # The second path is for MockAlu, which isn't checked here.
+          python3 tests/gate/check_netlists.py build/importer/synth-import build/synth "$TOOLS/abc/abc" "$TOOLS"/asap7/*.lib* \
+            --designs "$TOOLS/ibex" none ibex_ex_block --break 4 --seconds 300 --must-finish
           # Registers that are the same are only joined with a period.
           python3 tests/gate/check_netlists.py build/importer/synth-import build/synth "$TOOLS/abc/abc" "$TOOLS"/asap7/*.lib* \
             --rtl importer/tests/rtl/same_registers.sv "--map=--period 500" --break 8 --seconds 300 --must-finish

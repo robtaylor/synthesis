@@ -7,6 +7,7 @@ const USAGE: str = """
            synth flatten FILE             print the design as one module, with the others inlined
            synth cells LIBERTY...         list the cells of a library and what they do
            synth delays QUERIES LIBERTY...  look up delays; each query is a line 'CELL FROM TO SLEW LOAD'
+           synth levels FILE LIBERTY...   print how many gates come before each bit of each value
            synth stubs LIBERTY...         print Verilog declarations of the memories in a library
            synth map [OPTIONS] FILE OUTPUT LIBERTY...  map an IR file to a Verilog netlist
 
@@ -82,6 +83,32 @@ priv fn load_design(path: str) -> synth.ir.Design needs { std.sys.Fs, std.sys.St
     for f in findings { std.sys.Stdio.eprintln(f.text()) }
     if synth.ir.has_errors(findings) { fail Problem { text: "" } }
     design
+}
+
+/// Prints how many gates come before each bit of each value, in the order of the file: first with plain partial
+/// products, and then with Booth's. The proof of a netlist adds numbers in the same order as the mapper with that.
+priv fn run_levels(words: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { Problem, std.sys.IoError } {
+    let path = words[1]
+    let design = load_design(path)?
+    if design.modules.len() != 1 { fail Problem { text: "$path: error: this needs a file with one module" } }
+    let model = load_model(words.slice(2, words.len()), "")?
+    let (plain, booth) = try {
+        let m = synth.gate.build_memories(design.modules[0], Map.new())?
+        let style = synth.gate.Style.plain()
+        (synth.gate.levels(m, model, style)?, synth.gate.levels(m, model, synth.gate.Style { booth: true, ..style })?)
+    } catch {
+        synth.gate.MapError { message, .. } => fail Problem { text: "$path: error: $message" }
+        synth.ir.Loop { .. } => fail Problem { text: "$path: error: combinational loop" }
+    }
+    let out = ""
+    for rows in [plain, booth] {
+        // What `build_memories` adds comes after these.
+        for i in 0..design.modules[0].nodes.len() {
+            for x in rows[i] { out.push("$x ") }
+            out.push("\n")
+        }
+    }
+    std.sys.Stdio.write_out(out)?
 }
 
 const OPTIONS: [str; 14] = [
@@ -186,6 +213,7 @@ priv fn run() -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.St
     if command == "cells" && count > 1 { run_library(.None, a.words.slice(1, count))? }
     else if command == "stubs" && count > 1 { std.sys.Stdio.write_out(synth.tech.stubs(load_model(a.words.slice(1, count), "")?.library))? }
     else if command == "delays" && count > 2 { run_library(.Some(a.words[1].clone()), a.words.slice(2, count))? }
+    else if command == "levels" && count > 2 { run_levels(a.words)? }
     else if command == "map" && count > 3 { run_map(a)? }
     else if (command == "check" || command == "format" || command == "flatten") && count == 2 {
         let design = load_design(a.words[1])?
