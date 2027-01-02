@@ -243,16 +243,17 @@ Compared with Yosys and ABC on the same day, with one run each, the same cells a
 
 ### WS6 — Proofs of multipliers
 
-**Status:** Not started. Taken over from the first prototype.
+**Status:** Done on 2027-01-02, in #51 to #53.
 
-Nine designs pass simulation, but Yosys can't finish proving their flat netlists equivalent: `mac`, `sums`, `widths`, `mock-alu`, `ibex_core`, `ibex_ex_block`, `ibex_multdiv_fast`, `ibex_cs_registers` and `ibex_pmp`. Most have multipliers. In `ibex_core` with modules kept, only `ibex_ex_block` is left, and `ibex_cs_registers` is proved when it gets more than a minute. The multipliers in `seq_mac` of `gemm_layer`, which work on 16-bit floats, are proved in seconds.
+Nine designs pass simulation, but Yosys couldn't finish proving their flat netlists equivalent: `mac`, `sums`, `widths`, `mock-alu`, `ibex_core`, `ibex_ex_block`, `ibex_multdiv_fast`, `ibex_cs_registers` and `ibex_pmp`. All but `widths` are proved now, and all of NVDLA too. In each one, every planted fault is found.
 
-- Find out for each one which part of the proof doesn't finish.
-- Prove multipliers separately, with a checker that knows about them, and the logic around them as usual.
+- **What didn't finish** were the large sums, products included. ABC can't compare two of them that add their numbers in a different order.
+- **No separate checker for multipliers was needed.** The reference adds in the same order as the mapper, which says when each bit arrives. How that works is in the [mapping reference](../architecture/mapping.md#tests).
+- **`widths` isn't proved,** because of 50 bits of a product of two 61-bit numbers, after 300 seconds. Whether more time is enough wasn't tried.
 
 **Exit criteria:**
 
-- All nine are proved, or the report says which part isn't and why.
+- [x] All nine are proved, or the report says which part isn't and why.
 
 ## Phase exit criteria
 
@@ -261,7 +262,7 @@ Nine designs pass simulation, but Yosys can't finish proving their flat netlists
 
 ## Risks
 
-- Yosys can't prove large multipliers equivalent within our time limit. Larger designs need proofs for each module, or a checker that knows about multipliers.
+- A proof of large sums only finishes if the reference adds in the same order as the mapper. A new way to build sums has to go into `tests/gate/sums.py` too.
 - Routing is slow. The 12 small modules took over an hour for five runs of each tool.
 
 ## References

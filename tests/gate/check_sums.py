@@ -137,9 +137,11 @@ def main() -> int:
         made = Made(choose)
         for booth in checked:
             built: dict[str, str] = {}
+            # Any order of the additions has to give the same sum. The mapper gives no levels for what it merges.
+            levels = [[choose.randrange(30) for _ in range(s[1] * (choose.random() < 0.9))] for s in made.steps]
 
-            def sums(lines: list, values: dict, booth: bool = booth, built: dict = built) -> dict[str, str]:
-                built.update(build_sums(lines, values, booth))
+            def sums(lines: list, values: dict, more: tuple = (booth, levels), built: dict = built) -> dict[str, str]:
+                built.update(build_sums(lines, values, *more))
                 return built
 
             convert(made.text, sums=sums)

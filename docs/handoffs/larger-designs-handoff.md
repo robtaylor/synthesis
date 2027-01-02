@@ -8,9 +8,9 @@
 
 **Goal of this session:** map designs with many copies of a module without flattening them, at little cost in speed and area. This is WS3 of the [plan](../plans/larger-designs.md).
 
-**Next session should pick up:** follow-up 5, the designs with multipliers that Yosys couldn't prove (WS6), now with the new proof. NVDLA is proved completely (follow-up 13). The rest of Gemmini was dropped on 2026-12-31, because LogikBench has better designs with memories and controllers.
+**Next session should pick up:** clocks in the proof of modules (the last point of follow-up 13). NVDLA and all of Ibex are proved, but the proof doesn't see a register on the wrong clock, and NVDLA is never simulated. The rest of Gemmini was dropped on 2026-12-31, because LogikBench has better designs with memories and controllers.
 
-**State on 2027-01-02:** #33 to #52 are merged, and the small NVDLA is routed with both tools. `route.py` reads a file that describes the clocks (follow-up 15).
+**State on 2027-01-02:** #33 to #53 are merged, and the small NVDLA is routed with both tools. `route.py` reads a file that describes the clocks (follow-up 15).
 
 **Verification command:**
 
@@ -76,6 +76,7 @@ A build that's refused leaves the old binary in place, so check for `ok: built`.
 | #50 | Undo changes to a netlist without a copy of it |
 | #51 | Prove modules with one comparison between their registers |
 | #52 | Add in the same order as the mapper in all large sums of the reference |
+| #53 | Take the arrival times for the proof from the mapper |
 
 ## Open follow-ups (priority-ordered)
 
@@ -102,9 +103,9 @@ Four LogikBench designs change too. They get smaller, but at full speed `blocks-
 
 `Netlist.isolate` moves relaxed sinks of a critical net behind a buffer, but only sinks that are gates or registers. Pins of macros and kept modules stay where `prepare` put them.
 
-### 5. Proof of `ibex_ex_block` (medium)
+### 5. Proof of `ibex_ex_block` (done)
 
-It's the only module of `ibex_core` without a proof. This belongs to WS6, with the other designs that have multipliers.
+It's proved since #53, and so is the flat `ibex_core`. WS6 in the [plan](../plans/larger-designs.md) has all nine designs that Yosys couldn't finish. Only `widths` is left.
 
 ### 6. Let `Condition.implies` look inside `!(x & y)` (small)
 
@@ -196,7 +197,8 @@ The proof of the claims was first an induction in Yosys. That was slow, missed c
 - **Holes that were found and closed:** Yosys leaves constant outputs out of its list of names, so they're read from its JSON. Two bits with the same name are an error. Results from the plain and the Booth reference are only put together if both pair the registers in the same way.
 - **The last two modules needed the right order of additions.** In `NV_NVDLA_CMAC_core`, sums of products that were computed earlier weren't built like the mapper's. In the top, the estimate of when the bits arrive was too rough for products behind selects. `mac` and `sums` are proved now too.
 - **Still open: `widths`,** with 53 bits of a product of two 61-bit numbers.
-- **If another proof runs out of time,** these are the known differences from the mapper's sums. It merges sums by the bits that are needed, and `sums.py` by the whole width. It leaves constant bits out of the heap. `count` takes a value times a constant as one number, but the mapper adds several. Comparisons add no time in the estimate. With `repeats`, the mapper copies shared sums.
+- **The mapper says when bits arrive** since #53, with `synth levels`. Estimating it in Python wasn't exact enough for the multiplier of Ibex.
+- **If another proof runs out of time,** these are the known differences from the mapper's sums. It merges sums by the bits that are needed, and `sums.py` by the whole width. It leaves constant bits out of the heap. `count` takes a value times a constant as one number, but the mapper adds several. The styles with `slack`, `fanout` and `repeats` aren't tried.
 - **Clocks aren't compared.** With the graphs that's possible now: make the clock of each register an output on both sides.
 
 ### 14. Clock gates that are modelled with a register (done), and routing NVDLA

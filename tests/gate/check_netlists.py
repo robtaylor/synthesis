@@ -24,7 +24,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Collection, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from functools import cache, partial
 from pathlib import Path
@@ -58,6 +58,9 @@ FLOP = re.compile(
     r"""register = "(?P<register>[^"]*)", is_inverted = (?P<inverted>[01]) \*\)\n"""
     r"  (?P<cell>\w+) (?P<instance>\\\S+) .*\.\\(?P<pin>\w+) \((?P<output>\\\S+ (?:\[\d+\])?)\)\);"
 )
+
+# For both ways to make products, how many gates come before each bit of each value.
+Levels = tuple[list[list[int]], list[list[int]]]
 
 
 @cache
@@ -533,8 +536,27 @@ def power_up(ir: str, netlist: str, models: str, zeros: Collection[str]) -> str:
     return out
 
 
+def levels_of(synth: str, liberty: list[str], ir: str, seconds: int) -> Levels | None:
+    """How many gates the mapper has before each bit of each value, in the order of the file, or None if it's slow.
+
+    First with plain partial products, and then with Booth's.
+    """
+    if " = sum " not in ir:
+        return [], []
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory, "module.ir")
+        path.write_text(ir)
+        done = run(synth, "levels", str(path), *liberty, seconds=seconds)
+    if done.returncode == TIMED_OUT:
+        return None
+    assert done.returncode == 0, done.stderr
+    rows = [[*map(int, line.split())] for line in done.stdout.splitlines()]
+    return rows[: len(rows) // 2], rows[len(rows) // 2 :]
+
+
 def prove(
     abc: str,
+    levels: Levels | None,
     boxes: str,
     ir: str,
     netlist: str,
@@ -551,15 +573,19 @@ def prove(
 
     The registers in `gates` model clock gates, and the netlist has real ones.
 
+    `levels` is what `levels_of` says for this module.
+
     Its outputs in `unread` don't count, and its inputs in `given` always have that value, in Verilog.
     """
+    if levels is None:
+        return TOO_SLOW
     gate = directory / "gate.v"
     # The proof pairs signals by name, and both sides number their nets. An instance can be called `n0` too.
     netlist = re.sub(r"\\n(\d+) (?!\()", r"\\net\1 ", netlist)
     nodes = nodes_of(ir) if gates else {}
 
     def wanted(booth: bool) -> str:
-        sums = partial(build_sums, booth=booth)
+        sums = partial(build_sums, booth=booth, levels=levels[booth]) if levels[booth] else None
         return with_latches(convert(ir, sums=sums), nodes, gate_ands(nodes, gates))
 
     # The mapper builds all products of a module in one of these ways, and only a similar one can be compared with it.
@@ -860,6 +886,7 @@ def see_through(parts: dict[str, str]) -> dict[str, str]:
 
 def prove_modules(
     abc: str,
+    levels_of: Callable[[str], Levels | None],
     boxes: str,
     parts: dict[str, str],
     netlist: dict[str, str],
@@ -892,9 +919,10 @@ def prove_modules(
         used = "".join(stubs[c] for c in sorted(instance_cells(parts[name]) & stubs.keys()))
         shown = show_registers(parts[name], text, notes)
         more = (unread[name], given[name], claims[name], gates[name])
-        return prove(abc, boxes + used, parts[name], shown, models, name, own, seconds, *more)
+        return prove(abc, levels[name], boxes + used, parts[name], shown, models, name, own, seconds, *more)
 
     with ThreadPoolExecutor(4) as pool:
+        levels = dict(zip(netlist, pool.map(lambda name: levels_of(parts[name]), netlist), strict=True))
         problems = dict(zip(netlist, pool.map(one, netlist, netlist.values()), strict=True))
         choose = random.Random(1)
         broken = [(n, break_one(netlist[n], choose)) for n, p in problems.items() if not p for _ in range(breaks)]
@@ -1024,6 +1052,7 @@ def check(options: argparse.Namespace, models: str, ir: str, rtl: Path | None) -
                     return f"{name}: {problem}"
         wrong, slow = prove_modules(
             options.abc,
+            lambda text: levels_of(options.synth, options.liberty, text, options.seconds),
             boxes,
             parts,
             netlist,

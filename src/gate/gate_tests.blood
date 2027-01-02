@@ -1099,3 +1099,22 @@ test "a register that models a clock gate is only replaced if its enable can't c
     assert gate_for("%7", "%9")?.0
     for enable in ["%1", "%8", "%12"] { assert !gate_for("%7", enable)?.0 }
 }
+
+test "levels count the gates before each bit" {
+    let d = synth.ir.read("""
+ir 0
+file 0 "a.sv"
+src 0 = 0:1.1-1.9
+module "t" {
+%0 = input "a" u2 !0
+%1 = input "b" u2 !0
+%2 = and %0, %1 !0
+%3 = xor %2, %1 !0
+%4 = concat %3, %0 !0
+output "x" %4 !0
+}
+""")?
+    assert !synth.ir.has_errors(synth.ir.check(mut d))
+    let rows = levels(d.modules[0], synth.tech.Model.new(synth.tech.Library.new()), Style.plain())?
+    assert rows == [[0, 0], [0, 0], [1, 1], [3, 3], [0, 0, 3, 3]]
+}

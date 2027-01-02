@@ -216,18 +216,18 @@ def add(gates: Gates, x: list[str], y: list[str]) -> list[str]:
     return [h if i == 0 else gates.differ(h, makes[i - 1, 0]) for i, h in enumerate(half)]
 
 
-def build_sums(lines: list[list[str]], values: dict, booth: bool) -> dict[str, str]:
+def build_sums(lines: list[list[str]], values: dict, booth: bool, levels: list[list[int]]) -> dict[str, str]:
     """Verilog for each sum of more than two numbers, for `convert`. There's only one order to add two.
 
-    `lines` has the tokens of each line of the IR, and `values` the type of each value.
+    `lines` has the tokens of each line of the IR, and `values` the type of each value. `levels` says when the bits of
+    each value arrive, in the same order. Only the order of the additions depends on it, so it can't make a sum wrong.
     """
     nodes = {t[0]: t[2:] for t in lines if t[0] != "output"}
     uses: dict[str, int] = {}
     for t in lines:
         for a in t[1:]:
             uses[a] = uses.get(a, 0) + 1
-    # About when each bit arrives. Only the order of the additions depends on it.
-    levels: dict[str, list[int]] = {}
+    arrival = dict(zip(nodes, levels, strict=True))
 
     def terms(target: str) -> list[tuple[bool, str, str]]:
         """The sign and the one or two factors of each term."""
@@ -261,7 +261,8 @@ def build_sums(lines: list[list[str]], values: dict, booth: bool) -> dict[str, s
 
         def number(a: str) -> Number:
             bits = [f"n${a[1:]}[{k}]" for k in range(values[a].width)]
-            gates.levels.update(zip(bits, levels[a]))
+            # Nothing arrives at a value that the mapper doesn't build.
+            gates.levels.update(zip(bits, arrival[a] or [0] * len(bits), strict=True))
             return bits, values[a].signed
 
         def fill(target: str, negative: bool) -> None:
@@ -282,42 +283,8 @@ def build_sums(lines: list[list[str]], values: dict, booth: bool) -> dict[str, s
 
         fill(target, False)
         bits = add(gates, *heap.rows())
-        levels[target] = [gates.level(b) for b in bits]
         top = bits[-1] if values[target].signed else ZERO
         total = f"assign n${name} = {{{', '.join([top, *reversed(bits)])}}};"
         return "\n".join([*gates.lines, total])
 
-    out = {}
-    for target, (op, *args) in nodes.items():
-        if op in ("mem", "inst"):
-            continue
-        width = values[target].width
-        known = (a in levels or nodes[a][0] in ("mem", "inst") for a in args if a[0] == "%")
-        assert op == "reg" or all(known), f"{target} uses a value that comes after it"
-        if op == "sum":
-            verilog = build(target)
-            if count(target) > 2:
-                out[target] = verilog
-            continue
-        operands = [a for a in args if a in levels and op != "reg"]
-
-        def latest(k: int, operands: list[str] = operands) -> int:
-            return max((levels[a][min(k, len(levels[a]) - 1)] for a in operands), default=0)
-
-        if op == "mux":
-            control, *sides = operands
-            # A side that's constant needs fewer gates, and two of them none.
-            varied = [a for a in sides if nodes[a][0] != "const"]
-            levels[target] = [max(levels[control][0], latest(k, varied)) + len(varied) for k in range(width)]
-        elif op in ("wrap", "and", "or", "xor", "not"):
-            cost = {"and": 1, "or": 1, "xor": 2}.get(op, 0)
-            levels[target] = [latest(k) + cost for k in range(width)]
-        elif op == "slice":
-            low = int(args[-1])
-            levels[target] = [latest(low + k) for k in range(width)]
-        elif op == "concat":
-            levels[target] = [x for a in reversed(operands) for x in levels[a]]
-            assert len(levels[target]) == width
-        else:
-            levels[target] = [max((x for a in operands for x in levels[a]), default=0)] * width
-    return out
+    return {t: build(t) for t, (op, *_) in nodes.items() if op == "sum" and count(t) > 2}
