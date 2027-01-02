@@ -8,9 +8,9 @@
 
 **Goal of this session:** map designs with many copies of a module without flattening them, at little cost in speed and area. This is WS3 of the [plan](../plans/larger-designs.md).
 
-**Next session should pick up:** the numbered steps in follow-up 14, which end with routing the small NVDLA (WS5). It's compared with Yosys and mostly proved, with results in the [plan](../plans/larger-designs.md). Follow-ups 11 and 13 are about its run time and the rest of the proof. The rest of Gemmini was dropped on 2026-12-31, because LogikBench has better designs with memories and controllers.
+**Next session should pick up:** follow-up 11, starting with a trace of the 15 GB that `gemm_layer` takes, and then follow-up 13, the rest of the proof of NVDLA. The rest of Gemmini was dropped on 2026-12-31, because LogikBench has better designs with memories and controllers.
 
-**State on 2027-01-01:** #33 to #46 are merged. `route.py` reads a file that describes the clocks (follow-up 15).
+**State on 2027-01-02:** #33 to #47 are merged, and the small NVDLA is routed with both tools. `route.py` reads a file that describes the clocks (follow-up 15).
 
 **Verification command:**
 
@@ -70,6 +70,7 @@ A build that's refused leaves the old binary in place, so check for `ok: built`.
 | #44 | Route without Docker |
 | #45 | Compare after global routing, and time clocks apart |
 | #46 | Use less memory while mapping modules |
+| #47 | Read which clocks are related from a file |
 
 ## Open follow-ups (priority-ordered)
 
@@ -159,7 +160,7 @@ The small NVDLA has 849,745 cells. It took 45 GB at first, because `recover.bloo
 - **Time:** 625 s in quick mode, from a filled cache. It was 990 s before #38, in single runs. `refine` takes 414 s of that, and took 725. Each try still links and times the whole design again. #38 drops a change as soon as its price, or when signals arrive, shows that it can't be kept, and works out the timing on all cores. What's left to try, with the same netlists: summing the loads, `Timer.worst_end` and `Timer.connect` on all cores, and keeping the waves of cells whose inputs and load didn't change. Take a new profile first.
 - **Memory:** NVDLA takes 2.9 GB since 2027-01-01, with the same netlist. That was 4.9 GB just before, in a run on a quiet computer. The run with 2.9 GB was on a very busy one, where fewer modules are mapped at once, so measure it again. The peak wasn't in `refine`, but where the modules are mapped. Modules that were used again were copied with all their drafts, every draft kept its sized netlist, and each instance had its own lists of sources, names and tied pins. Now only the best netlist stays, and `Kit.choose` sizes a dropped one again if it's needed after all.
 - **To measure it:** `$S/heap/watch.py OUT COMMAND...` logs the footprint. `trace.py OUT GB COMMAND...` stops at a size and lists who allocated what, with `MallocStackLogging`, and `who.py OUT.tree` sums that up. Blood keeps small lists in slabs, which show up under whatever asked for a slab first. Allocators keep some of the memory that was freed, so the footprint is larger than what's in use.
-- **`gemm_layer` is the harder test.** With `--keep-from 300 --effort quick` and no period, it took 28.8 GB before #46 and 15 GB after it, with the same netlist of 959,335 cells. Both ran next to other jobs. Nobody has traced what those 15 GB are. Don't do that while NVDLA is being routed, because the routing stops when memory gets scarce.
+- **`gemm_layer` is the harder test.** With `--keep-from 300 --effort quick` and no period, it took 28.8 GB before #46 and 15 GB after it, with the same netlist of 959,335 cells. Both ran next to other jobs. Nobody has traced what those 15 GB are.
 - **What's left on NVDLA:** the drafts of all modules, which `refine` sizes again, and the linked design with its timer, twice.
 - **CI** reports the peak memory of the mapper in the speed job, next to that of the version before.
 - **Tried and dropped: inlining only one module of a combinational loop,** instead of flattening the whole design. It works, but no design that we have forms such a loop. NVDLA was only thought to.
@@ -195,7 +196,7 @@ Counting half a period would need a second clock edge in the timer, and `flow.bl
 
 **The option is there too** (#43). `--clock-gates trust` uses a cell for the 38 that stay registers in NVDLA. They're behind another clock gate, or their reset comes from another clock. In a chip, `CKLNQD12` would be a clock gating cell anyway. It isn't the default, because the netlist can differ from the RTL by a clock pulse after a reset. `check_netlists.py` skips the simulation then. NVDLA has no path to a falling edge with it, and the comparison with Yosys is in the [plan](../plans/larger-designs.md).
 
-**Next: route NVDLA with both tools.**
+**NVDLA is routed with both tools.** How that was done:
 
 `$S` is the scratchpad of the session, `/private/tmp/claude-501/s/723884178134/scratchpad`.
 
@@ -205,7 +206,7 @@ Counting half a period would need a second clock edge in the timer, and `flow.bl
 4. **Routing without Docker works.** The user asked for that on 2027-01-01, because Docker emulates an Intel CPU, which makes the computer very hot. `route.py --flow DIR` runs the flow directly, and `tests/gate/route.nix` has the tools for it, all prebuilt. A small design with a RAM gets 272.9 ps that way, and 274.9 in Docker with a smaller core (`$S/rtest`). OpenROAD is 26Q3 there, older than in the image, so route both netlists of NVDLA natively. Compiling the image's version failed, because a unit test of slang fails, which nixpkgs needs for Yosys.
 5. **Then route one tool at a time,** ours first: `python3 one_tool.py ours one --runs 1 --jobs 1 --cores 6 --seconds 28800 --latency 400 --flow $FLOW` in `$S/nvroute`, inside that `nix-shell`. The other tool is reported as "left out".
 6. **The run in Docker was stopped during global routing.** Everything up to the clock tree went through in about 40 minutes, with at most 7.7 GB. Native runs go to `route-native`, so it stays. OpenROAD 26Q3 is older than its databases, so don't count on continuing from them.
-7. **The first native run of ours failed in the clock tree step,** after 84 minutes on 2027-01-01. `dla_core_clk` and `dla_csb_clk` are asynchronous, with a FIFO between them in the CSB master, but `route.py` timed them as one clock. The flow put 13,298 of its 16,567 hold buffers there, and they didn't fit. `--asynchronous`, now `--clocks`, times them apart. **With it, ours is routed** without rule violations, in 8.7 hours with at most 11.1 GB. The slowest path between registers takes 1213 ps, and the slowest of all 1304 ps. The standard cells have an area of 118,551, and the RAMs 85,833. There are 376 hold violations, the worst 36 ps, and the clock skew is 475 ps. The last step ends with an error about a picture, after all results are written. **Yosys is next:** `nix-shell $S/loads/tests/gate/route.nix --run "python3 native.py yosys"` in `$S/nvroute`. It uses 4 cores and writes `memory-yosys.log`. Then put both results in WS5 of the plan.
+7. **The first native run of ours failed in the clock tree step,** after 84 minutes on 2027-01-01. `dla_core_clk` and `dla_csb_clk` are asynchronous, with a FIFO between them in the CSB master, but `route.py` timed them as one clock. The flow put 13,298 of its 16,567 hold buffers there, and they didn't fit. `--asynchronous`, now `--clocks`, times them apart. **With it, ours is routed** without rule violations, in 8.7 hours with at most 11.1 GB. The slowest path between registers takes 1213 ps, and the slowest of all 1304 ps. The standard cells have an area of 118,551, and the RAMs 85,833. There are 376 hold violations, the worst 36 ps, and the clock skew is 475 ps. The last step ends with an error about a picture, after all results are written. **That of Yosys is routed too,** on 2027-01-02 in 18.4 hours on a busier computer, with at most 9.3 GB. The comparison is in WS5 of the [plan](../plans/larger-designs.md). To time the results again, use `6_final.v`, `6_final.spef` and `6_1_fill.sdc` with OpenSTA (`$S/nvroute/sta`), which takes about five minutes with the power reports.
 8. **For everyday comparisons, use `--global-only`.** The user agreed to keep full routing for milestones. On five Ibex modules it gives the same order of the tools in half the time. `ibex_id_stage` failed both ways, because its pins don't fit around the core. It needs a lower `--utilization`.
 9. **Check the free memory first.** On 2027-01-01 the computer had 28 of 30 GB of swap in use, mostly for other work and for Docker's virtual machine. That one keeps its 15 GB until Docker is restarted, which would stop a database of the user, so ask.
 
@@ -223,6 +224,8 @@ On 2027-01-01 the user suggested a config file for the clocks of a design, and c
 - **SDC and our IR have opposite defaults.** Clocks are related in SDC unless it says otherwise, and unknown in the IR.
 
 ## Critical context
+
+- **macOS deletes files in `/private/tmp` that haven't been used for three days,** every night. On 2027-01-02 it took the Ibex RTL, the SKY130 and Nangate45 libraries and `abc_speed.script` from the scratchpad. All of them can be downloaded again.
 
 - **`memory-ramtdpdc` can't be mapped without a RAM.** It writes a memory on two clocks, which registers can't do. The error is right.
 - **Tried for #25 and dropped,** because they gained nothing once the loads and slews were right: judging the arrival at each use by that use's own limits, keeping changes that only cost area for a while, and not shrinking gates below zero slack in a module that misses its target.

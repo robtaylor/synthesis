@@ -212,7 +212,25 @@ Compared with Yosys and ABC on the same day, with one run each, the same cells a
   | Of that, logic | 46,264 | 49,384 |
   | Of that, registers and clock gates | 45,612 | 45,472 |
 
-  Routing uses fewer kinds of cells, because OpenROAD-flow-scripts avoids some. With those left out for both tools, ours gets 999 ps with an area of 193,104, and Yosys 1315 ps with 196,840. These are the netlists to route. Neither number changes when the two clocks of the design, which are asynchronous, are timed apart.
+  Routing uses fewer kinds of cells, because OpenROAD-flow-scripts avoids some. With those left out for both tools, ours gets 999 ps with an area of 193,104, and Yosys 1315 ps with 196,840. Neither number changes when the two clocks of the design, which are asynchronous, are timed apart.
+
+- **Both are routed,** without violations of design rules. These are single runs with OpenROAD 26Q3, full routing, and the two clocks timed apart. Both had a period of 749.2 ps in the flow, which neither met:
+
+  | 2027-01-02 | Ours | Yosys | Ours against Yosys |
+  |---|---|---|---|
+  | Slowest path between registers, ps | 1213 | 1459 | -17% |
+  | Slowest path with ports, ps | 1304 | 1675 | -22% |
+  | Area of standard cells | 118,551 | 125,219 | -5% |
+  | Area of RAMs | 85,833 | 85,833 | same |
+  | Standard cells, without fill | 890,716 | 966,129 | -8% |
+  | Hold violations, and the worst in ps | 376, 36 | 513, 21 | |
+  | Clock skew for setup, ps | 475 | 588 | |
+  | Peak memory of OpenROAD, GB | 10 | 9.3 | |
+
+  Before placement, ours was 24% faster. Paths with ports depend on the assumed clock latency of 400 ps. The clock really takes 490 to 1080 ps to the registers at the ends of the skew, so paths to outputs look slower than they are.
+
+  - **Paths to clock gates are left out above,** because OpenROAD 26Q3 doesn't report them. OpenSTA 3.2.0 does, and agrees on the other paths that were compared. There, both tools are slowest at a clock gate of the small FIFO between the clocks, by 809 ps over the period for ours and 1020 for Yosys. The clock tree step put dozens of delay buffers in a row before that FIFO. So it's a problem of the flow, and not of either netlist.
+  - **Power can't be compared yet.** Without a simulation, the tools assume how often signals change. OpenROAD 26Q3 gets 629 mW for ours and 402 for Yosys, and OpenSTA 3.2.0 gets 418 and 397 from the same wires. Nearly all of the difference is in the logic and registers of ours. It needs the activity of a real workload.
 
 - **The proof with the safe clock gates:** 136 of 137 modules are proved and none is wrong. `NV_NVDLA_CMAC_core` ran out of time after 25 minutes. The top and seven others that are slow weren't tried. With `--clock-gates trust`, every clock gate has been paired with the one in the RTL, but the modules haven't been proved again.
 - **Resets:** Yosys leaves three reset nets with up to 18,602 loads without buffers, because place and route adds them. Paths through them are left out for Yosys.
