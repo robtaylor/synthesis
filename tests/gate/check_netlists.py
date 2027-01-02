@@ -23,7 +23,8 @@ import re
 import subprocess
 import sys
 import tempfile
-from collections.abc import Callable, Collection, Iterable, Iterator
+import time
+from collections.abc import Collection, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from functools import cache, partial
 from pathlib import Path
@@ -42,14 +43,15 @@ from check import (
     TOO_SLOW,
     black_boxes,
     cut_instances,
-    equivalence,
     instance_cells,
     report,
     run,
     simulate,
 )
 from check_designs import designs
+from graphs import Comparison, Different, Graph, bit_of, read_side, write_graph
 from ir_to_verilog import convert
+from sums import build_sums
 
 # A flop in a netlist, with the register bit that it holds. The output comes last.
 FLOP = re.compile(
@@ -533,6 +535,7 @@ def power_up(ir: str, netlist: str, models: str, zeros: Collection[str]) -> str:
 
 
 def prove(
+    abc: str,
     boxes: str,
     ir: str,
     netlist: str,
@@ -551,17 +554,25 @@ def prove(
 
     Its outputs in `unread` don't count, and its inputs in `given` always have that value, in Verilog.
     """
-    gold, gate = directory / "gold.v", directory / "gate.v"
+    gate = directory / "gate.v"
     # The proof pairs signals by name, and both sides number their nets. An instance can be called `n0` too.
     netlist = re.sub(r"\\n(\d+) (?!\()", r"\\net\1 ", netlist)
     nodes = nodes_of(ir) if gates else {}
-    wanted = with_latches(convert(ir), nodes, gate_ands(nodes, gates))
+
+    def wanted(booth: bool) -> str:
+        sums = partial(build_sums, booth=booth)
+        return with_latches(convert(ir, sums=sums), nodes, gate_ands(nodes, gates))
+
+    # The mapper builds all products of a module in one of these ways, and only a similar one can be compared with it.
+    versions = list(dict.fromkeys(wanted(booth) for booth in (False, True)))
+    gold = [directory / f"gold{k}.v" for k in range(len(versions))]
     # The name of a register that's also an output is taken in the netlist, so both sides get another one for it.
     aliases = "".join(
         f"wire {bits} {name}$state = {name} ;\n"
-        for bits, name in re.findall(r"output reg (\[\d+:0\]) (\\\S+)", wanted.splitlines()[0])
+        for bits, name in re.findall(r"output reg (\[\d+:0\]) (\\\S+)", versions[0].splitlines()[0])
     )
-    gold.write_text(boxes + force(wanted.replace("endmodule", aliases + "endmodule"), claims))
+    for path, text in zip(gold, versions, strict=True):
+        path.write_text(boxes + force(text.replace("endmodule", aliases + "endmodule"), claims))
     gate.write_text(boxes + netlist)
     drop = "".join(f"; delete -output {top}/w:{port}" for port in unread)
     drop += "".join(
@@ -572,112 +583,46 @@ def prove(
     drop += "".join(
         f"; expose {top}/w:{name}" for name in re.findall(r"^wire \\(held\$gate\d+) ;", netlist, re.MULTILINE)
     )
-    # Yosys also matches wires that aren't ports, but only if they have the same name.
-    hide = "".join(f"; cd {top}; rename {port} {port}$unread; cd .." for port in unread)
     # The mapper picks 0 for every undefined value.
     prepare = f"flatten; memory -nordff; opt_clean{cut_instances(ir)}; async2sync; setundef -zero"
     read = f"hierarchy -check -top {top}; proc"
-    proof = equivalence(
-        top,
-        f"read_verilog -sv {gold}; {read}{drop}; {prepare}; splitnets",
-        # Without `-noopt`, Yosys joins the two inverters that `show_registers` puts around a register's name.
-        f"read_rtlil {models}; read_verilog -sv {gate}; {read} -noopt{drop}{hide}; {prepare}",
-        f"tee -q -o {directory}/status equiv_status; equiv_status -assert",
-        seconds,
+    shown = directory / "shown"
+    names = re.findall(r"^  \(\* keep \*\) wire \\(\S+) =", netlist, re.MULTILINE)
+    shown.write_text("".join(f"{top}/{n}\n" for n in names))
+    labels = {bit_of(n, 0) for n in names}
+    expose = f"select -set shown -read {shown}; select -set shown @shown {top}/i:* %d; expose @shown"
+    # Without `-noopt`, Yosys joins the two inverters that `show_registers` puts around a register's name.
+    other = read_side(
+        f"read_rtlil {models}; read_verilog -sv {gate}; {read} -noopt{drop}; {prepare}; {expose}", gate, seconds
     )
-    if proof.returncode == TIMED_OUT:
-        return TOO_SLOW
-    if not proof.returncode:
-        return ""
-    status = directory / "status"
-    unproven = re.findall(r"Unproven \$equiv \S+ (.*)", status.read_text()) if status.exists() else []
-    return (proof.stdout + proof.stderr)[-500:].strip() + "\n" + "\n".join(unproven[:8])
-
-
-class Graph:
-    """The logic of a design as ANDs of two literals, with every register cut into an input and an output."""
-
-    def __init__(self, path: Path):
-        data = path.read_bytes()
-        line, at = data.split(b"\n", 1)[0].decode(), data.index(b"\n") + 1
-        kind, largest, inputs, latches, outputs, ands = line.split()[:6]
-        assert kind == "aig" and len(line.split()) == 6
-        self.inputs, self.latches, self.ands = int(inputs), int(latches), int(ands)
-        assert int(largest) == self.inputs + self.latches + self.ands
-
-        def number() -> int:
-            nonlocal at
-            end = data.index(b"\n", at)
-            value = int(data[at:end].split()[0])
-            at = end + 1
-            return value
-
-        # What each register loads, and what each output is.
-        self.next = [number() for _ in range(self.latches)]
-        self.outputs = [number() for _ in range(int(outputs))]
-
-        def difference() -> int:
-            nonlocal at
-            value = shift = 0
-            while True:
-                byte = data[at]
-                at += 1
-                value |= (byte & 127) << shift
-                if byte < 128:
-                    return value
-                shift += 7
-
-        self.gates = []
-        for k in range(self.ands):
-            left = 2 * (self.inputs + self.latches + k + 1) - difference()
-            self.gates.append((left, left - difference()))
-
-    def copy(self, into: dict[tuple[int, int], int], given: dict[int, int]) -> Callable[[int], int]:
-        """Build the logic from the ANDs in `into`, and add those that are missing. Returns where each literal went.
-
-        A register has the same number everywhere, unless `given` has a literal to use instead.
-        """
-        cut = self.inputs + self.latches
-        new = [2 * k for k in range(cut + 1)]
-        for k, literal in given.items():
-            new[self.inputs + 1 + k] = literal
-        for left, right in self.gates:
-            a, b = new[left >> 1] ^ left & 1, new[right >> 1] ^ right & 1
-            if a > b:
-                a, b = b, a
-            if a == 0 or a == b ^ 1:
-                new.append(0)
-            elif a == 1 or a == b:
-                new.append(b)
-            else:
-                new.append(into.setdefault((a, b), 2 * (cut + 1 + len(into))))
-        return lambda literal: new[literal >> 1] ^ literal & 1
-
-
-def write_graph(path: Path, cut: int, gates: list[tuple[int, int]], outputs: list[int]) -> None:
-    """Write what `outputs` need, with every register as an input."""
-    needed = {literal >> 1 for literal in outputs}
-    for k in range(len(gates) - 1, -1, -1):
-        if cut + 1 + k in needed:
-            needed |= {gates[k][0] >> 1, gates[k][1] >> 1}
-    place = {k: k for k in range(cut + 1)}
-    body = bytearray()
-
-    def difference(value: int) -> None:
-        while value > 127:
-            body.append(value & 127 | 128)
-            value >>= 7
-        body.append(value)
-
-    for k, (a, b) in enumerate(gates):
-        if cut + 1 + k in needed:
-            own = place[cut + 1 + k] = len(place)
-            low, high = sorted(2 * place[x >> 1] | x & 1 for x in (a, b))
-            difference(2 * own - high)
-            difference(high - low)
-    ports = "".join(f"{2 * place[x >> 1] | x & 1}\n" for x in outputs)
-    count = len(place) - 1
-    path.write_bytes(f"aig {count} {cut} 0 {len(outputs)} {count - cut}\n{ports}".encode() + body)
+    deadline = time.monotonic() + seconds
+    # Every version does exactly what `ir` does, so each output can be proved with any of them.
+    sides = []
+    for path in gold:
+        # A register that never changes is a signal without a driver in Yosys, which can have any value.
+        free = "setundef -undriven -anyseq"
+        own = read_side(f"read_verilog -sv {path}; {read}{drop}; {prepare}; splitnets; {free}; {expose}", path, seconds)
+        for side in (own, other):
+            if isinstance(side, str):
+                return side or TOO_SLOW
+        sides.append(own)
+    try:
+        comparisons = []
+        for path, own in zip(gold, sides, strict=True):
+            comparisons.append(Comparison(own, other, labels))
+            if comparisons[-1].prove_together(abc, path, deadline):
+                return ""
+        left = None
+        for k, (path, comparison) in enumerate(zip(gold, comparisons, strict=True)):
+            # Leave as much time for each of the others.
+            share = (deadline - time.monotonic()) / (len(gold) - k)
+            left = comparison.prove_apart(abc, left, path, time.monotonic() + share)
+            if not left:
+                return ""
+    except Different as problem:
+        return str(problem)
+    print(f"{top}: no proof in time for {len(left)} bits, such as {', '.join(left[:3])}", flush=True)
+    return TOO_SLOW
 
 
 class Whole:
@@ -737,8 +682,13 @@ def prove_claims(abc: str, whole: Whole, claims: Claims, directory: Path, second
                 return f"{DIFFERENT}, because {name}[{k}] has another power-up value"
             (unread if value is None else constant)[place[name, k]] = value or 0
     gates: dict[tuple[int, int], int] = {}
-    before = graph.copy(gates, constant)
-    after = graph.copy(gates, constant | unread)
+    cut = graph.inputs + graph.latches
+
+    def start(given: dict[int, int]) -> list[int]:
+        return [given.get(k - graph.inputs, 2 * (k + 1)) for k in range(cut)]
+
+    before = graph.copy(gates, cut, start(constant))
+    after = graph.copy(gates, cut, start(constant | unread))
     pairs = [(whole.outputs.get(str(k), "an output"), before(x), after(x)) for k, x in enumerate(graph.outputs)]
     known = {k: f"{name}[{bit}]" for (name, bit), k in place.items() if "$" not in name}
     for k, x in enumerate(graph.next):
@@ -749,7 +699,6 @@ def prove_claims(abc: str, whole: Whole, claims: Claims, directory: Path, second
     pairs = [x for x in pairs if x[1] != x[2]]
     if not pairs:
         return ""
-    cut = graph.inputs + graph.latches
     sides = [directory / "before.aig", directory / "after.aig"]
     for side, path in enumerate(sides):
         write_graph(path, cut, list(gates), [x[side + 1] for x in pairs])
@@ -905,6 +854,7 @@ def see_through(parts: dict[str, str]) -> dict[str, str]:
 
 
 def prove_modules(
+    abc: str,
     boxes: str,
     parts: dict[str, str],
     netlist: dict[str, str],
@@ -937,7 +887,7 @@ def prove_modules(
         used = "".join(stubs[c] for c in sorted(instance_cells(parts[name]) & stubs.keys()))
         shown = show_registers(parts[name], text, notes)
         more = (unread[name], given[name], claims[name], gates[name])
-        return prove(boxes + used, parts[name], shown, models, name, own, seconds, *more)
+        return prove(abc, boxes + used, parts[name], shown, models, name, own, seconds, *more)
 
     with ThreadPoolExecutor(4) as pool:
         problems = dict(zip(netlist, pool.map(one, netlist, netlist.values()), strict=True))
@@ -1068,6 +1018,7 @@ def check(options: argparse.Namespace, models: str, ir: str, rtl: Path | None) -
                 if problem:
                     return f"{name}: {problem}"
         wrong, slow = prove_modules(
+            options.abc,
             boxes,
             parts,
             netlist,
