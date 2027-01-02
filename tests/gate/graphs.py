@@ -13,7 +13,7 @@ from check import DEEP_STACK, PROOFS, TIMED_OUT, run
 Bit = tuple[str, int]
 # What has to be the same: its name, and the literal on both sides.
 Pair = tuple[str, int, int]
-# How long to work on all outputs at once, and then on the bits of one word.
+# How long to work on all outputs at once, and then on one word or bit.
 TOGETHER, ALONE = 30, 20
 
 
@@ -109,10 +109,11 @@ class Side:
         self.graph = graph
 
         def places(kind: str) -> dict[Bit, int]:
-            return {
-                bit_of(name, int(k)): int(place)
-                for place, k, name in re.findall(rf"^{kind} (\d+) (\d+) (.*)$", names, re.MULTILINE)
-            }
+            lines = re.findall(rf"^{kind} (\d+) (\d+) (.*)$", names, re.MULTILINE)
+            found = {bit_of(name, int(k)): int(place) for place, k, name in lines}
+            # Otherwise one of them wouldn't be compared.
+            assert len(found) == len(lines), f"two {kind}s have the same name"
+            return found
 
         self.inputs = places("input")
         # A signal without a driver is an input without a name.
@@ -121,6 +122,8 @@ class Side:
             self.inputs[f"{side}'s own", k] = k
         self.literals = {bit: graph.outputs[k] for bit, k in places("output").items()}
         # The map leaves out the outputs that are constant.
+        listed = [bit_of(n, k + p.get("offset", 0)) for n, p in ports.items() for k in range(len(p["bits"]))]
+        assert len(set(listed)) == len(listed), "two ports have the same name"
         for name, port in ports.items():
             if port["direction"] != "input":
                 for k, value in enumerate(port["bits"]):
@@ -182,12 +185,12 @@ def read_side(commands: str, stem: Path, seconds: int) -> Side | str:
     return Side(Graph(graph), names.read_text(), module["ports"], stem.name)
 
 
-def pair_registers(gold: Side, gate: Side) -> dict[int, tuple[int | None, int]]:
-    """For each register of `gold`, the one in `gate` with the same name, or None for a constant.
+def pair_registers(gold: Side, gate: Side) -> dict[int, tuple[Bit, int | None, int]]:
+    """For each register of `gold`, its name and the register in `gate` with that name, or None for a constant.
 
-    The number after it is whether it's inverted, or the constant. These are only guesses, which `compare` proves.
+    The number after it is whether it's inverted, or the constant. These are only guesses, which `Comparison` proves.
     """
-    found: dict[int, tuple[int | None, int]] = {}
+    found: dict[int, tuple[Bit, int | None, int]] = {}
     used: set[int] = set()
     todo = [b for b in gate.literals if b in gold.literals]
     while True:
@@ -199,7 +202,7 @@ def pair_registers(gold: Side, gate: Side) -> dict[int, tuple[int | None, int]]:
             if not own or value > 1 and not other:
                 left.append(bit)
             elif own[0] not in found:
-                found[own[0]] = (other[0], own[1] ^ other[1]) if other else (None, value ^ own[1])
+                found[own[0]] = (bit, other[0], own[1] ^ other[1]) if other else (bit, None, value ^ own[1])
                 used |= {other[0]} if other else set()
         if len(found) == len(before):
             return found
@@ -208,6 +211,56 @@ def pair_registers(gold: Side, gate: Side) -> dict[int, tuple[int | None, int]]:
 
 class Different(Exception):
     """The modules don't do the same."""
+
+
+def equivalent(
+    abc: str, cut: int, ands: list[tuple[int, int]], pairs: list[Pair], stem: Path, limit: float, deadline: float
+) -> bool:
+    """Whether ABC proves that these literals of one graph are equal, within `limit` seconds and before the deadline.
+
+    The ANDs are numbered from `cut` + 1, and all before that can have any value.
+    """
+    pairs = [p for p in pairs if p[1] != p[2]]
+    if not pairs:
+        return True
+    if time.monotonic() >= deadline:
+        return False
+    first = cut + 1
+    needed = {x >> 1 for p in pairs for x in p[1:]} | {0}
+    todo = list(needed)
+    while todo:
+        v = todo.pop()
+        if v >= first:
+            more = {x >> 1 for x in ands[v - first]} - needed
+            needed |= more
+            todo += more
+    inputs = sorted(v for v in needed if 0 < v < first)
+    own = sorted(v for v in needed if v >= first)
+    place = {v: k for k, v in enumerate([0, *inputs, *own])}
+
+    def moved(x: int) -> int:
+        return 2 * place[x >> 1] | x & 1
+
+    gates = [(moved(a), moved(b)) for a, b in (ands[v - first] for v in own)]
+    sides = [stem.with_name(f"{stem.name}.{k}.aig") for k in (1, 2)]
+    for k, path in enumerate(sides):
+        write_graph(path, len(inputs), gates, [moved(p[k + 1]) for p in pairs])
+    with PROOFS:
+        seconds = min(limit, deadline - time.monotonic())
+        if seconds <= 0:
+            return False
+        done = run(abc, "-s", "-c", f"&r {sides[0]}; &cec -C 100000 {sides[1]}", seconds=seconds)
+    for path in sides:
+        path.unlink()
+    if "Networks are equivalent" in done.stdout:
+        return True
+    if "NOT EQUIVALENT" in done.stdout:
+        which = re.search(r"zero-based number (\d+)", done.stdout)
+        raise Different(f"different: {pairs[int(which[1])][0] if which else 'an output'}")
+    assert done.returncode == TIMED_OUT or "UNDECIDED" in done.stdout, (
+        f"ABC fails: {done.stdout[-300:]}{done.stderr[-300:]}"
+    )
+    return False
 
 
 class Comparison:
@@ -232,87 +285,50 @@ class Comparison:
             return [places[k] for k in range(side.graph.inputs)] + list(registers)
 
         pairs = pair_registers(gold, gate)
+        # What the proof assumes: the register of the netlist for each name.
+        self.assumed = {bit: (other, flip) for bit, other, flip in pairs.values()}
+        self.constants = {bit: gate.literals[bit] for bit, other, _ in pairs.values() if other is None}
         own = [2 * (first + gate.graph.latches + k) for k in range(gold.graph.latches)]
-        for k, (other, flip) in pairs.items():
+        for k, (_, other, flip) in pairs.items():
             own[k] = flip if other is None else 2 * (first + other) ^ flip
         right = gate.graph.copy(self.gates, self.cut, start(gate, (2 * (first + k) for k in range(gate.graph.latches))))
         left = gold.graph.copy(self.gates, self.cut, start(gold, own))
         # A register that never changes has no value that the netlist could show.
         idle = {b for b in shown if b in gold.literals and (gold.literals[b] >> 1) - 1 in gold.free}
-        names = {}
-        for bit in gold.literals:
-            if behind := gold.register_behind(bit, ()):
-                names.setdefault(behind[0], bit)
         self.pairs = [
             (f"{b[0]}[{b[1]}]", left(gold.literals[b]), right(gate.literals[b])) for b in gold.literals if b not in idle
         ]
-        for k, (other, flip) in pairs.items():
-            name, bit = names.get(k, (f"register {k}", 0))
+        for k, ((name, bit), other, flip) in pairs.items():
             loads = flip if other is None else right(gate.graph.next[other]) ^ flip
             self.pairs.append((f"what {name}[{bit}] loads", left(gold.graph.next[k]), loads))
         self.list = list(self.gates)
 
-    def check(self, abc: str, pairs: list[Pair], stem: Path, seconds: float) -> bool:
-        """Whether ABC proves these in time."""
-        pairs = [p for p in pairs if p[1] != p[2]]
-        if not pairs:
-            return True
-        if seconds <= 0:
-            return False
-        first = self.cut + 1
-        needed = {x >> 1 for p in pairs for x in p[1:]} | {0}
-        todo = list(needed)
-        while todo:
-            v = todo.pop()
-            if v >= first:
-                more = {x >> 1 for x in self.list[v - first]} - needed
-                needed |= more
-                todo += more
-        inputs = sorted(v for v in needed if 0 < v < first)
-        ands = sorted(v for v in needed if v >= first)
-        place = {v: k for k, v in enumerate([0, *inputs, *ands])}
-
-        def moved(x: int) -> int:
-            return 2 * place[x >> 1] | x & 1
-
-        gates = [(moved(a), moved(b)) for a, b in (self.list[v - first] for v in ands)]
-        sides = [stem.with_name(f"{stem.name}.{k}.aig") for k in (1, 2)]
-        for k, path in enumerate(sides):
-            write_graph(path, len(inputs), gates, [moved(p[k + 1]) for p in pairs])
-        with PROOFS:
-            done = run(abc, "-s", "-c", f"&r {sides[0]}; &cec -C 100000 {sides[1]}", seconds=seconds)
-        for path in sides:
-            path.unlink()
-        if "Networks are equivalent" in done.stdout:
-            return True
-        if "NOT EQUIVALENT" in done.stdout:
-            place_of = re.search(r"zero-based number (\d+)", done.stdout)
-            raise Different(f"different: {pairs[int(place_of[1])][0] if place_of else 'an output'}")
-        if done.returncode != TIMED_OUT and "UNDECIDED" not in done.stdout:
-            raise Different(f"ABC fails: {done.stdout[-300:]}")
-        return False
+    def check(self, abc: str, pairs: list[Pair], stem: Path, limit: float, deadline: float) -> bool:
+        """Whether ABC proves these within `limit` seconds and before the deadline."""
+        return equivalent(abc, self.cut, self.list, pairs, stem, limit, deadline)
 
     def prove_together(self, abc: str, stem: Path, deadline: float) -> bool:
         """Prove everything at once, if that doesn't take long."""
-        return self.check(abc, self.pairs, stem, min(TOGETHER, deadline - time.monotonic()))
+        # There can be another version to try, and then single words.
+        limit = min(TOGETHER, (deadline - time.monotonic()) / 4)
+        return self.check(abc, self.pairs, stem, limit, deadline)
 
     def prove_apart(self, abc: str, names: Collection[str] | None, stem: Path, deadline: float) -> list[str]:
-        """Prove what's in `names`, or everything, word by word. Returns the names that take too long."""
-        pairs = [p for p in self.pairs if names is None or p[0] in names]
-
+        """Prove what's in `names`, or everything, word by word. Returns the names that weren't proved in time."""
+        wanted = None if names is None else set(names)
+        assert wanted is None or wanted <= {p[0] for p in self.pairs}
+        pairs = [p for p in self.pairs if wanted is None or p[0] in wanted]
         words: dict[str, list[Pair]] = {}
         for p in pairs:
             words.setdefault(re.sub(r"\[\d+\](?= loads$|$)", "", p[0]), []).append(p)
 
         def one(item: tuple[int, list[Pair]]) -> list[str]:
             k, word = item
-            if self.check(abc, word, stem.with_suffix(f".{k}"), min(ALONE, deadline - time.monotonic())):
+            if self.check(abc, word, stem.with_suffix(f".{k}"), ALONE, deadline):
                 return []
             bits = enumerate(word) if len(word) > 1 else ()
             return [
-                p[0]
-                for i, p in bits
-                if not self.check(abc, [p], stem.with_suffix(f".{k}-{i}"), min(ALONE, deadline - time.monotonic()))
+                p[0] for i, p in bits if not self.check(abc, [p], stem.with_suffix(f".{k}-{i}"), ALONE, deadline)
             ] or ([] if len(word) > 1 else [word[0][0]])
 
         with ThreadPoolExecutor(8) as pool:
