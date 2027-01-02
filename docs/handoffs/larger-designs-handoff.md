@@ -8,7 +8,7 @@
 
 **Goal of this session:** map designs with many copies of a module without flattening them, at little cost in speed and area. This is WS3 of the [plan](../plans/larger-designs.md).
 
-**Next session should pick up:** follow-up 11, starting with a trace of the 15 GB that `gemm_layer` takes, and then follow-up 13, the rest of the proof of NVDLA. The rest of Gemmini was dropped on 2026-12-31, because LogikBench has better designs with memories and controllers.
+**Next session should pick up:** follow-up 13, the rest of the proof of NVDLA. It has a working prototype of a much faster proof. The rest of Gemmini was dropped on 2026-12-31, because LogikBench has better designs with memories and controllers.
 
 **State on 2027-01-02:** #33 to #50 are merged, and the small NVDLA is routed with both tools. `route.py` reads a file that describes the clocks (follow-up 15).
 
@@ -184,9 +184,16 @@ How it works is in the [mapping reference](../architecture/mapping.md#registers-
 
 The proof of the claims was first an induction in Yosys. That was slow, missed clocks and accepted some wrong start values. Now it's one combinational check on an AND graph.
 
-### 13. Finish the proof of NVDLA (medium)
+### 13. Finish the proof of NVDLA (in progress)
 
-122 of 129 kept modules are proved. The top and `NV_NVDLA_CSC_dl` ran out of time after 45 and 30 minutes, and the other six have a lot of arithmetic (WS6). The top needs to be split, for example by keeping more modules or by proving parts of its registers at a time.
+122 of 129 kept modules were proved with Yosys by 2026-12-31. The top and `NV_NVDLA_CSC_dl` ran out of time after 45 and 30 minutes, and the other six have a lot of arithmetic (WS6).
+
+**A much faster proof works as a prototype** (2027-01-02, `$S/cec/cec.py`, on the branch `nvdla-proof`, not in the repository yet). Every register in the netlist has a known counterpart in the IR. So both sides are cut at their registers, and ABC compares the logic in between once, with `&cec`, as `prove_claims` does for the whole design. Of the 136 modules that were proved before, including those without the modules that stay slow, 127 took 98 s in all. The others needed the fixes below and then passed too. `NV_NVDLA_cbuf` takes 5 s instead of 63.
+
+- **Pairing the registers can't make a wrong proof pass.** It's a guess from the names, and the check then shows that equal registers load equal values. Constant and joined registers are pairs too. As before, the power-up values and the clocks aren't compared.
+- **Names:** `show_registers` already gives each bit a wire with its name. Those become outputs on both sides, and the register is the only one in the cone of its output. If a reset comes from another register, pair in rounds, and leave out those of earlier rounds. Latches of clock gates are paired by what they store.
+- **If one check for the whole module is too slow, split its outputs** into groups (`split.py`). In `NV_nvdla`, 19,869 of 19,979 groups pass within 10 s each, about 4 minutes in all. The other 110 are single bits of multiplications. `NV_NVDLA_CSC_dl` has 3 such groups of 196, and `NV_NVDLA_CMAC_core` has 4 of 152.
+- **Next:** build the sums of the reference the way `arith.blood` does, with the same heap of weighted bits, so that both sides share signals inside. Each step of that is exact by construction, and random tests can check it against `*`. Then move all of it into `check_netlists.py`, test it with `--break`, and drop the Yosys induction there if nothing needs it.
 
 ### 14. Clock gates that are modelled with a register (done), and routing NVDLA
 
