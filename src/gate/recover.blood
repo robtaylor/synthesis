@@ -131,12 +131,12 @@ pub fn Mapped.recover(mut m: Mapped, g: Aig, outputs: Vec<u64>, owners: Vec<u64>
     // ABC can keep a second way to build a signal, which nothing in the graph refers to. A first pass
     // finds the origins of the signal it stands for.
     let (first, _) = m.inherit(after, known, start)
-    let stand_ins = known.clone()
+    let stand_ins: Map<(u64, u64), Vec<u64>> = Map.new()
     for v in 1..m.left.len() {
-        if after[v] is .Some(key) && !first[v].is_empty() && !stand_ins.contains(key) { stand_ins.insert(key, first[v].clone()) }
+        if after[v] is .Some(key) && !first[v].is_empty() && !known.contains(key) && !stand_ins.contains(key) { stand_ins.insert(key, first[v].clone()) }
     }
     for v in m.inputs + 1..m.left.len() {
-        if first[v].is_empty() && after[v] is .Some(key) { start[v] = stand_ins.get_cloned(key) ?? [] }
+        if first[v].is_empty() && after[v] is .Some(key) { start[v] = known.get_cloned(key) ?? stand_ins.get_cloned(key) ?? [] }
     }
     let (origins, counts) = m.inherit(after, known, start)
     for v in m.inputs + 1..m.left.len() { m.origins[v] = origins[v].clone() }
