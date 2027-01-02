@@ -1,6 +1,6 @@
 """Check that mapped netlists do what the RTL does.
 
-Each design is imported and mapped. The netlist is then simulated next to the RTL, and Yosys proves it
+Each design is imported and mapped. The netlist is then simulated next to the RTL, and ABC proves it
 equivalent to the IR. The cell models come from Yosys's reading of the Liberty files, so a mistake in
 our reading of a cell's function shows up here.
 
@@ -49,7 +49,7 @@ from check import (
     simulate,
 )
 from check_designs import designs
-from graphs import Comparison, Different, Graph, bit_of, read_side, write_graph
+from graphs import Comparison, Different, Graph, bit_of, equivalent, read_side
 from ir_to_verilog import convert
 from sums import build_sums
 
@@ -460,8 +460,7 @@ def show_registers(ir: str, netlist: str, notes: str) -> str:
     """The netlist with a wire for each register bit, under the bit's own name, for the proof to match up.
 
     Many flops only have an inverted output. The cells that read it now read the inverted wire instead. Otherwise
-    they'd go around the signal that the proof matches, and little could be proved without a slow induction over
-    the whole module.
+    they'd go around the signal that the proof matches, and the registers couldn't be paired.
 
     Bits that the mapper says are constant show that value, and those that are the same as another bit show that one.
     Those that are never read are left out.
@@ -597,23 +596,32 @@ def prove(
     )
     deadline = time.monotonic() + seconds
     # Every version does exactly what `ir` does, so each output can be proved with any of them.
+    if isinstance(other, str):
+        return other or TOO_SLOW
+    starts = power_up_values(ir)
     sides = []
     for path in gold:
         # A register that never changes is a signal without a driver in Yosys, which can have any value.
         free = "setundef -undriven -anyseq"
         own = read_side(f"read_verilog -sv {path}; {read}{drop}; {prepare}; splitnets; {free}; {expose}", path, seconds)
-        for side in (own, other):
-            if isinstance(side, str):
-                return side or TOO_SLOW
+        if isinstance(own, str):
+            return own or TOO_SLOW
         sides.append(own)
     try:
         comparisons = []
         for path, own in zip(gold, sides, strict=True):
             comparisons.append(Comparison(own, other, labels))
+            for (name, k), value in comparisons[-1].constants.items():
+                start = starts.get(re.sub(r"\$(own|state)$", "", name))
+                if start is not None and start >> k & 1 != value:
+                    return f"{name}[{k}] has another power-up value"
             if comparisons[-1].prove_together(abc, path, deadline):
                 return ""
         left = None
         for k, (path, comparison) in enumerate(zip(gold, comparisons, strict=True)):
+            if k and comparison.assumed != comparisons[k - 1].assumed:
+                # Results that assume something else can't be put together.
+                left = None
             # Leave as much time for each of the others.
             share = (deadline - time.monotonic()) / (len(gold) - k)
             left = comparison.prove_apart(abc, left, path, time.monotonic() + share)
@@ -625,12 +633,16 @@ def prove(
     return TOO_SLOW
 
 
+def power_up_values(ir: str) -> dict[str, int]:
+    """The power-up value of each register that has one."""
+    return {n: int(v) for n, v in re.findall(r'= reg "([^"]*)" .* init (-?\d+)', ir)}
+
+
 class Whole:
     """The flat design as a graph."""
 
     def __init__(self, boxes: str, flat: str, directory: Path, seconds: int):
-        # The power-up value of each register that has one.
-        self.start = {n: int(v) for n, v in re.findall(r'= reg "([^"]*)" .* init (-?\d+)', flat)}
+        self.start = power_up_values(flat)
         # What went wrong while the graph was built.
         self.problem = ""
         top = re.search(r'^module "([^"]*)"', flat, re.MULTILINE)[1]
@@ -696,18 +708,11 @@ def prove_claims(abc: str, whole: Whole, claims: Claims, directory: Path, second
             pairs.append((known[k], before(x), constant[k]))
         if k not in unread:
             pairs.append((known.get(k, "?"), before(x), after(x)))
-    pairs = [x for x in pairs if x[1] != x[2]]
-    if not pairs:
-        return ""
-    sides = [directory / "before.aig", directory / "after.aig"]
-    for side, path in enumerate(sides):
-        write_graph(path, cut, list(gates), [x[side + 1] for x in pairs])
-    done = run(abc, "-s", "-c", f"&r {sides[0]}; &cec -C 100000 {sides[1]}", seconds=seconds)
-    if "Networks are equivalent" in done.stdout:
-        return ""
-    if done.returncode == TIMED_OUT or "NOT EQUIVALENT" not in done.stdout:
-        return TOO_SLOW if done.returncode == TIMED_OUT or "UNDECIDED" in done.stdout else f"ABC fails: {done.stdout}"
-    return f"{DIFFERENT} in one of {', '.join(x[0] for x in pairs[:8])}"
+    try:
+        done = equivalent(abc, cut, list(gates), pairs, directory / "claims", seconds, time.monotonic() + seconds)
+    except Different as problem:
+        return f"{DIFFERENT}: {problem}"
+    return "" if done else TOO_SLOW
 
 
 def paths_of(ir: str, kept: Collection[str], top: str) -> dict[str, list[str]]:

@@ -95,8 +95,7 @@ def check(importer: list[str], synth: str, rtl: Path) -> str:
         return simulate(rtl, top, text, directory) or prove(rtl, top, text, directory)
 
 
-def equivalence(top: str, gold: str, gate: str, status: str = "equiv_status -assert",
-                seconds: int = PROOF_SECONDS) -> subprocess.CompletedProcess:
+def equivalence(top: str, gold: str, gate: str) -> subprocess.CompletedProcess:
     """Have Yosys prove two designs equivalent. `gold` and `gate` are the commands that read each one."""
     commands = (
         f"{gold}; rename {top} gold; design -stash gold; {gate}; rename {top} gate; design -stash gate; "
@@ -104,9 +103,9 @@ def equivalence(top: str, gold: str, gate: str, status: str = "equiv_status -ass
         # Nothing may clean up from here on. That can remove matched signals that haven't been proved, because what
         # depended on them has been, and then a wrong design passes.
         "equiv_make gold gate equiv; hierarchy -top equiv; equiv_simple -seq 2; "
-        f"equiv_induct -seq 4; {status}")
+        "equiv_induct -seq 4; equiv_status -assert")
     with PROOFS:
-        return run(*DEEP_STACK, "yosys", "-q", "-p", commands, seconds=seconds)
+        return run(*DEEP_STACK, "yosys", "-q", "-p", commands, seconds=PROOF_SECONDS)
 
 
 def black_boxes(rtl: str) -> str:
