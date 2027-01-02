@@ -6,6 +6,7 @@ signed wire wide enough for its exact integer, so Verilog's own width rules can'
 
 import re
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 TOKEN = re.compile(r'"(?:[^"\\]|\\.)*"|%\d+|#\d+|![0-9]+(?: \([^)]*\))?|-?\d+|\w+|[\[\]{}=,:*+-]')
@@ -23,8 +24,11 @@ def parse_type(tokens: list[str]) -> Value:
     return Value("data", int(head[1:]), head[0] == "s")
 
 
-def convert(text: str, rename: str = "") -> str:
-    """Return a Verilog module equivalent to the one module in `text`."""
+def convert(text: str, rename: str = "", sums: Callable[[list, dict], dict[str, str]] | None = None) -> str:
+    """Return a Verilog module equivalent to the one module in `text`.
+
+    `sums` can return other Verilog for some of the sums, given the tokens of each line and the type of each value.
+    """
     lines = []
     name = ""
     for line in text.splitlines():
@@ -47,6 +51,7 @@ def convert(text: str, rename: str = "") -> str:
         assert len(left) < len(waiting), f"can't work out the types of {left[:3]}"
         waiting = left
 
+    special = sums(lines, values) if sums else {}
     ports, wires, body = [], [], []
     # A register that an output of the same name shows is that output, so the two share a name.
     names = {t[0]: t[3] for t in lines if t[2] == "reg"}
@@ -67,7 +72,7 @@ def convert(text: str, rename: str = "") -> str:
         if t[2] == "inst":
             body.append(instance(t[3:], values, pins_of(lines, t[0])))
             continue
-        body.append(define(t[0], t[2], t[3:], values, ports))
+        body.append(special.get(t[0]) or define(t[0], t[2], t[3:], values, ports))
         if t[2] == "mem":
             wires.append(f"reg [{v.width - 1}:0] \\{t[3][1:-1]} [{v.words[0]}:{v.words[-1]}];")
         if t[2] == "reg" and t[0] not in shown:
