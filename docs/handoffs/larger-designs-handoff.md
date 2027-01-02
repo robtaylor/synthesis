@@ -8,9 +8,9 @@
 
 **Goal of this session:** map designs with many copies of a module without flattening them, at little cost in speed and area. This is WS3 of the [plan](../plans/larger-designs.md).
 
-**Next session should pick up:** follow-up 13, the rest of the proof of NVDLA. A much faster proof is on the branch `nvdla-proof`. Merge it once NVDLA and the run with planted faults are checked. The rest of Gemmini was dropped on 2026-12-31, because LogikBench has better designs with memories and controllers.
+**Next session should pick up:** follow-up 13, the rest of the proof of NVDLA. With the new proof, only some bits of a few large sums are left. The rest of Gemmini was dropped on 2026-12-31, because LogikBench has better designs with memories and controllers.
 
-**State on 2027-01-02:** #33 to #50 are merged, and the small NVDLA is routed with both tools. `route.py` reads a file that describes the clocks (follow-up 15).
+**State on 2027-01-02:** #33 to #51 are merged, and the small NVDLA is routed with both tools. `route.py` reads a file that describes the clocks (follow-up 15).
 
 **Verification command:**
 
@@ -74,6 +74,7 @@ A build that's refused leaves the old binary in place, so check for `ok: built`.
 | #48 | Add the routed NVDLA of both tools |
 | #49 | Keep the timer's connections in one list |
 | #50 | Undo changes to a netlist without a copy of it |
+| #51 | Prove modules with one comparison between their registers |
 
 ## Open follow-ups (priority-ordered)
 
@@ -188,11 +189,11 @@ The proof of the claims was first an induction in Yosys. That was slow, missed c
 
 122 of 129 kept modules were proved with Yosys by 2026-12-31. The top and `NV_NVDLA_CSC_dl` ran out of time after 45 and 30 minutes, and the other six have a lot of arithmetic (WS6).
 
-**A much faster proof replaces that of Yosys** since 2027-01-02, on the branch `nvdla-proof`. Both sides are cut at their registers, and ABC compares the logic in between once. How it works is in the [mapping reference](../architecture/mapping.md#tests). In a prototype, 127 modules took 98 s in all, and `NV_NVDLA_CSC_dl` and six multiplier modules passed in 0 to 6 s each.
+**A much faster proof replaces that of Yosys** since 2027-01-02 (#51). With it, 143 of 145 modules are proved in 31 minutes, with three at a time. With one fault planted in each module, all 145 are rejected. Both sides are cut at their registers, and ABC compares the logic in between once. How it works is in the [mapping reference](../architecture/mapping.md#tests). In a prototype, 127 modules took 98 s in all, and `NV_NVDLA_CSC_dl` and six multiplier modules passed in 0 to 6 s each.
 
 - **To repeat it:** `$S/cec/nvdla.py SECONDS JOBS all` proves all kept modules with the code in the repository, and with `BREAK=1` it plants a fault in each first. The logs are `$S/cec/nvall.log` and `nvbreak.log`. `$S/cec/suite.py SYNTH` runs all small designs in three ways, which takes a minute.
 - **Holes that were found and closed:** Yosys leaves constant outputs out of its list of names, so they're read from its JSON. Two bits with the same name are an error. Results from the plain and the Booth reference are only put together if both pair the registers in the same way.
-- **Still open: four sums of eight masked products** in `NV_NVDLA_CMAC_core`, where bits 0 to 4 pass, and about six bits of one sum in the top. The order of the additions probably differs from the mapper's. Compare with the graph that ABC gets, from a run with `--work`. `mac`, `sums` and `widths` of the small designs don't finish either, and didn't before.
+- **Still open: four sums of eight masked products** in `NV_NVDLA_CMAC_core`, where bits 0 to 4 pass, and 19 bits in the top, such as `u_cdma.u_dc.grain_addr`. In the prototype, 13 of those passed with Booth's digits, so more time may be enough for them. The order of the additions probably differs from the mapper's. Compare with the graph that ABC gets, from a run with `--work`. `mac`, `sums` and `widths` of the small designs don't finish either, and didn't before.
 - **Clocks aren't compared.** With the graphs that's possible now: make the clock of each register an output on both sides.
 
 ### 14. Clock gates that are modelled with a register (done), and routing NVDLA
