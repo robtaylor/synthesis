@@ -298,10 +298,28 @@ pub fn Netlist.shrink(mut n: Netlist, mut t: Timer, m: synth.tech.Model, floor: 
     }
 }
 
-/// Puts the relaxed sinks of critical nets behind a buffer. Returns how many buffers it added.
-priv fn Netlist.isolate(mut n: Netlist, t: Timer, m: synth.tech.Model, buffer: u64, wait: f64) -> u64 {
+/// What a netlist was before `isolate` and new sizes. A copy of the netlist would take much more memory.
+priv struct Before {
+    sizes: Vec<u64>
+    nets: u64
+    origins: u64
+}
+
+priv fn Netlist.before(n: Netlist) -> Before { Before { sizes: n.sizes(), nets: n.nets, origins: n.origins.count() } }
+
+/// Undoes `isolate`, which returned `moved`, and new sizes.
+priv fn Netlist.go_back(mut n: Netlist, before: Before, moved: Vec<(u64, u64, u64)>) {
+    for (i, pin, net) in moved { n.instances[i].inputs[pin] = net }
+    n.instances.truncate(before.sizes.len())
+    n.nets = before.nets
+    n.origins.truncate(before.origins)
+    n.set_sizes(before.sizes)
+}
+
+/// Puts the relaxed sinks of critical nets behind a buffer. Returns the instance and pin of each one, with the net that it was on.
+priv fn Netlist.isolate(mut n: Netlist, t: Timer, m: synth.tech.Model, buffer: u64, wait: f64) -> Vec<(u64, u64, u64)> {
     let limit = t.worst + 0.01 * (t.around.period - t.worst)
-    let added: u64 = 0
+    let moved: Vec<(u64, u64, u64)> = []
     // The word-level node of each net that comes from a port or a macro.
     let ports: Map<u64, u64> = Map.new()
     for p in n.ports { if p.is_input { for x in p.nets { ports.insert(x, p.node) } } }
@@ -319,12 +337,14 @@ priv fn Netlist.isolate(mut n: Netlist, t: Timer, m: synth.tech.Model, buffer: u
         let (size, _) = n.families[buffer].size_for(m, load, wait / 2.0)
         if relaxed.is_empty() || load < 1.5 * t.drives[buffer][size].loads[0] { continue }
         let output = n.add_net()
-        for s in relaxed { n.instances[s.0].inputs[s.1] = output }
+        for s in relaxed {
+            n.instances[s.0].inputs[s.1] = output
+            moved.push((s.0, s.1, net))
+        }
         let from = if t.driver[net] == NOBODY { n.origins.add([ports.lookup(net) ?? 0]) } else { n.instances[t.driver[net]].from }
         n.instances.push(Instance { family: buffer, size, inputs: [net], output, from })
-        added += 1
     }
-    added
+    moved
 }
 
 /// Buffers and sizes the netlist to meet the period in `around`, then saves area and leakage.
@@ -335,13 +355,14 @@ pub fn Netlist.optimize(mut n: Netlist, m: synth.tech.Model, move around: Surrou
     n.speed_up(mut t, m)
     for _ in 0..6 {
         if t.worst >= 0.0 { break }
-        let before = n.clone()
+        let before = n.before()
         let worst = t.worst
-        if n.isolate(t, m, buffer, fo4) == 0 { break }
+        let moved = n.isolate(t, m, buffer, fo4)
+        if moved.is_empty() { break }
         t.rebuild(n, m)
         n.speed_up(mut t, m)
         if t.worst <= worst {
-            n = move before
+            n.go_back(before, moved)
             t.rebuild(n, m)
             break
         }

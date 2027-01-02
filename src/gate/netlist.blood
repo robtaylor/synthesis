@@ -55,6 +55,14 @@ fn Origins.add(mut o: Origins, list: Vec<u64>) -> u64 {
     o.ends.len() - 1
 }
 
+/// Forgets all lists but the first `count`.
+fn Origins.truncate(mut o: Origins, count: u64) {
+    o.ends.truncate(count)
+    o.nodes.truncate(o.ends[count - 1])
+}
+
+fn Origins.count(o: Origins) -> u64 { o.ends.len() }
+
 pub fn Origins.list(o: Origins, entry: u64) -> Vec<u64> {
     if entry == NOWHERE { [] } else { o.nodes.slice(o.ends[entry - 1], o.ends[entry]) }
 }
