@@ -8,9 +8,9 @@
 
 **Goal of this session:** map designs with many copies of a module without flattening them, at little cost in speed and area. This is WS3 of the [plan](../plans/larger-designs.md).
 
-**Next session should pick up:** clocks in the proof of modules (the last point of follow-up 13). NVDLA and all of Ibex are proved, but the proof doesn't see a register on the wrong clock, and NVDLA is never simulated. The rest of Gemmini was dropped on 2026-12-31, because LogikBench has better designs with memories and controllers.
+**Next session should pick up:** the run time of large designs (follow-up 11). NVDLA and all of Ibex are proved, with their clocks. The rest of Gemmini was dropped on 2026-12-31, because LogikBench has better designs with memories and controllers.
 
-**State on 2027-01-02:** #33 to #53 are merged, and the small NVDLA is routed with both tools. `route.py` reads a file that describes the clocks (follow-up 15).
+**State on 2027-01-02:** #33 to #54 are merged, and the small NVDLA is routed with both tools. `route.py` reads a file that describes the clocks (follow-up 15).
 
 **Verification command:**
 
@@ -21,7 +21,7 @@ python3 tests/gate/check_netlists.py SYNTH_IMPORT build/synth ABC LIBERTY... \
   --rtl importer/tests/rtl/{boundaries,hierarchy,macros,kept_clocks,surroundings,modelled_gates}.sv "--map=--keep-levels 9" --break 8
 # The same with same_registers.sv and "--map=--period 500", because registers are only joined with a period.
 # Expect: 64 tests pass, "ok: built", "ok" for each of the seven files, and all wrong netlists and claims found, or
-# nearly all. An error on a clock can get past the proof.
+# nearly all.
 ```
 
 A build that's refused leaves the old binary in place, so check for `ok: built`.
@@ -77,6 +77,7 @@ A build that's refused leaves the old binary in place, so check for `ok: built`.
 | #51 | Prove modules with one comparison between their registers |
 | #52 | Add in the same order as the mapper in all large sums of the reference |
 | #53 | Take the arrival times for the proof from the mapper |
+| #54 | Compare the clocks of registers in the proof |
 
 ## Open follow-ups (priority-ordered)
 
@@ -199,7 +200,7 @@ The proof of the claims was first an induction in Yosys. That was slow, missed c
 - **Still open: `widths`,** with 53 bits of a product of two 61-bit numbers.
 - **The mapper says when bits arrive** since #53, with `synth levels`. Estimating it in Python wasn't exact enough for the multiplier of Ibex.
 - **If another proof runs out of time,** these are the known differences from the mapper's sums. It merges sums by the bits that are needed, and `sums.py` by the whole width. It leaves constant bits out of the heap. `count` takes a value times a constant as one number, but the mapper adds several. The styles with `slack`, `fanout` and `repeats` aren't tried.
-- **Clocks aren't compared.** With the graphs that's possible now: make the clock of each register an output on both sides.
+- **Clocks are compared** since #54. All 145 modules pass. With one register in each of 133 modules on the other edge, all are rejected, and with the comparison switched off, 132 of 132 pass (the top was left out).
 
 ### 14. Clock gates that are modelled with a register (done), and routing NVDLA
 
@@ -248,7 +249,6 @@ On 2027-01-01 the user suggested a config file for the clocks of a design, and c
 
 - **`memory-ramtdpdc` can't be mapped without a RAM.** It writes a memory on two clocks, which registers can't do. The error is right.
 - **Tried for #25 and dropped,** because they gained nothing once the loads and slews were right: judging the arrival at each use by that use's own limits, keeping changes that only cost area for a while, and not shrinking gates below zero slack in a module that misses its target.
-- **The proof of a module doesn't see clocks.** Yosys ignores which clock a flop has, so a wrong one passes there. The simulation finds it, but there's none for designs that come as IR, such as NVDLA. The graph of `prove_claims` shows how clocks could be compared too.
 - **Test the proof after changing it.** `check_netlists.py --break 8` makes wrong netlists, and the proof has to fail on them. Yosys's `opt` after a first round of `equiv_simple` removed points that weren't proved yet, so wrong netlists passed. `connect -set` without `-nounset` takes away drivers.
 - **To test the arrivals, force them.** The small designs in the netlist check rarely end up with a draft made with arrivals: 1 of 13 modules did. For the pull request, a changed copy of `refine` that always took such a draft was built and proved too. With it, 12 of the 13 used one.
 - **`refine` needs a way out.** Drafting with arrivals from the first link made `gemm_layer` 18% slower than no arrivals at all, until `refine` also tried the best draft without them.

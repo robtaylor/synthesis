@@ -15,6 +15,7 @@ Bit = tuple[str, int]
 Pair = tuple[str, int, int]
 # How long to work on all outputs at once, and then on one word or bit.
 TOGETHER, ALONE = 30, 20
+CLOCKS = Path(__file__).with_name("clocks.v")
 
 
 class Graph:
@@ -104,9 +105,17 @@ def write_graph(path: Path, cut: int, gates: list[tuple[int, int]], outputs: lis
 class Side:
     """One of the two modules, as a graph with names."""
 
-    def __init__(self, graph: Graph, names: str, ports: dict, side: str):
-        """`names` and `ports` are what Yosys writes with `write_aiger -map` and `write_json`."""
+    def __init__(self, graph: Graph, clocks: Graph, names: str, ports: dict, side: str):
+        """`names` and `ports` are what Yosys writes with `write_aiger -map` and `write_json`.
+
+        `clocks` is the same graph, but every register loads its own clock, as `clocks.v` makes it.
+        """
         self.graph = graph
+        self.clocks = clocks
+        # The registers have to be in the same order.
+        assert (graph.inputs, graph.latches) == (clocks.inputs, clocks.latches)
+        known = 2 * (graph.inputs + graph.latches) + 1
+        assert all(a == b for a, b in zip(graph.outputs, clocks.outputs, strict=True) if min(a, b) <= known)
 
         def places(kind: str) -> dict[Bit, int]:
             lines = re.findall(rf"^{kind} (\d+) (\d+) (.*)$", names, re.MULTILINE)
@@ -172,17 +181,21 @@ def bit_of(name: str, k: int) -> Bit:
 
 def read_side(commands: str, stem: Path, seconds: int) -> Side | str:
     """The module that these Yosys commands read, or what went wrong."""
-    graph, names, ports = (stem.with_suffix(x) for x in (".aig", ".map", ".json"))
+    graph, clocks, names, clock_names, ports = (
+        stem.with_suffix(x) for x in (".aig", ".clocks.aig", ".map", ".clocks.map", ".json")
+    )
     script = (
-        f"{commands}; techmap; dffunmap; setundef -zero; aigmap; setattr -unset init; "
-        f"write_aiger -map {names} {graph}; select o:*; write_json -selected {ports}"
+        f"{commands}; techmap; dffunmap; setundef -zero; aigmap; setattr -unset init; design -save whole; "
+        f"techmap -max_iter 1 -map {CLOCKS}; write_aiger -map {names} {graph}; select o:*; write_json -selected {ports}; "
+        f"design -load whole; techmap -max_iter 1 -D CLOCKS -map {CLOCKS}; write_aiger -map {clock_names} {clocks}"
     )
     with PROOFS:
         done = run(*DEEP_STACK, "yosys", "-q", "-p", script, seconds=seconds)
     if done.returncode:
         return "" if done.returncode == TIMED_OUT else f"Yosys fails: {done.stderr[-500:]}"
+    assert names.read_text() == clock_names.read_text(), "the registers of the two graphs are in another order"
     (module,) = [m for m in json.loads(ports.read_text())["modules"].values() if m["ports"]]
-    return Side(Graph(graph), names.read_text(), module["ports"], stem.name)
+    return Side(Graph(graph), Graph(clocks), names.read_text(), module["ports"], stem.name)
 
 
 def pair_registers(gold: Side, gate: Side) -> dict[int, tuple[Bit, int | None, int]]:
@@ -291,8 +304,9 @@ class Comparison:
         own = [2 * (first + gate.graph.latches + k) for k in range(gold.graph.latches)]
         for k, (_, other, flip) in pairs.items():
             own[k] = flip if other is None else 2 * (first + other) ^ flip
-        right = gate.graph.copy(self.gates, self.cut, start(gate, (2 * (first + k) for k in range(gate.graph.latches))))
-        left = gold.graph.copy(self.gates, self.cut, start(gold, own))
+        other_start = start(gate, (2 * (first + k) for k in range(gate.graph.latches)))
+        right, right_clocks = (g.copy(self.gates, self.cut, other_start) for g in (gate.graph, gate.clocks))
+        left, left_clocks = (g.copy(self.gates, self.cut, start(gold, own)) for g in (gold.graph, gold.clocks))
         # A register that never changes has no value that the netlist could show.
         idle = {b for b in shown if b in gold.literals and (gold.literals[b] >> 1) - 1 in gold.free}
         self.pairs = [
@@ -301,6 +315,10 @@ class Comparison:
         for k, ((name, bit), other, flip) in pairs.items():
             loads = flip if other is None else right(gate.graph.next[other]) ^ flip
             self.pairs.append((f"what {name}[{bit}] loads", left(gold.graph.next[k]), loads))
+            # A constant needs no clock.
+            if other is not None:
+                clocks = left_clocks(gold.clocks.next[k]), right_clocks(gate.clocks.next[other])
+                self.pairs.append((f"the clock of {name}[{bit}]", *clocks))
         self.list = list(self.gates)
 
     def check(self, abc: str, pairs: list[Pair], stem: Path, limit: float, deadline: float) -> bool:

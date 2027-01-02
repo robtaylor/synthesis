@@ -14,7 +14,8 @@ the whole netlist. The proof takes each module by itself, with the modules it us
 With `--ir`, designs come as IR, and are only proved. That suits designs that take too long to simulate. `--seconds`
 is how long each proof can take, and `--must-finish` makes a proof that takes longer an error.
 
-`--break` tests the proof itself. It inverts one input of a gate, N times for each module, and the proof has to fail.
+`--break` tests the proof itself. It inverts one input of a gate, N times for each module, and puts one register on the
+other edge of its clock, N times too. The proof has to fail each time.
 """
 
 import argparse
@@ -345,7 +346,7 @@ def with_latches(verilog: str, nodes: dict[str, str], ands: dict[str, str]) -> s
 def show_gates(ir: str, netlist: str, gates: Collection[str], liberty: list[str]) -> tuple[str, str]:
     """The netlist with a name for the latch of each clock gate, the same as in `with_latches`, and any problem.
 
-    The proof doesn't compare clocks. So this pairs the clock gates up, by the flops, instances and other clock gates
+    The proof compares the latches by name. So this pairs the clock gates up, by the flops, instances and other clock gates
     behind them. It finds those that have another clock gate than in `ir`, or that have one on one side only. Every
     clock gate that's in use has to be paired, because the proof would ignore its enable otherwise.
     """
@@ -847,6 +848,16 @@ def break_one(netlist: str, choose: random.Random) -> str:
     return f"{netlist[:at]}~{netlist[at:]}"
 
 
+def break_clock(netlist: str, clock_pins: dict[str, str], choose: random.Random) -> str:
+    """The netlist with one register on the other edge of its clock."""
+    flops = [(f.start(), f.end(), clock_pins[f["cell"]]) for f in FLOP.finditer(netlist)]
+    if not flops:
+        return netlist
+    start, end, pin = choose.choice(flops)
+    at = netlist.index(f".\\{pin} (", start, end) + len(f".\\{pin} (")
+    return f"{netlist[:at]}~{netlist[at:]}"
+
+
 def see_through(parts: dict[str, str]) -> dict[str, str]:
     """The same modules, but an output that's an input of its module is read from what's connected to that input.
 
@@ -897,6 +908,7 @@ def prove_modules(
     breaks: int,
     claims: dict[str, Claims],
     gates: dict[str, set[str]],
+    clock_pins: dict[str, str],
 ) -> tuple[str, list[str]]:
     """Prove each module of the netlist by itself, with the other modules that it uses as black boxes.
 
@@ -926,6 +938,8 @@ def prove_modules(
         problems = dict(zip(netlist, pool.map(one, netlist, netlist.values()), strict=True))
         choose = random.Random(1)
         broken = [(n, break_one(netlist[n], choose)) for n, p in problems.items() if not p for _ in range(breaks)]
+        good = [n for n, p in problems.items() if not p]
+        broken += [(n, break_clock(netlist[n], clock_pins, choose)) for n in good for _ in range(breaks)]
         broken = [(n, text) for n, text in broken if text != netlist[n]]
         missed = [n for (n, _), p in zip(broken, pool.map(lambda b: one(*b), broken), strict=True) if not p]
     wrong = "\n".join(f"{name}: {p}" for name, p in problems.items() if p not in ("", TOO_SLOW))
@@ -1063,6 +1077,7 @@ def check(options: argparse.Namespace, models: str, ir: str, rtl: Path | None) -
             options.breaks,
             claims,
             gates,
+            {cell: pin for f in options.liberty for cell, pin in flop_clocks(f).items()},
         )
         if any(claims.values()):
             more, more_slow = check_claims(options, boxes, ir, parts, netlist, claims, directory)
