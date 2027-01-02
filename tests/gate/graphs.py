@@ -112,10 +112,6 @@ class Side:
         """
         self.graph = graph
         self.clocks = clocks
-        # The registers have to be in the same order.
-        assert (graph.inputs, graph.latches) == (clocks.inputs, clocks.latches)
-        known = 2 * (graph.inputs + graph.latches) + 1
-        assert all(a == b for a, b in zip(graph.outputs, clocks.outputs, strict=True) if min(a, b) <= known)
 
         def places(kind: str) -> dict[Bit, int]:
             lines = re.findall(rf"^{kind} (\d+) (\d+) (.*)$", names, re.MULTILINE)
@@ -193,7 +189,8 @@ def read_side(commands: str, stem: Path, seconds: int) -> Side | str:
         done = run(*DEEP_STACK, "yosys", "-q", "-p", script, seconds=seconds)
     if done.returncode:
         return "" if done.returncode == TIMED_OUT else f"Yosys fails: {done.stderr[-500:]}"
-    assert names.read_text() == clock_names.read_text(), "the registers of the two graphs are in another order"
+    if names.read_text() != clock_names.read_text():
+        return "Yosys numbers the two graphs of a module in different ways"
     (module,) = [m for m in json.loads(ports.read_text())["modules"].values() if m["ports"]]
     return Side(Graph(graph), Graph(clocks), names.read_text(), module["ports"], stem.name)
 
@@ -280,7 +277,7 @@ class Comparison:
     """All that has to be the same for `gate` to do what `gold` does, with the logic of both in one graph.
 
     Registers that are paired start with the same value. Then all outputs have to be the same, and what those registers
-    load. All others can have any value.
+    load, and their clocks. All others can have any value.
     """
 
     def __init__(self, gold: Side, gate: Side, shown: Collection[Bit]):
@@ -307,6 +304,10 @@ class Comparison:
         other_start = start(gate, (2 * (first + k) for k in range(gate.graph.latches)))
         right, right_clocks = (g.copy(self.gates, self.cut, other_start) for g in (gate.graph, gate.clocks))
         left, left_clocks = (g.copy(self.gates, self.cut, start(gold, own)) for g in (gold.graph, gold.clocks))
+        # A register has to have the same number in both graphs of a side. Only those that an output shows are paired.
+        for side, one, two in ((gate, right, right_clocks), (gold, left, left_clocks)):
+            shows = zip(side.graph.outputs, side.clocks.outputs, strict=True)
+            assert all(one(a) == two(b) for a, b in shows), "the registers of the two graphs are in another order"
         # A register that never changes has no value that the netlist could show.
         idle = {b for b in shown if b in gold.literals and (gold.literals[b] >> 1) - 1 in gold.free}
         self.pairs = [
