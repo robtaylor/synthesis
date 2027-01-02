@@ -42,7 +42,7 @@ TIMED_OUT = -1
 KEEP = "--best-effort-hierarchy"
 
 
-def run(*command: str, seconds: int = 300) -> subprocess.CompletedProcess:
+def run(*command: str, seconds: float = 300) -> subprocess.CompletedProcess:
     # In a session of its own, so that a timeout also stops what the command started, such as ABC under Yosys.
     with subprocess.Popen(
         command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True
